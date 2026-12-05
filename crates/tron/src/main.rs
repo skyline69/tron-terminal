@@ -2605,12 +2605,34 @@ impl Session {
 
     fn open_link(&self, uri: &str) {
         let lower = uri.to_ascii_lowercase();
-        if !LINK_SCHEMES.iter().any(|scheme| lower.starts_with(scheme)) {
-            log::warn!("not opening link with unsupported scheme: {uri}");
+        if LINK_SCHEMES.iter().any(|scheme| lower.starts_with(scheme)) {
+            let mut command = Command::new(&self.settings.open_command);
+            command.arg(uri);
+            spawn_detached(command);
             return;
         }
-        let mut command = Command::new(&self.settings.open_command);
-        command.arg(uri);
+
+        // Handle `path/to/file.rs:line[:col]` links
+        let Some((path_part, rest)) = uri.split_once(':') else {
+            log::warn!("not opening link with unsupported scheme: {uri}");
+            return;
+        };
+
+        let mut full_path = std::path::PathBuf::from(path_part);
+        if full_path.is_relative()
+            && let Some(cwd) = self.working_directory()
+        {
+            full_path = cwd.join(full_path);
+        }
+
+        if !full_path.exists() {
+            log::warn!("file link does not exist: {}", full_path.display());
+            return;
+        }
+
+        let target = format!("{}:{rest}", full_path.display());
+        let mut command = Command::new(std::env::current_exe().unwrap_or_else(|_| "tron-terminal".into()));
+        command.args(["-e", "fresh", &target]);
         spawn_detached(command);
     }
 
