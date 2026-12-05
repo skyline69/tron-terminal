@@ -78,7 +78,38 @@ impl LogicalLine {
                 start += 1;
             }
         }
-        None
+        self.file_link_at(point)
+    }
+
+    /// Finds a `path/to/file.ext:line[:col]` reference containing `point`.
+    pub fn file_link_at(&self, point: Point) -> Option<(usize, usize)> {
+        let idx = self.index_of(point)?;
+        let is_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~' | ':');
+        if !is_token(*self.chars.get(idx)?) {
+            return None;
+        }
+
+        let mut first = idx;
+        while first > 0 && is_token(self.chars[first - 1]) {
+            first -= 1;
+        }
+        let mut last = idx;
+        while last + 1 < self.chars.len() && is_token(self.chars[last + 1]) {
+            last += 1;
+        }
+
+        while last > first && matches!(self.chars[last], ':' | '.') {
+            last -= 1;
+        }
+
+        let candidate = self.text(first, last);
+        let mut parts = candidate.rsplitn(3, ':');
+        let last_num: usize = parts.next()?.parse().ok()?;
+        let second = parts.next()?;
+        let (path, _line) =
+            if let Ok(line_num) = second.parse::<usize>() { (parts.next()?, line_num) } else { (second, last_num) };
+
+        if !path.is_empty() && (path.contains('/') || path.contains('.')) { Some((first, last)) } else { None }
     }
 
     pub fn text(&self, first: usize, last: usize) -> String {
@@ -207,5 +238,14 @@ mod tests {
         let wrapped = search(grid, "alpha", Point::new(grid.screen_line(0), 0), true).unwrap();
         assert_eq!(wrapped.start, Point::new(grid.screen_line(0), 0));
         assert!(search(grid, "missing", bottom, true).is_none());
+    }
+
+    #[test]
+    fn finds_file_line_col_links() {
+        let t = term(80, 4, "  --> crates/tron/src/main.rs:2606:5\r\n");
+        let grid = t.grid();
+        let line = LogicalLine::at(grid, grid.screen_line(0)).unwrap();
+        let (first, last) = line.url_at(Point::new(grid.screen_line(0), 10)).unwrap();
+        assert_eq!(line.text(first, last), "crates/tron/src/main.rs:2606:5");
     }
 }

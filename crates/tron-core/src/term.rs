@@ -560,7 +560,7 @@ impl Terminal {
                 id: Some(link),
             });
         }
-        let (first, last) = logical.url_at(point)?;
+        let (first, last) = logical.url_at(point).or_else(|| logical.file_link_at(point))?;
         Some(LinkMatch {
             uri: logical.text(first, last),
             start: logical.points[first],
