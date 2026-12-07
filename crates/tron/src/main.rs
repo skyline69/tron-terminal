@@ -43,8 +43,8 @@ use tron_config::{
     Action, Animation, Bell, BindKey, Binding, Blinking, Config, KeyCombo, NotifyMode, Osc52, Paths, Watcher,
 };
 use tron_core::{
-    CursorShape, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchMatch, Selection, SelectionKind,
-    Snapshot, TermEvent, Terminal,
+    CursorShape, FileLink, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchMatch, Selection,
+    SelectionKind, Snapshot, TermEvent, Terminal,
 };
 use tron_font::{CellMetrics, FontSystem};
 use tron_inspect::Inspector;
@@ -331,6 +331,7 @@ struct Settings {
     blinking: Blinking,
     blink_interval: Duration,
     open_command: String,
+    link_editor: Option<String>,
     notify_mode: NotifyMode,
     notify_command: String,
     /// `[window] progress_bar`: draw the progress programs report.
@@ -359,6 +360,7 @@ impl Settings {
             blinking: config.cursor.blinking,
             blink_interval: Duration::from_millis(config.cursor.blink_interval_ms.max(50)),
             open_command: config.links.open_command.clone(),
+            link_editor: config.links.editor.clone(),
             notify_mode: config.notifications.mode,
             notify_command: config.notifications.command.clone(),
             progress_bar: config.window.progress_bar,
@@ -2605,35 +2607,55 @@ impl Session {
 
     fn open_link(&self, uri: &str) {
         let lower = uri.to_ascii_lowercase();
-        if LINK_SCHEMES.iter().any(|scheme| lower.starts_with(scheme)) {
-            let mut command = Command::new(&self.settings.open_command);
-            command.arg(uri);
-            spawn_detached(command);
-            return;
-        }
-
-        // Handle `path/to/file.rs:line[:col]` links
-        let Some((path_part, rest)) = uri.split_once(':') else {
+        if !LINK_SCHEMES.iter().any(|scheme| lower.starts_with(scheme)) {
             log::warn!("not opening link with unsupported scheme: {uri}");
             return;
-        };
-
-        let mut full_path = std::path::PathBuf::from(path_part);
-        if full_path.is_relative()
-            && let Some(cwd) = self.working_directory()
-        {
-            full_path = cwd.join(full_path);
         }
-
-        if !full_path.exists() {
-            log::warn!("file link does not exist: {}", full_path.display());
-            return;
-        }
-
-        let target = format!("{}:{rest}", full_path.display());
-        let mut command = Command::new(std::env::current_exe().unwrap_or_else(|_| "tron-terminal".into()));
-        command.args(["-e", "fresh", &target]);
+        let mut command = Command::new(&self.settings.open_command);
+        command.arg(uri);
         spawn_detached(command);
+    }
+
+    fn resolve_file_link(&self, file: &FileLink) -> Option<PathBuf> {
+        let path = if file.path.starts_with("~/") {
+            resolve_file_path(&file.path, None, std::env::home_dir().as_deref())?
+        } else if Path::new(&file.path).is_absolute() {
+            PathBuf::from(&file.path)
+        } else {
+            resolve_file_path(&file.path, self.working_directory().as_deref(), None)?
+        };
+        path.is_file().then_some(path)
+    }
+
+    fn open_file_link(&mut self, file: &FileLink) {
+        let Some(path) = self.resolve_file_link(file) else {
+            log::warn!("file link does not exist: {}", file.path);
+            return;
+        };
+        let configured = self.settings.link_editor.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let env_editor = if configured.is_none() {
+            ["VISUAL", "EDITOR"]
+                .into_iter()
+                .find_map(|key| std::env::var(key).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+        } else {
+            None
+        };
+        let editor = configured.or(env_editor.as_deref());
+        let cwd = self.working_directory();
+        match file_editor_command(editor, &self.settings.open_command, &path, file.line, file.col) {
+            EditorLaunch::Detached(argv) => {
+                let Some((program, args)) = argv.split_first() else { return };
+                let mut command = Command::new(program);
+                command.args(args);
+                if let Some(dir) = cwd {
+                    command.current_dir(dir);
+                }
+                spawn_detached(command);
+            }
+            EditorLaunch::Terminal(argv) => {
+                self.window_request = Some(Launch { command: Some(argv), cwd, ..Launch::default() });
+            }
+        }
     }
 
     /// Underlines the link under the pointer while Ctrl is held.
@@ -2641,8 +2663,15 @@ impl Session {
         let modes = self.shared.term.lock().modes();
         let link = if self.link_modifier() && !self.mouse_reporting(modes) {
             let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
-            let term = self.shared.term.lock();
-            term.link_at(term.viewport_point(row, col))
+            let candidate = {
+                let term = self.shared.term.lock();
+                term.link_at(term.viewport_point(row, col))
+            };
+            if candidate == self.hovered_link {
+                candidate
+            } else {
+                candidate.filter(|link| link.file.as_ref().is_none_or(|file| self.resolve_file_link(file).is_some()))
+            }
         } else {
             None
         };
@@ -2929,7 +2958,10 @@ impl Session {
             && self.link_modifier()
             && let Some(link) = self.hovered_link.clone()
         {
-            self.open_link(&link.uri);
+            match &link.file {
+                Some(file) => self.open_file_link(file),
+                None => self.open_link(&link.uri),
+            }
             return;
         }
         let (x, y) = self.mouse.position;
@@ -3938,6 +3970,196 @@ fn random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How a clicked `path:line[:col]` file link should be launched.
+#[derive(Debug, PartialEq, Eq)]
+enum EditorLaunch {
+    /// GUI editor or OS opener spawned detached.
+    Detached(Vec<String>),
+    /// Terminal editor opened in a new tron window.
+    Terminal(Vec<String>),
+}
+
+/// Resolves a file link path to an absolute path, expanding `~/` and joining
+/// relative paths onto `cwd`. Returns `None` when a relative or `~/` path has no base.
+fn resolve_file_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Some(home?.join(rest));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() { Some(path.to_path_buf()) } else { Some(cwd?.join(path)) }
+}
+
+/// Splits a command string into argv words, honoring single quotes, double quotes
+/// and backslash escapes outside single quotes.
+fn split_command_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\'
+                    && matches!(chars.peek(), Some('"' | '\\'))
+                    && let Some(escaped) = chars.next()
+                {
+                    current.push(escaped);
+                } else {
+                    current.push(c);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                        in_word = true;
+                    }
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    current.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
+/// Builds the command to open `path` at `line` (and optional `col`) with `editor`,
+/// or falls back to `open_command` with the bare file path when no editor is set.
+fn file_editor_command(
+    editor: Option<&str>,
+    open_command: &str,
+    path: &Path,
+    line: u32,
+    col: Option<u32>,
+) -> EditorLaunch {
+    let path_str = path.to_string_lossy().into_owned();
+    let Some(mut words) = editor.map(split_command_words).filter(|w| !w.is_empty()) else {
+        return EditorLaunch::Detached(vec![open_command.to_owned(), path_str]);
+    };
+    let name =
+        Path::new(&words[0]).file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    let is_tui = matches!(
+        name.as_str(),
+        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "micro" | "kak" | "joe" | "jed" | "pico" | "mg" | "fresh"
+    ) || (name == "emacs"
+        && words[1..].iter().any(|a| matches!(a.as_str(), "-nw" | "--no-window-system")))
+        || (name == "emacsclient" && words[1..].iter().any(|a| matches!(a.as_str(), "-t" | "-nw" | "--tty")));
+
+    let has_template = words[1..].iter().any(|a| a.contains("{path}") || a.contains("{line}") || a.contains("{col}"));
+    if has_template {
+        let line_s = line.to_string();
+        let col_s = col.unwrap_or(1).to_string();
+        let mut had_path = false;
+        for arg in &mut words[1..] {
+            if arg.contains("{path}") {
+                had_path = true;
+            }
+            *arg = arg.replace("{path}", &path_str).replace("{line}", &line_s).replace("{col}", &col_s);
+        }
+        if !had_path {
+            words.push(path_str);
+        }
+    } else {
+        let colon = match col {
+            Some(c) => format!("{path_str}:{line}:{c}"),
+            None => format!("{path_str}:{line}"),
+        };
+        match name.as_str() {
+            "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "antigravity" => {
+                if !words[1..].iter().any(|a| matches!(a.as_str(), "--goto" | "-g")) {
+                    words.push("--goto".into());
+                }
+                words.push(colon);
+            }
+            "zed" | "zeditor" | "subl" | "sublime_text" | "mate" | "fleet" | "hx" | "helix" | "micro" | "fresh" => {
+                words.push(colon);
+            }
+            "nvim" | "vim" | "gvim" | "mvim" | "neovide" => {
+                words.push(match col {
+                    Some(c) => format!("+call cursor({line},{c})"),
+                    None => format!("+{line}"),
+                });
+                words.push("--".into());
+                words.push(path_str);
+            }
+            "vi" | "joe" | "jed" | "pico" | "mg" => {
+                words.push(format!("+{line}"));
+                words.push(path_str);
+            }
+            "nano" => {
+                words.push(match col {
+                    Some(c) => format!("+{line},{c}"),
+                    None => format!("+{line}"),
+                });
+                words.push("--".into());
+                words.push(path_str);
+            }
+            "kak" => {
+                words.push(match col {
+                    Some(c) => format!("+{line}:{c}"),
+                    None => format!("+{line}"),
+                });
+                words.push("--".into());
+                words.push(path_str);
+            }
+            "emacs" | "emacsclient" => {
+                words.push(match col {
+                    Some(c) => format!("+{line}:{c}"),
+                    None => format!("+{line}"),
+                });
+                words.push(path_str);
+            }
+            "kate" => {
+                words.push("-l".into());
+                words.push(line.to_string());
+                if let Some(c) = col {
+                    words.push("-c".into());
+                    words.push(c.to_string());
+                }
+                words.push(path_str);
+            }
+            "idea" | "goland" | "pycharm" | "rustrover" | "clion" | "webstorm" | "rubymine" | "phpstorm" | "rider"
+            | "datagrip" | "studio" => {
+                words.push("--line".into());
+                words.push(line.to_string());
+                if let Some(c) = col {
+                    words.push("--column".into());
+                    words.push(c.to_string());
+                }
+                words.push(path_str);
+            }
+            _ => words.push(path_str),
+        }
+    }
+    if is_tui { EditorLaunch::Terminal(words) } else { EditorLaunch::Detached(words) }
+}
+
 /// Runs a program without waiting for it, reaping it on a helper thread.
 fn spawn_detached(mut command: Command) {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -4521,5 +4743,78 @@ mod tests {
         assert_eq!(file_uri_path("file://localhost/etc/hosts").as_deref(), Some("/etc/hosts"));
         assert_eq!(file_uri_path("file://server/share/x"), None);
         assert_eq!(file_uri_path("https://example.com/"), None);
+    }
+
+    #[test]
+    fn file_link_paths_resolve_relative_and_home() {
+        let cwd = Path::new("/work/repo");
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            resolve_file_path("src/main.rs", Some(cwd), Some(home)),
+            Some(PathBuf::from("/work/repo/src/main.rs"))
+        );
+        assert_eq!(resolve_file_path("~/notes.md", Some(cwd), Some(home)), Some(PathBuf::from("/Users/me/notes.md")));
+        assert_eq!(resolve_file_path("/etc/hosts", None, None), Some(PathBuf::from("/etc/hosts")));
+        assert_eq!(resolve_file_path("src/main.rs", None, Some(home)), None);
+        assert_eq!(resolve_file_path("~/notes.md", Some(cwd), None), None);
+    }
+
+    #[test]
+    fn file_link_editors_build_gui_tui_template_and_fallback_commands() {
+        let path = Path::new("/work/src/main.rs");
+        assert_eq!(
+            file_editor_command(None, "open", path, 42, Some(5)),
+            EditorLaunch::Detached(vec!["open".into(), "/work/src/main.rs".into()])
+        );
+        assert_eq!(
+            file_editor_command(Some("code"), "open", path, 42, Some(5)),
+            EditorLaunch::Detached(vec!["code".into(), "--goto".into(), "/work/src/main.rs:42:5".into()])
+        );
+        assert_eq!(
+            file_editor_command(Some("/opt/homebrew/bin/nvim"), "open", path, 42, Some(5)),
+            EditorLaunch::Terminal(vec![
+                "/opt/homebrew/bin/nvim".into(),
+                "+call cursor(42,5)".into(),
+                "--".into(),
+                "/work/src/main.rs".into(),
+            ])
+        );
+        assert_eq!(
+            file_editor_command(Some("nvim"), "open", path, 42, None),
+            EditorLaunch::Terminal(vec!["nvim".into(), "+42".into(), "--".into(), "/work/src/main.rs".into()])
+        );
+        assert_eq!(
+            file_editor_command(Some("fresh"), "open", path, 42, Some(5)),
+            EditorLaunch::Terminal(vec!["fresh".into(), "/work/src/main.rs:42:5".into()])
+        );
+        assert_eq!(
+            file_editor_command(Some("hx"), "open", path, 42, None),
+            EditorLaunch::Terminal(vec!["hx".into(), "/work/src/main.rs:42".into()])
+        );
+        assert_eq!(
+            file_editor_command(Some("emacs -nw"), "open", path, 42, Some(5)),
+            EditorLaunch::Terminal(vec!["emacs".into(), "-nw".into(), "+42:5".into(), "/work/src/main.rs".into()])
+        );
+        assert_eq!(
+            file_editor_command(
+                Some("\"/Applications/My Editor.app/bin/ed\" --line {line} --col {col} {path}"),
+                "open",
+                path,
+                42,
+                None,
+            ),
+            EditorLaunch::Detached(vec![
+                "/Applications/My Editor.app/bin/ed".into(),
+                "--line".into(),
+                "42".into(),
+                "--col".into(),
+                "1".into(),
+                "/work/src/main.rs".into(),
+            ])
+        );
+        assert_eq!(
+            file_editor_command(Some("custom-ed"), "open", path, 42, Some(5)),
+            EditorLaunch::Detached(vec!["custom-ed".into(), "/work/src/main.rs".into()])
+        );
     }
 }

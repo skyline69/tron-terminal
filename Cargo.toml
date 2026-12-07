@@ -107,8 +107,8 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 
 [profile.release]
-lto = "thin"
-codegen-units = 16
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true
 

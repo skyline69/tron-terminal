@@ -88,7 +88,7 @@ pub struct Hyperlink {
     pub uri: String,
 }
 
-/// A link under the pointer: an OSC 8 hyperlink or a detected URL.
+/// A link under the pointer: an OSC 8 hyperlink, a detected URL or a file reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkMatch {
     pub uri: String,
@@ -97,6 +97,8 @@ pub struct LinkMatch {
     pub end: Point,
     /// Set for OSC 8 links: every cell with this id belongs to the link.
     pub id: Option<u16>,
+    /// Set for detected `path:line[:col]` file references.
+    pub file: Option<crate::text::FileLink>,
 }
 
 enum DcsRequest {
@@ -532,7 +534,8 @@ impl Terminal {
         id.checked_sub(1).and_then(|i| self.links.get(usize::from(i)))
     }
 
-    /// The link at an absolute cell position: OSC 8 hyperlinks first, then URLs in the text.
+    /// The link at an absolute cell position: OSC 8 hyperlinks first, then URLs,
+    /// then `path:line[:col]` file references.
     pub fn link_at(&self, point: Point) -> Option<LinkMatch> {
         let grid = self.grid();
         let logical = crate::text::LogicalLine::at(grid, point.line)?;
@@ -558,14 +561,25 @@ impl Terminal {
                 start: logical.points[first],
                 end: logical.points[last],
                 id: Some(link),
+                file: None,
             });
         }
-        let (first, last) = logical.url_at(point).or_else(|| logical.file_link_at(point))?;
+        if let Some((first, last)) = logical.url_at(point) {
+            return Some(LinkMatch {
+                uri: logical.text(first, last),
+                start: logical.points[first],
+                end: logical.points[last],
+                id: None,
+                file: None,
+            });
+        }
+        let (first, last, file) = logical.file_link_at(point)?;
         Some(LinkMatch {
             uri: logical.text(first, last),
             start: logical.points[first],
             end: logical.points[last],
             id: None,
+            file: Some(file),
         })
     }
 
@@ -3408,6 +3422,13 @@ mod tests {
         let found = plain.link_at(plain.viewport_point(0, 10)).unwrap();
         assert_eq!(found.uri, "https://a.b/c");
         assert_eq!(found.id, None);
+        assert_eq!(found.file, None);
+
+        let file_term = term(40, 2, b"  --> src/main.rs:12:4\r\n");
+        let found = file_term.link_at(file_term.viewport_point(0, 10)).unwrap();
+        assert_eq!(found.uri, "src/main.rs:12:4");
+        assert_eq!(found.id, None);
+        assert_eq!(found.file, Some(crate::FileLink { path: "src/main.rs".into(), line: 12, col: Some(4) }));
     }
 
     #[test]
