@@ -696,11 +696,15 @@ pub struct BellConfig {
 pub struct LinkConfig {
     /// Program that opens links clicked with Ctrl (Command on macOS).
     pub open_command: String,
+    /// Editor command that opens `path:line[:col]` file links, for example
+    /// `"code"`, `"zed"`, `"nvim"` or `"code --goto {path}:{line}:{col}"`.
+    /// Default: `$VISUAL`, then `$EDITOR`, else `open_command` with the file path.
+    pub editor: Option<String>,
 }
 
 impl Default for LinkConfig {
     fn default() -> Self {
-        Self { open_command: OPEN_COMMAND.into() }
+        Self { open_command: OPEN_COMMAND.into(), editor: None }
     }
 }
 
@@ -1108,6 +1112,9 @@ mod tests {
         assert_eq!(config.font.family, "monospace");
         assert!(config.font.ligatures && config.font.bidi);
         assert_eq!(config.notifications.mode, NotifyMode::Unfocused);
+        assert_eq!(config.links.editor, None);
+        let with_editor = Config::parse("[links]\neditor = \"code --goto {path}:{line}:{col}\"").unwrap();
+        assert_eq!(with_editor.links.editor.as_deref(), Some("code --goto {path}:{line}:{col}"));
     }
 
     #[test]

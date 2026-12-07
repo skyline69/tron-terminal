@@ -146,6 +146,9 @@ mode = "attention"
 # Program that opens links clicked with Ctrl (Command on macOS).
 # Default: xdg-open, open on macOS.
 # open_command = "xdg-open"
+# Editor that opens file:line[:col] links, or a template with {path}, {line} and {col}.
+# Default: $VISUAL, then $EDITOR, else open_command with the file path.
+# editor = "code --goto {path}:{line}:{col}"
 
 [notifications]
 # Desktop notifications from applications (OSC 9, 99 and 777): never,
