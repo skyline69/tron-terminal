@@ -339,7 +339,8 @@ impl FontSystem {
     /// Non-finite values disable thickening. Does not change shaping or cell metrics.
     /// Callers must invalidate cached glyph bitmaps after changing this setting.
     pub fn set_thicken(&mut self, strength: f32) {
-        self.thicken = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        let clamped = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        self.thicken = if clamped == 0.0 { 0.0 } else { clamped };
     }
 
     /// Families tried before system fallback for characters the main font lacks.
@@ -655,9 +656,9 @@ impl FontSystem {
             Source::Bitmap(StrikeWith::BestFit),
         ]);
         render.format(Format::Alpha);
-        let bold_strength = size_px / 32.0;
-        let strength = if face.embolden { bold_strength } else { 0.0 } + self.thicken * bold_strength;
-        if strength != 0.0 {
+        let factor = if face.embolden { 1.0 } else { 0.0 } + self.thicken;
+        let strength = factor * (size_px / 32.0);
+        if strength > 0.0 {
             // One call: Swash replaces, rather than accumulates, the strength.
             // Only monochrome outlines are affected; bitmap and color glyphs are not.
             render.embolden(strength);
@@ -904,9 +905,17 @@ mod tests {
     #[test]
     fn thickening_setter_bounds_direct_api_inputs() {
         let mut fonts = FontSystem::new("monospace", 12.0, 1.0).unwrap();
-        for (input, expected) in [(0.25, 0.25), (-1.0, 0.0), (2.0, 1.0), (f32::NAN, 0.0), (f32::INFINITY, 0.0)] {
+        for (input, expected) in [
+            (0.25, 0.25_f32),
+            (-0.0, 0.0),
+            (-1.0, 0.0),
+            (2.0, 1.0),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+        ] {
             fonts.set_thicken(input);
-            assert_eq!(fonts.thicken, expected);
+            assert_eq!(fonts.thicken.to_bits(), expected.to_bits());
         }
     }
 
@@ -914,7 +923,7 @@ mod tests {
     #[test]
     fn thickening_leaves_color_emoji_unchanged() {
         let mut fonts = FontSystem::new("Apple Color Emoji", 12.0, 1.0).unwrap();
-        let key = fonts.glyph('😀', Style::Regular).expect("Apple Color Emoji has grinning face");
+        let key = fonts.glyph('\u{1F600}', Style::Regular).expect("Apple Color Emoji has grinning face");
         let original = fonts.rasterize(key).unwrap();
         assert_eq!(original.format, GlyphFormat::Color);
         fonts.set_thicken(1.0);

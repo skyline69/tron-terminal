@@ -69,3 +69,35 @@ fn kept_rows_draw_the_same_pixels_as_rebuilt_ones() {
         }
     }
 }
+
+#[test]
+fn font_thickening_reload_updates_rendered_pixels_and_restores_at_zero() {
+    let Ok(mut fonts) = FontSystem::new("monospace", 12.0, 1.0) else {
+        eprintln!("skipped: no monospace font");
+        return;
+    };
+    let (cols, rows) = (20, 4);
+    let Ok(mut bench) = CellBench::new(&fonts, cols, rows) else {
+        eprintln!("skipped: no GPU");
+        return;
+    };
+    let mut term = Terminal::new(cols, rows, 100);
+    let mut parser = Parser::new();
+    let mut snapshot = Snapshot::default();
+    parser.advance(&mut term, b"Hello \x1b[1mBold\x1b[0m 0123");
+    term.snapshot(&mut snapshot);
+
+    bench.frame(&snapshot, &mut fonts);
+    let normal = bench.pixels();
+
+    fonts.set_thicken(0.5);
+    bench.set_metrics(&fonts);
+    bench.frame(&snapshot, &mut fonts);
+    let thickened = bench.pixels();
+    assert_ne!(normal, thickened, "thickening must rebuild cached glyph bitmaps");
+
+    fonts.set_thicken(0.0);
+    bench.set_metrics(&fonts);
+    bench.frame(&snapshot, &mut fonts);
+    assert_eq!(bench.pixels(), normal, "returning thickening to zero must restore pixels");
+}

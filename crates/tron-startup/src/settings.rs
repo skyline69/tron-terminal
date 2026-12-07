@@ -84,8 +84,8 @@ pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
         setting(
             "font.thicken",
             "Font thickening",
-            "Extra outline weight. 0 keeps the original strokes; 1 adds one synthetic-bold increment. \
-             Cell spacing, color glyphs and generated box drawing are unchanged.",
+            "Extra outline weight, from 0 (original) to 1 (synthetic bold). \
+             Cell spacing, color glyphs and box drawing stay unchanged.",
             Kind::Float { min: 0.0, max: 1.0, step: 0.05 },
         ),
         setting("font.bidi", "Right-to-left text", "Show Arabic and Hebrew in reading order.", Kind::Bool),
@@ -202,6 +202,15 @@ fn name(value: impl std::fmt::Debug) -> toml::Value {
     toml::Value::String(format!("{value:?}").to_lowercase())
 }
 
+/// Widens an `f32` through its shortest decimal representation so values such as
+/// `0.8` do not pick up binary widening noise in the UI or saved diffs.
+fn clean_f32(value: f32) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return 0.0;
+    }
+    value.to_string().parse().expect("a finite displayed f32 is a valid f64")
+}
+
 /// Values of every setting in a configuration.
 pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
     use toml::Value::{Boolean, Float, Integer, String};
@@ -210,15 +219,12 @@ pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
         Some(true) => EVERY_LAUNCH,
         Some(false) => NEVER,
     };
-    // Preserve custom decimal values without widening f32 noise (e.g. 0.8) into
-    // the UI's f64 values, which would show a false change after saving/reloading.
-    let thicken = config.font.thicken.to_string().parse().expect("a displayed f32 is a valid f64");
     BTreeMap::from([
         ("font.family", String(config.font.family.clone())),
-        ("font.size", Float(f64::from(config.font.size))),
+        ("font.size", Float(clean_f32(config.font.size))),
         ("font.ligatures", Boolean(config.font.ligatures)),
         ("font.hinting", name(config.font.hinting)),
-        ("font.thicken", Float(thicken)),
+        ("font.thicken", Float(clean_f32(config.font.thicken))),
         ("font.bidi", Boolean(config.font.bidi)),
         ("window.opacity", Float((f64::from(config.window.opacity) * 100.0).round() / 100.0)),
         ("window.blur", Boolean(config.window.blur)),
@@ -252,8 +258,21 @@ pub fn step(setting: &Setting, value: &toml::Value, delta: isize) -> toml::Value
             toml::Value::String(values[index.rem_euclid(values.len() as isize) as usize].clone())
         }
         (Kind::Float { min, max, step }, toml::Value::Float(current)) => {
-            let next = ((current / step).round() + delta as f64) * step;
-            toml::Value::Float((next.clamp(*min, *max) * 1000.0).round() / 1000.0)
+            if delta == 0 {
+                let clamped = current.clamp(*min, *max);
+                return toml::Value::Float(if clamped == 0.0 { 0.0 } else { clamped });
+            }
+            let steps = current / step;
+            let nearest = steps.round();
+            let target = if (steps - nearest).abs() < 1e-6 {
+                nearest + delta as f64
+            } else if delta > 0 {
+                steps.ceil() + (delta - 1) as f64
+            } else {
+                steps.floor() + (delta + 1) as f64
+            };
+            let next = ((target * step).clamp(*min, *max) * 1000.0).round() / 1000.0;
+            toml::Value::Float(if next == 0.0 { 0.0 } else { next })
         }
         (Kind::Integer { min, max, step }, toml::Value::Integer(current)) => {
             let next = (current / step + delta as i64) * step;
@@ -270,8 +289,9 @@ pub fn display(value: &toml::Value) -> String {
         toml::Value::Boolean(false) => "off".to_owned(),
         toml::Value::String(text) => text.clone(),
         toml::Value::Float(number) => {
-            let text = format!("{number:.2}");
-            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+            let text = format!("{number:.4}");
+            let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+            if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
         }
         toml::Value::Integer(number) => number.to_string(),
         toml::Value::Array(items) => {
@@ -513,6 +533,14 @@ mod tests {
         }
         let custom = Config::parse("[font]\nthicken = 0.1234").unwrap();
         assert_eq!(read(&custom)[setting.key], toml::Value::Float(0.1234));
+        assert_eq!(display(&read(&custom)[setting.key]), "0.1234");
+        assert_eq!(display(&toml::Value::Float(-0.0)), "0");
+        // Stepping from a custom off-grid value lands on the adjacent grid step in either direction.
+        assert_eq!(step(setting, &toml::Value::Float(0.1234), 1), toml::Value::Float(0.15));
+        assert_eq!(step(setting, &toml::Value::Float(0.1234), -1), toml::Value::Float(0.1));
+        assert_eq!(step(setting, &toml::Value::Float(0.126), 1), toml::Value::Float(0.15));
+        assert_eq!(step(setting, &toml::Value::Float(0.126), -1), toml::Value::Float(0.1));
+        assert_eq!(step(setting, &toml::Value::Float(0.1234), 0), toml::Value::Float(0.1234));
     }
 
     #[test]

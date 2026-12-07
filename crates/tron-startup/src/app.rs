@@ -1911,6 +1911,29 @@ mod tests {
     }
 
     #[test]
+    fn font_thickening_custom_value_displays_steps_and_fits_narrow_help() {
+        let mut custom = catalog();
+        custom.config.font.thicken = 0.1234;
+        let mut app = App::new(true, custom, &[]);
+        app.apply(Command::Select(Tab::Settings), Rect::default());
+        let index = app.settings.iter().position(|s| s.key == "font.thicken").unwrap();
+        app.apply(Command::Move(index as isize), Rect::default());
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow.draw(|frame| app.draw(frame, Duration::from_secs(2))).unwrap();
+        let text: String = narrow
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains("‹ 0.1234 ›"), "{text}");
+        assert!(text.contains("stay unchanged."), "help text truncated at 80 columns:\n{text}");
+        app.apply(app.on_key(key(KeyCode::Left)), Rect::default());
+        assert_eq!(app.choices.settings["font.thicken"], toml::Value::Float(0.1));
+    }
+
+    #[test]
     fn saving_asks_first_and_writes_the_file() {
         let dir = std::env::temp_dir().join(format!("tron-startup-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

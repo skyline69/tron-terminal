@@ -328,7 +328,8 @@ fn deserialize_thicken<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return Err(serde::de::Error::custom("font.thicken must be a finite number between 0 and 1"));
     }
-    Ok(value as f32)
+    let value = value as f32;
+    Ok(if value == 0.0 { 0.0 } else { value })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1118,10 +1119,16 @@ mod tests {
 
     #[test]
     fn font_thickening_accepts_the_supported_range() {
-        for value in ["0", "0.0", "0.25", "1", "1.0"] {
+        for value in ["0", "0.0", "-0.0", "0.25", "1", "1.0"] {
             let config = Config::parse(&format!("[font]\nthicken = {value}")).unwrap();
             assert_eq!(config.font.thicken, value.parse::<f32>().unwrap());
+            assert!(!config.font.thicken.is_sign_negative(), "normalized {value}");
         }
+        let paths = temp_paths("thicken-overlay");
+        std::fs::write(&paths.config_file, "[font]\nthicken = 1\n").unwrap();
+        let merged = Config::with_overlay(Some(&paths), "theme = \"nord\"\n").unwrap();
+        assert_eq!(merged.font.thicken, 1.0);
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
     }
 
     #[test]
