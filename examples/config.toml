@@ -36,6 +36,9 @@ ligatures = true
 # variations = { wght = 450, wdth = 90 }
 # Outline hinting: auto (on below 1.5x scale), on or off.
 hinting = "auto"
+# Extra outline weight, from 0.0 to 1.0 (a fraction of synthetic bold).
+# Adds weight to text without changing cell spacing.
+thicken = 0.0
 # Reorder rows with right-to-left text (Arabic, Hebrew) for display.
 bidi = true
 

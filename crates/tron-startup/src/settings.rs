@@ -81,6 +81,13 @@ pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
             "Fit glyph outlines to the pixel grid. Auto hints on low density screens.",
             choice(&["auto", "on", "off"]),
         ),
+        setting(
+            "font.thicken",
+            "Font thickening",
+            "Extra outline weight, from 0 (original) to 1 (synthetic bold). \
+             Cell spacing, color glyphs and box drawing stay unchanged.",
+            Kind::Float { min: 0.0, max: 1.0, step: 0.05 },
+        ),
         setting("font.bidi", "Right-to-left text", "Show Arabic and Hebrew in reading order.", Kind::Bool),
         setting(
             "window.opacity",
@@ -195,6 +202,15 @@ fn name(value: impl std::fmt::Debug) -> toml::Value {
     toml::Value::String(format!("{value:?}").to_lowercase())
 }
 
+/// Widens an `f32` through its shortest decimal representation so values such as
+/// `0.8` do not pick up binary widening noise in the UI or saved diffs.
+fn clean_f32(value: f32) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return 0.0;
+    }
+    value.to_string().parse().expect("a finite displayed f32 is a valid f64")
+}
+
 /// Values of every setting in a configuration.
 pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
     use toml::Value::{Boolean, Float, Integer, String};
@@ -205,9 +221,10 @@ pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
     };
     BTreeMap::from([
         ("font.family", String(config.font.family.clone())),
-        ("font.size", Float(f64::from(config.font.size))),
+        ("font.size", Float(clean_f32(config.font.size))),
         ("font.ligatures", Boolean(config.font.ligatures)),
         ("font.hinting", name(config.font.hinting)),
+        ("font.thicken", Float(clean_f32(config.font.thicken))),
         ("font.bidi", Boolean(config.font.bidi)),
         ("window.opacity", Float((f64::from(config.window.opacity) * 100.0).round() / 100.0)),
         ("window.blur", Boolean(config.window.blur)),
@@ -241,8 +258,21 @@ pub fn step(setting: &Setting, value: &toml::Value, delta: isize) -> toml::Value
             toml::Value::String(values[index.rem_euclid(values.len() as isize) as usize].clone())
         }
         (Kind::Float { min, max, step }, toml::Value::Float(current)) => {
-            let next = ((current / step).round() + delta as f64) * step;
-            toml::Value::Float((next.clamp(*min, *max) * 1000.0).round() / 1000.0)
+            if delta == 0 {
+                let clamped = current.clamp(*min, *max);
+                return toml::Value::Float(if clamped == 0.0 { 0.0 } else { clamped });
+            }
+            let steps = current / step;
+            let nearest = steps.round();
+            let target = if (steps - nearest).abs() < 1e-6 {
+                nearest + delta as f64
+            } else if delta > 0 {
+                steps.ceil() + (delta - 1) as f64
+            } else {
+                steps.floor() + (delta + 1) as f64
+            };
+            let next = ((target * step).clamp(*min, *max) * 1000.0).round() / 1000.0;
+            toml::Value::Float(if next == 0.0 { 0.0 } else { next })
         }
         (Kind::Integer { min, max, step }, toml::Value::Integer(current)) => {
             let next = (current / step + delta as i64) * step;
@@ -259,8 +289,9 @@ pub fn display(value: &toml::Value) -> String {
         toml::Value::Boolean(false) => "off".to_owned(),
         toml::Value::String(text) => text.clone(),
         toml::Value::Float(number) => {
-            let text = format!("{number:.2}");
-            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+            let text = format!("{number:.4}");
+            let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+            if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
         }
         toml::Value::Integer(number) => number.to_string(),
         toml::Value::Array(items) => {
@@ -478,6 +509,64 @@ mod tests {
         assert_eq!(fps_choices(Some(100)), choice(&[DISPLAY_RATE, "100", "90", "75", "60", "30", "15"]));
         assert_eq!(display(&toml::Value::Float(0.85)), "0.85");
         assert_eq!(display(&toml::Value::Float(12.0)), "12");
+    }
+
+    #[test]
+    fn font_thickening_steps_and_previews_without_rounding_drift() {
+        let settings = list(&[], None);
+        let index = settings.iter().position(|s| s.key == "font.thicken").unwrap();
+        let setting = &settings[index];
+        assert_eq!(settings[index - 1].key, "font.hinting");
+        assert_eq!(setting.label, "Font thickening");
+        assert_eq!(setting.kind, Kind::Float { min: 0.0, max: 1.0, step: 0.05 });
+        assert_eq!(read(&Config::default())[setting.key], toml::Value::Float(0.0));
+        assert_eq!(step(setting, &toml::Value::Float(0.0), -1), toml::Value::Float(0.0));
+        assert_eq!(step(setting, &toml::Value::Float(1.0), 1), toml::Value::Float(1.0));
+        for i in 0..=20 {
+            let expected = toml::Value::Float(f64::from(i) / 20.0);
+            assert_eq!(step(setting, &toml::Value::Float(0.0), i as isize), expected);
+            let mut choices = Choices::from_config(&Config::default());
+            choices.settings.insert(setting.key, expected.clone());
+            let config = Config::parse(&choices.overlay("tron", &[])).unwrap();
+            assert_eq!(read(&config)[setting.key], expected);
+            assert!(Choices::from_config(&config).changes(&choices, &settings).is_empty());
+        }
+        let custom = Config::parse("[font]\nthicken = 0.1234").unwrap();
+        assert_eq!(read(&custom)[setting.key], toml::Value::Float(0.1234));
+        assert_eq!(display(&read(&custom)[setting.key]), "0.1234");
+        assert_eq!(display(&toml::Value::Float(-0.0)), "0");
+        // Stepping from a custom off-grid value lands on the adjacent grid step in either direction.
+        assert_eq!(step(setting, &toml::Value::Float(0.1234), 1), toml::Value::Float(0.15));
+        assert_eq!(step(setting, &toml::Value::Float(0.1234), -1), toml::Value::Float(0.1));
+        assert_eq!(step(setting, &toml::Value::Float(0.126), 1), toml::Value::Float(0.15));
+        assert_eq!(step(setting, &toml::Value::Float(0.126), -1), toml::Value::Float(0.1));
+        assert_eq!(step(setting, &toml::Value::Float(0.1234), 0), toml::Value::Float(0.1234));
+    }
+
+    #[test]
+    fn font_thickening_saves_and_reloads_without_changing_other_settings() {
+        for (name, initial) in [("unset", ""), ("set", "thicken = 0.75\n")] {
+            let paths = temp_paths(&format!("thicken-{name}"));
+            std::fs::create_dir_all(&paths.config_dir).unwrap();
+            std::fs::write(&paths.config_file, format!("# my settings\n[font]\nsize = 12.0 # keep size\n{initial}"))
+                .unwrap();
+            let mut saved = Choices::from_config(&Config::load(&paths).unwrap());
+            for strength in [0.8, 1.0, 0.0] {
+                let mut choices = saved.clone();
+                choices.settings.insert("font.thicken", toml::Value::Float(strength));
+                choices.save(&saved, &paths).unwrap();
+                let text = std::fs::read_to_string(&paths.config_file).unwrap();
+                assert!(text.starts_with("# my settings\n"), "{text}");
+                assert!(text.contains("size = 12.0 # keep size"), "{text}");
+                let written = Config::load(&paths).unwrap();
+                assert_eq!(written.font.thicken, strength as f32);
+                let loaded = Choices::from_config(&written);
+                assert_eq!(loaded, choices);
+                assert!(loaded.changes(&choices, &list(&[], None)).is_empty());
+                saved = loaded;
+            }
+            std::fs::remove_dir_all(&paths.config_dir).unwrap();
+        }
     }
 
     #[test]
