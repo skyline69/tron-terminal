@@ -44,6 +44,19 @@ pub fn path_with(dir: &Path) -> OsString {
     value
 }
 
+/// Returns `true` if `xterm-tron` is already found in the default terminfo
+/// search paths without needing `TERMINFO_DIRS`.
+pub fn is_system_installed() -> bool {
+    Command::new("infocmp")
+        .arg("xterm-tron")
+        .env_remove("TERMINFO")
+        .env_remove("TERMINFO_DIRS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Returns the directory holding the compiled entry, compiling it when needed.
 pub fn install(data_dir: &Path) -> Option<PathBuf> {
     let dir = data_dir.join("terminfo");
@@ -86,12 +99,23 @@ pub fn install(data_dir: &Path) -> Option<PathBuf> {
 /// `TERMINFO_DIRS` value with `dir` first. The trailing empty entry keeps the
 /// system default directory in the search path.
 pub fn search_path(dir: &Path) -> OsString {
-    let mut value = OsString::from(dir);
-    value.push(":");
+    let mut paths: Vec<PathBuf> = Vec::new();
     if let Some(existing) = std::env::var_os("TERMINFO_DIRS") {
-        value.push(existing);
+        for entry in std::env::split_paths(&existing) {
+            if !entry.as_os_str().is_empty() && !paths.contains(&entry) {
+                paths.push(entry);
+            }
+        }
     }
-    value
+    if !paths.iter().any(|entry| entry == dir) {
+        paths.push(dir.to_path_buf());
+    }
+    paths.push(PathBuf::new());
+    std::env::join_paths(paths).unwrap_or_else(|_| {
+        let mut fallback = OsString::from(dir);
+        fallback.push(":");
+        fallback
+    })
 }
 
 fn fingerprint(text: &str) -> String {
