@@ -609,7 +609,7 @@ impl FontSystem {
         let skew = synthesis.skew();
         // Axes chosen by the font matcher (for example wght for bold) win over user settings.
         let mut variations: Vec<([u8; 4], f32)> =
-            synthesis.variation_settings().iter().map(|(tag, value)| (tag.to_be_bytes(), *value)).collect();
+            synthesis.variation_settings().map(|(tag, value)| (tag.to_bytes(), value)).collect();
         for (tag, value) in &self.variations {
             if !variations.iter().any(|(t, _)| t == tag) {
                 variations.push((*tag, *value));

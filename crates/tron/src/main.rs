@@ -177,7 +177,7 @@ fn main() -> anyhow::Result<()> {
         .ok()
     });
 
-    event_loop.run_app(App {
+    event_loop.run_app(Box::new(App {
         cli,
         paths,
         config,
@@ -194,7 +194,7 @@ fn main() -> anyhow::Result<()> {
         max_fps: None,
         update_found,
         update_notice: None,
-    })?;
+    }))?;
     Ok(())
 }
 
