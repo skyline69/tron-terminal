@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 rustix.workspace = true
-log.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

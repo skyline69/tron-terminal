@@ -52,6 +52,11 @@ impl CellBench {
         self.cells = CellPipeline::new(&self.gpu.device, FORMAT, fonts.metrics(), PADDING, None);
     }
 
+    /// Updates metrics and clears the glyph atlases, as a font config reload does.
+    pub fn set_metrics(&mut self, fonts: &FontSystem) {
+        self.cells.set_metrics(&self.gpu.device, fonts.metrics(), PADDING);
+    }
+
     /// Moves the grid down by part of a line, as smooth scrolling does.
     pub fn set_scroll_offset(&mut self, pixels: f32) {
         self.cells.set_scroll_offset(pixels);

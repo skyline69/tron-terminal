@@ -5,13 +5,12 @@ exclude = ["fuzz"]
 default-members = ["crates/tron"]
 
 [workspace.package]
-version = "0.4.14"
+version = "0.4.15"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
 authors = ["Ö. Efe D."]
 repository = "https://github.com/skyline69/tron-terminal"
-homepage = "https://github.com/skyline69/tron-terminal"
 
 [workspace.dependencies]
 tron-core = { path = "crates/tron-core" }
@@ -23,28 +22,28 @@ tron-startup = { path = "crates/tron-startup" }
 tron-inspect = { path = "crates/tron-inspect" }
 
 accesskit = "0.25.2"
-accesskit_macos = "0.27.2"
-accesskit_unix = "0.24.1"
-anyhow = "1.0.104"
+accesskit_macos = "0.27.3"
+accesskit_unix = "0.24.2"
+anyhow = "1.0.105"
 arboard = { version = "3.7.0", default-features = false }
 base64 = "0.23.1"
 bitflags = "2.13.2"
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 flate2 = "1.1.11"
 foldhash = "0.2.0"
 gif = "0.14.2"
-fontique = "0.13.0"
-harfrust = "0.16.1"
+fontique = "0.14.0"
+harfrust = "0.16.2"
 log = "0.4.35"
-env_logger = "0.11.12"
+env_logger = "0.11.13"
 # Since 0.37 the bundled fonts are opt-in; without them the inspector draws every glyph as a box.
-egui = { version = "0.37.0", features = ["default_fonts"] }
-egui-wgpu = { version = "0.37.0", default-features = false }
+egui = { version = "0.38.0", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.0", default-features = false }
 etcetera = "0.11.0"
-memchr = "2.8.3"
+memchr = "2.8.4"
 miniz_oxide = "0.9.1"
 notify = "9.0.0"
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
@@ -79,25 +78,25 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["
 parking_lot = "0.13.0"
 png = "0.18.1"
 ratatui = "0.30.2"
-tachyonfx = { version = "0.25.2", default-features = false, features = ["std", "std-duration"] }
+tachyonfx = { version = "0.25.3", default-features = false, features = ["std", "std-duration"] }
 pollster = "1.0.3"
 rustix = { version = "1.1.6", features = ["pty", "termios", "process", "fs", "stdio", "shm", "mm", "param"] }
 smithay-clipboard = "0.7.3"
-serde = { version = "1.0.229", features = ["derive"] }
-sha2 = "0.11.1"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
 swash = "0.2.10"
 tar = { version = "0.4.46", default-features = false }
 thiserror = "2.0.21"
-toml = "1.2.2"
-toml_edit = "0.25.20"
+toml = "1.2.3"
+toml_edit = "0.25.21"
 unicode-bidi = "0.3.18"
 unicode-width = "0.2.3"
-# Only `tron update` uses it; rustls with ring needs no system TLS library or cmake.
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+# Only `tron update` uses it; rustls with aws-lc-rs needs no system TLS library or cmake.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 wgpu = "30.0.2"
-winit = "0.31.0-beta.4"
+winit = "0.31.0-beta.5"
 zune-jpeg = "0.5.15"
-zstd = { version = "0.14.4", default-features = false }
+zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
