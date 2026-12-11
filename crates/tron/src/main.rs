@@ -958,7 +958,7 @@ impl App {
             remove_env: vec![DEBUG_STARTUP_TOKEN_ENV.into()],
         };
         let data_dir = self.paths.as_ref().map(|p| p.data_dir.as_path());
-        if options.term == "xterm-tron" {
+        if options.term == "xterm-tron" && !terminfo::is_system_installed() {
             match data_dir.and_then(terminfo::install) {
                 Some(dir) => options.env.push(("TERMINFO_DIRS".into(), terminfo::search_path(&dir))),
                 None => {

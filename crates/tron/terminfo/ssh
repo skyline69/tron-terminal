@@ -84,7 +84,20 @@ while read -r name value; do
 done <<EOF
 $("$real" -G "$@" 2>/dev/null)
 EOF
-hash=$(cat "$data/terminfo/.source-hash" 2>/dev/null)
+entry=
+hash=
+case :$TERMINFO_DIRS: in
+    *:"$data/terminfo":*) hash=$(cat "$data/terminfo/.source-hash" 2>/dev/null) ;;
+esac
+if [ -z "$hash" ]; then
+    entry=$(infocmp -0 -x xterm-tron 2>/dev/null)
+    if [ -n "$entry" ]; then
+        read -r crc len _ <<EOF
+$(printf '%s\n' "$entry" | cksum)
+EOF
+        [ -n "$crc" ] && [ -n "$len" ] && hash="$crc-$len"
+    fi
+fi
 [ -n "$host" ] && [ -n "$hash" ] || fallback "$@"
 
 cache=$data/ssh-terminfo-hosts
@@ -92,7 +105,7 @@ key="$hash $user@$host:$port"
 grep -qxF -e "$key" "$cache" 2>/dev/null && exec "$real" "$@"
 [ -z "$command" ] || fallback "$@"
 
-entry=$(infocmp -0 -x xterm-tron 2>/dev/null)
+[ -n "$entry" ] || entry=$(infocmp -0 -x xterm-tron 2>/dev/null)
 [ -n "$entry" ] || fallback "$@"
 
 # The socket lives in a directory only this user can write to.
