@@ -1,7 +1,8 @@
 //! Installs the bundled `xterm-tron` terminfo entry.
 //!
-//! The source is compiled with `tic` into the data directory once per version
-//! of the source. The child process finds it through `TERMINFO_DIRS`.
+//! When `xterm-tron` is not already available in the default terminfo search
+//! paths, the source is compiled with `tic` into the data directory once per
+//! version of the source and exposed to child processes through `TERMINFO_DIRS`.
 //!
 //! Remote hosts do not have the entry. An `ssh` wrapper placed first in `PATH`
 //! copies it to each host before the first interactive session, and remembers
@@ -11,9 +12,10 @@
 //! says. A `tmux` wrapper beside the `ssh` one has it reset to the configured
 //! cursor instead.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 const SOURCE: &str = include_str!("../terminfo/xterm-tron.terminfo");
 const SSH_WRAPPER: &str = include_str!("../terminfo/ssh");
@@ -46,15 +48,25 @@ pub fn path_with(dir: &Path) -> OsString {
 
 /// Returns `true` if `xterm-tron` is already found in the default terminfo
 /// search paths without needing `TERMINFO_DIRS`.
+///
+/// Cached for the lifetime of the process so opening new windows or tabs does
+/// not invoke `infocmp` repeatedly. Always returns `false` inside a Flatpak,
+/// where the child shell runs on the host outside the sandbox.
 pub fn is_system_installed() -> bool {
-    Command::new("infocmp")
-        .arg("xterm-tron")
-        .env_remove("TERMINFO")
-        .env_remove("TERMINFO_DIRS")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    if tron_pty::in_flatpak() {
+        return false;
+    }
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        Command::new("infocmp")
+            .arg("xterm-tron")
+            .env_remove("TERMINFO")
+            .env_remove("TERMINFO_DIRS")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
 }
 
 /// Returns the directory holding the compiled entry, compiling it when needed.
@@ -96,13 +108,25 @@ pub fn install(data_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `TERMINFO_DIRS` value with `dir` first. The trailing empty entry keeps the
-/// system default directory in the search path.
+/// `TERMINFO_DIRS` value with `dir` appended as a fallback, unless it is
+/// already listed. Preserves any empty entries (which tell ncurses where to
+/// search the system defaults), adding a trailing empty entry when none is
+/// present.
 pub fn search_path(dir: &Path) -> OsString {
+    search_path_with(dir, std::env::var_os("TERMINFO_DIRS").as_deref())
+}
+
+fn search_path_with(dir: &Path, existing: Option<&OsStr>) -> OsString {
     let mut paths: Vec<PathBuf> = Vec::new();
-    if let Some(existing) = std::env::var_os("TERMINFO_DIRS") {
-        for entry in std::env::split_paths(&existing) {
-            if !entry.as_os_str().is_empty() && !paths.contains(&entry) {
+    let mut has_default = false;
+    if let Some(existing) = existing.filter(|v| !v.is_empty()) {
+        for entry in std::env::split_paths(existing) {
+            if entry.as_os_str().is_empty() {
+                if !has_default {
+                    has_default = true;
+                    paths.push(entry);
+                }
+            } else if !paths.contains(&entry) {
                 paths.push(entry);
             }
         }
@@ -110,7 +134,9 @@ pub fn search_path(dir: &Path) -> OsString {
     if !paths.iter().any(|entry| entry == dir) {
         paths.push(dir.to_path_buf());
     }
-    paths.push(PathBuf::new());
+    if !has_default {
+        paths.push(PathBuf::new());
+    }
     std::env::join_paths(paths).unwrap_or_else(|_| {
         let mut fallback = OsString::from(dir);
         fallback.push(":");
@@ -136,7 +162,7 @@ mod tests {
     use tron_pty::{Pty, SpawnOptions, WindowSize};
 
     /// Stands in for OpenSSH: logs each call, answers `-G`, and runs the remote
-    /// command locally against an empty home directory.
+    /// command locally against an isolated home directory.
     const FAKE_SSH: &str = r#"#!/bin/sh
 printf 'TERM=%s %s\n' "$TERM" "$*" >>"$FAKE_LOG"
 if [ "$1" = -G ]; then
@@ -148,9 +174,16 @@ case $last in
     "sh -c "*)
         unset TERMINFO TERMINFO_DIRS
         HOME=$FAKE_HOME
-        export HOME
+        PATH="$FAKE_REMOTE_BIN:$PATH"
+        export HOME PATH
         eval "$last" ;;
 esac
+"#;
+
+    /// Remote `infocmp` stub that checks only `$HOME/.terminfo`, isolating the
+    /// simulated host from any system-installed `xterm-tron` on the test machine.
+    const FAKE_REMOTE_INFOCMP: &str = r#"#!/bin/sh
+[ -f "$HOME/.terminfo/x/$1" ] || [ -f "$HOME/.terminfo/78/$1" ]
 "#;
 
     struct Fixture {
@@ -160,19 +193,29 @@ esac
     }
 
     impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("tron-ssh-wrapper-{}", std::process::id()));
+        fn new(name: &str, bundled: bool) -> Self {
+            let root = std::env::temp_dir().join(format!("tron-ssh-wrapper-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            let terminfo = install(&root).expect("tic compiles the entry");
+            let terminfo = if bundled {
+                install(&root).expect("tic compiles the entry")
+            } else {
+                let external = root.join("external");
+                install(&external).expect("tic compiles the entry")
+            };
             let wrapper_dir = install_wrappers(&root).unwrap();
             assert_eq!(install_wrappers(&root), Some(wrapper_dir.clone()));
 
             let fake_dir = root.join("fake");
+            let remote_bin = root.join("remote-bin");
             std::fs::create_dir_all(root.join("home")).unwrap();
             std::fs::create_dir_all(&fake_dir).unwrap();
+            std::fs::create_dir_all(&remote_bin).unwrap();
             let fake = fake_dir.join("ssh");
             std::fs::write(&fake, FAKE_SSH).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let remote_infocmp = remote_bin.join("infocmp");
+            std::fs::write(&remote_infocmp, FAKE_REMOTE_INFOCMP).unwrap();
+            std::fs::set_permissions(&remote_infocmp, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let mut path = OsString::from(&wrapper_dir);
             path.push(":");
@@ -181,10 +224,11 @@ esac
             path.push(std::env::var_os("PATH").unwrap_or_default());
             let env = vec![
                 ("PATH".into(), path),
-                ("TERMINFO_DIRS".into(), search_path(&terminfo)),
+                ("TERMINFO_DIRS".into(), search_path_with(&terminfo, None)),
                 ("XDG_RUNTIME_DIR".into(), root.clone().into()),
                 ("FAKE_LOG".into(), root.join("log").into()),
                 ("FAKE_HOME".into(), root.join("home").into()),
+                ("FAKE_REMOTE_BIN".into(), remote_bin.into()),
             ];
             Self { wrapper: wrapper_dir.join("ssh"), root, env }
         }
@@ -228,7 +272,7 @@ esac
 
     #[test]
     fn ssh_wrapper_installs_terminfo_once_per_host() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new("bundled", true);
         let cache = fixture.root.join("ssh-terminfo-hosts");
 
         let calls = fixture.run(&["-p", "2222", "user@host"], true);
@@ -259,6 +303,45 @@ esac
         assert_eq!(calls.len(), 2, "{calls:?}");
 
         std::fs::remove_dir_all(&fixture.root).unwrap();
+    }
+
+    #[test]
+    fn ssh_wrapper_works_without_bundled_terminfo() {
+        let fixture = Fixture::new("system", false);
+        assert!(!fixture.root.join("terminfo/.source-hash").exists());
+        let cache = fixture.root.join("ssh-terminfo-hosts");
+
+        let calls = fixture.run(&["-p", "2222", "user@host"], true);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[1].contains("-o ControlMaster=yes"), "{calls:?}");
+        assert!(calls[2].starts_with("TERM=xterm-tron -o ControlPath="), "{calls:?}");
+        let home = fixture.root.join("home/.terminfo");
+        assert!(home.join("x/xterm-tron").exists() || home.join("78/xterm-tron").exists());
+        assert!(std::fs::read_to_string(&cache).unwrap().ends_with(" u@h:22\n"));
+
+        // Known host: no install connection.
+        let calls = fixture.run(&["-p", "2222", "user@host"], true);
+        assert_eq!(calls.last().unwrap(), "TERM=xterm-tron -p 2222 user@host");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+
+        std::fs::remove_dir_all(&fixture.root).unwrap();
+    }
+
+    #[test]
+    fn search_path_appends_and_preserves_defaults() {
+        let dir = Path::new("/tron/terminfo");
+        assert_eq!(search_path_with(dir, None), OsStr::new("/tron/terminfo:"));
+        assert_eq!(search_path_with(dir, Some(OsStr::new(""))), OsStr::new("/tron/terminfo:"));
+        assert_eq!(search_path_with(dir, Some(OsStr::new("/a:/b"))), OsStr::new("/a:/b:/tron/terminfo:"));
+        assert_eq!(search_path_with(dir, Some(OsStr::new("/a:"))), OsStr::new("/a::/tron/terminfo"));
+        assert_eq!(search_path_with(dir, Some(OsStr::new(":/a"))), OsStr::new(":/a:/tron/terminfo"));
+        assert_eq!(search_path_with(dir, Some(OsStr::new("/a::/b"))), OsStr::new("/a::/b:/tron/terminfo"));
+        assert_eq!(search_path_with(dir, Some(OsStr::new("/tron/terminfo:"))), OsStr::new("/tron/terminfo:"));
+        assert_eq!(
+            search_path_with(dir, Some(OsStr::new("/a:/tron/terminfo:/b"))),
+            OsStr::new("/a:/tron/terminfo:/b:")
+        );
+        assert_eq!(search_path_with(dir, Some(OsStr::new(":/a:/tron/terminfo"))), OsStr::new(":/a:/tron/terminfo"));
     }
 
     #[test]
