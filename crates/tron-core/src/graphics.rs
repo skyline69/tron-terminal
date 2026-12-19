@@ -1168,6 +1168,13 @@ struct DecodedFile {
     opaque: bool,
 }
 
+/// Decodes a still PNG or JPEG image into tightly packed RGBA pixels.
+pub fn decode_image_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoded = decode_file(data)?;
+    let (rgba, _) = decoded.frames.drain(..).next().ok_or("EINVAL:empty image")?;
+    Ok((decoded.width, decoded.height, rgba))
+}
+
 /// Decodes PNG, JPEG or GIF data, recognized by its signature.
 fn decode_file(data: &[u8]) -> Result<DecodedFile, String> {
     if data.starts_with(b"\x89PNG") {

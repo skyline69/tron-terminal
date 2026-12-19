@@ -40,6 +40,8 @@ pub struct Snapshot {
     /// Copy of the terminal's [`crate::ExtendedTable`] entries.
     pub extended: Vec<Extended>,
     pub selection: Option<SelectionRange>,
+    /// Completed OSC 133 command exit marks visible in the viewport: `(prompt_line, exit_code)`.
+    pub exit_marks: Vec<(i64, i32)>,
     pub graphics_generation: u64,
     pub placements: Vec<Placement>,
     pub images: HashMap<u32, Image>,

@@ -30,6 +30,61 @@ pub enum Layer {
     AboveText = 2,
 }
 
+/// How a background image is fitted to the viewport.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundImageFit {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+}
+
+/// Decoded background image pixels (un-premultiplied RGBA8) and display options.
+pub struct BackgroundImageData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub opacity: f32,
+    pub fit: BackgroundImageFit,
+}
+
+struct BackgroundImage {
+    size: (u32, u32),
+    fit: BackgroundImageFit,
+    bind_group: wgpu::BindGroup,
+    buffer: wgpu::Buffer,
+}
+
+/// Computes `(pos, size, uv)` for fitting an image of `(img_w, img_h)` into `(vp_w, vp_h)`.
+pub fn background_image_quad(
+    img: (u32, u32),
+    viewport: [f32; 2],
+    fit: BackgroundImageFit,
+) -> ([f32; 2], [f32; 2], [f32; 4]) {
+    let (iw, ih) = (img.0.max(1) as f32, img.1.max(1) as f32);
+    let (vw, vh) = (viewport[0].max(1.0), viewport[1].max(1.0));
+    match fit {
+        BackgroundImageFit::Stretch => ([0.0, 0.0], [vw, vh], [0.0, 0.0, 1.0, 1.0]),
+        BackgroundImageFit::Contain => {
+            let scale = (vw / iw).min(vh / ih);
+            let (w, h) = (iw * scale, ih * scale);
+            ([(vw - w) * 0.5, (vh - h) * 0.5], [w, h], [0.0, 0.0, 1.0, 1.0])
+        }
+        BackgroundImageFit::Cover => {
+            let img_aspect = iw / ih;
+            let vp_aspect = vw / vh;
+            let uv = if img_aspect > vp_aspect {
+                let half = (vp_aspect / img_aspect) * 0.5;
+                [0.5 - half, 0.0, 0.5 + half, 1.0]
+            } else {
+                let half = (img_aspect / vp_aspect) * 0.5;
+                [0.0, 0.5 - half, 1.0, 0.5 + half]
+            };
+            ([0.0, 0.0], [vw, vh], uv)
+        }
+    }
+}
+
 struct GpuImage {
     generation: u64,
     size: (u32, u32),
@@ -49,6 +104,8 @@ pub struct ImagePipeline {
     buffer: wgpu::Buffer,
     capacity: usize,
     scratch: Vec<u8>,
+    background: Option<BackgroundImage>,
+    background_generation: u64,
 }
 
 impl ImagePipeline {
@@ -152,7 +209,81 @@ impl ImagePipeline {
             buffer: create_buffer(device, capacity),
             capacity,
             scratch: Vec::new(),
+            background: None,
+            background_generation: 0,
         }
+    }
+
+    pub fn background_generation(&self) -> u64 {
+        self.background_generation
+    }
+
+    pub fn set_background(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: Option<BackgroundImageData>,
+        srgb: bool,
+    ) {
+        self.background_generation = self.background_generation.wrapping_add(1);
+        let Some(data) = data.filter(|d| d.width > 0 && d.height > 0 && d.opacity > 0.0) else {
+            self.background = None;
+            return;
+        };
+        let expected = data.width as usize * data.height as usize * 4;
+        if data.rgba.len() != expected {
+            log::warn!("ignoring background image with mismatched pixel buffer");
+            self.background = None;
+            return;
+        }
+        let opacity = data.opacity.clamp(0.0, 1.0);
+        let pixels: Vec<u8> = data
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let a = (f32::from(p[3]) * opacity).round().clamp(0.0, 255.0) as u16;
+                let scale = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+                [scale(p[0]), scale(p[1]), scale(p[2]), a as u8]
+            })
+            .collect();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("background image"),
+            size: wgpu::Extent3d { width: data.width, height: data.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * data.width),
+                rows_per_image: Some(data.height),
+            },
+            wgpu::Extent3d { width: data.width, height: data.height, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("background image"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let buffer = create_buffer(device, 1);
+        self.background = Some(BackgroundImage { size: (data.width, data.height), fit: data.fit, bind_group, buffer });
     }
 
     /// Computes visible placements and uploads new or changed images.
@@ -356,6 +487,14 @@ impl ImagePipeline {
     }
 
     pub fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, viewport: [f32; 2]) {
+        if !self.instances.is_empty() || self.background.is_some() {
+            queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&[viewport[0], viewport[1], 0.0, 0.0]));
+        }
+        if let Some(bg) = &self.background {
+            let (pos, size, uv) = background_image_quad(bg.size, viewport, bg.fit);
+            let instance = ImageInstance { pos, size, uv };
+            queue.write_buffer(&bg.buffer, 0, bytemuck::bytes_of(&instance));
+        }
         if self.instances.is_empty() {
             return;
         }
@@ -364,7 +503,15 @@ impl ImagePipeline {
             self.buffer = create_buffer(device, self.capacity);
         }
         queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.instances));
-        queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&[viewport[0], viewport[1], 0.0, 0.0]));
+    }
+
+    pub fn draw_background(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(bg) = &self.background else { return };
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        pass.set_bind_group(1, &bg.bind_group, &[]);
+        pass.set_vertex_buffer(0, bg.buffer.slice(..));
+        pass.draw(0..4, 0..1);
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, layer: Layer) {
@@ -399,4 +546,22 @@ fn create_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_image_quad_handles_fit_modes() {
+        let (pos, size, uv) = background_image_quad((200, 100), [100.0, 100.0], BackgroundImageFit::Cover);
+        assert_eq!((pos, size), ([0.0, 0.0], [100.0, 100.0]));
+        assert!((uv[0] - 0.25).abs() < 1e-4 && (uv[2] - 0.75).abs() < 1e-4);
+
+        let (pos, size, uv) = background_image_quad((200, 100), [100.0, 100.0], BackgroundImageFit::Contain);
+        assert_eq!((pos, size, uv), ([0.0, 25.0], [100.0, 50.0], [0.0, 0.0, 1.0, 1.0]));
+
+        let (pos, size, uv) = background_image_quad((200, 100), [100.0, 100.0], BackgroundImageFit::Stretch);
+        assert_eq!((pos, size, uv), ([0.0, 0.0], [100.0, 100.0], [0.0, 0.0, 1.0, 1.0]));
+    }
 }

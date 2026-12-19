@@ -31,6 +31,7 @@ use compile::Compiler;
 use images::{ImagePipeline, Layer};
 use post::{Layouts, PostChain, PostUniforms};
 
+pub use images::{BackgroundImageData, BackgroundImageFit};
 pub use post::PostShader;
 
 /// Effects shown only while tron's startup screen runs.
@@ -70,6 +71,8 @@ pub struct Theme {
     pub opacity: f32,
     /// Draw bold text in ANSI colors 0-7 with the bright variant.
     pub bold_is_bright: bool,
+    /// Minimum WCAG contrast ratio between foreground and background (1.0 disables).
+    pub minimum_contrast: f32,
 }
 
 impl Default for Theme {
@@ -80,6 +83,7 @@ impl Default for Theme {
             selection_foreground: None,
             opacity: 1.0,
             bold_is_bright: false,
+            minimum_contrast: 1.0,
         }
     }
 }
@@ -93,6 +97,8 @@ pub struct Overlay {
     pub text: String,
     pub fg: [u8; 3],
     pub bg: [u8; 3],
+    /// When true, the overlay leaves the pixels behind it untouched instead of painting `bg`.
+    pub transparent: bool,
     pub underline: bool,
 }
 
@@ -416,6 +422,7 @@ struct TerminalKey {
     /// or resizing replaces the input texture with an empty one.
     chains: (u64, u64),
     clear: [u64; 4],
+    background_image: u64,
 }
 
 /// Everything besides the uploaded cells that a presented frame depends on while
@@ -429,6 +436,7 @@ struct PresentedKey {
     focused: bool,
     /// The progress, which shaders may read.
     progress: [u32; 2],
+    background_image: u64,
 }
 
 /// Whether the window keeps showing the last presented frame until the next one.
@@ -736,6 +744,24 @@ impl Renderer {
         self.cells.set_edge_fade(top, bottom);
     }
 
+    pub fn set_exit_marks(&mut self, enabled: bool) {
+        self.cells.set_exit_marks(enabled);
+    }
+
+    pub fn set_search_highlights(&mut self, highlights: Vec<tron_core::SelectionRange>) {
+        self.cells.set_search_highlights(highlights);
+    }
+
+    pub fn set_secure_input(&mut self, active: bool, card: Option<(usize, usize, usize, usize)>) {
+        self.cells.set_secure_input(active, card);
+    }
+
+    pub fn set_background_image(&mut self, image: Option<BackgroundImageData>) {
+        self.images.set_background(&self.device, &self.queue, image, self.srgb_output);
+        self.presented = None;
+        self.drawn_terminal = None;
+    }
+
     /// Allows reading presented frames back. Returns false when the surface does not support it.
     pub fn enable_capture(&mut self) -> bool {
         self.config.usage |= wgpu::TextureUsages::COPY_SRC;
@@ -986,6 +1012,7 @@ impl Renderer {
             clear: [clear.r, clear.g, clear.b, clear.a].map(f64::to_bits),
             focused: self.focused,
             progress: [progress.to_bits(), progress_state],
+            background_image: self.images.background_generation(),
         };
         // Programs like btop rewrite the screen with what it already shows. Every
         // present makes the window server composite the window again, which costs
@@ -1034,6 +1061,7 @@ impl Renderer {
             size: (self.config.width, self.config.height),
             chains: (self.post.targets_revision(), self.startup.targets_revision()),
             clear: [clear.r, clear.g, clear.b, clear.a].map(f64::to_bits),
+            background_image: self.images.background_generation(),
         });
         let reuse = key.is_some() && key == self.drawn_terminal && !cells_changed && self.images.is_empty();
         self.drawn_terminal = key;
@@ -1049,6 +1077,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
+            self.images.draw_background(&mut pass);
             self.images.draw(&mut pass, Layer::BelowBackground);
             self.cells.draw_backgrounds(&mut pass);
             self.images.draw(&mut pass, Layer::BelowText);

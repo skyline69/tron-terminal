@@ -9,7 +9,7 @@ use ratatui::widgets::{
     Block, BorderType, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget,
 };
 use tron_config::{BindKey, Binding, KeyCombo};
-use tron_core::Palette;
+use tron_core::{Palette, SearchCase};
 use tron_render::Overlay;
 
 use crate::menu::Item;
@@ -185,13 +185,44 @@ fn color([r, g, b]: [u8; 3]) -> Color {
 }
 
 /// The search box. `status` is shown in its bottom border.
+#[cfg(test)]
 pub fn search_overlays(query: &str, status: &str, cols: usize, rows: usize, palette: &Palette) -> Vec<Overlay> {
+    search_overlays_with(query, status, false, SearchCase::Smart, cols, rows, palette)
+}
+
+/// The search box with regex and case mode indicators in its top border.
+pub fn search_overlays_with(
+    query: &str,
+    status: &str,
+    regex: bool,
+    case: SearchCase,
+    cols: usize,
+    rows: usize,
+    palette: &Palette,
+) -> Vec<Overlay> {
     let colors = Colors::new(palette);
     let width = SEARCH_WIDTH.min(cols.saturating_sub(2));
     let Some((top, left)) = place(cols, rows, width, 3).filter(|_| width >= 16) else { return Vec::new() };
     let mut buffer = Buffer::empty(Rect::new(0, 0, width as u16, 3));
-    let block =
-        frame(&colors, " Find ").title_bottom(Line::styled(status, Style::new().fg(color(colors.dim))).right_aligned());
+    let active = Style::new().fg(color(colors.bg)).bg(color(colors.accent));
+    let inactive = Style::new().fg(color(colors.dim));
+    let case_label = match case {
+        SearchCase::Smart => " smart ",
+        SearchCase::Sensitive => " Aa ",
+        SearchCase::Insensitive => " aa ",
+    };
+    let case_style = if case == SearchCase::Sensitive { active } else { inactive };
+    let regex_style = if regex { active } else { inactive };
+    let flags = Line::from(vec![
+        Span::styled(" .* ", regex_style),
+        Span::raw(" "),
+        Span::styled(case_label, case_style),
+        Span::raw(" "),
+    ])
+    .right_aligned();
+    let block = frame(&colors, " Find ")
+        .title_top(flags)
+        .title_bottom(Line::styled(status, Style::new().fg(color(colors.dim))).right_aligned());
     let inner = block.inner(buffer.area);
     block.render(buffer.area, &mut buffer);
     Paragraph::new(input_line(query, &colors)).render(inner, &mut buffer);
@@ -369,6 +400,75 @@ pub fn notice_overlays(
     overlays(&buffer, top, left, &colors)
 }
 
+/// Emerald accent used for secure input indicators.
+pub const SECURE_COLOR: [u8; 3] = [0x2e, 0xcc, 0x71];
+
+/// Width of the full `Secure input` card in cells.
+pub const SECURE_CARD_WIDTH: usize = 18;
+/// Width of the compact padlock-only pill used in narrow windows.
+pub const SECURE_PILL_WIDTH: usize = 5;
+pub const SECURE_CARD_HEIGHT: usize = 3;
+
+/// Rounded emerald-bordered `Secure input` card placed in the clearest corner.
+/// Falls back to a compact padlock-only pill when `cols < SECURE_CARD_WIDTH`.
+/// `score(top, left, width, height)` counts overlapping cells (0 means completely empty).
+/// Returns the transparent overlays and the card's `(top, left, width)` cell rect.
+pub fn secure_input_overlay(
+    cols: usize,
+    rows: usize,
+    palette: &Palette,
+    score: impl Fn(usize, usize, usize, usize) -> usize,
+) -> Option<(Vec<Overlay>, (usize, usize, usize))> {
+    const FULL_LABEL: &str = "   Secure input ";
+    const COMPACT_LABEL: &str = "   ";
+    let (width, label) = if cols >= SECURE_CARD_WIDTH {
+        (SECURE_CARD_WIDTH, FULL_LABEL)
+    } else if cols >= SECURE_PILL_WIDTH {
+        (SECURE_PILL_WIDTH, COMPACT_LABEL)
+    } else {
+        return None;
+    };
+    let height = SECURE_CARD_HEIGHT;
+    if rows < height {
+        return None;
+    }
+    let margin_y = usize::from(rows > height);
+    let margin_x = usize::from(cols > width);
+    let top_row = margin_y;
+    let bottom_row = rows - height - margin_y;
+    let left_col = margin_x;
+    let right_col = cols - width - margin_x;
+    let candidates = [(top_row, right_col), (bottom_row, right_col), (bottom_row, left_col), (top_row, left_col)];
+    let mut best = candidates[0];
+    let mut best_score = usize::MAX;
+    for candidate in candidates {
+        let s = score(candidate.0, candidate.1, width, height);
+        if s < best_score {
+            best = candidate;
+            best_score = s;
+            if s == 0 {
+                break;
+            }
+        }
+    }
+    let (top, left) = best;
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width as u16, height as u16));
+    let accent = Style::new().fg(color(SECURE_COLOR));
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(accent)
+        .style(Style::new().fg(color(SECURE_COLOR)).bg(color(palette.background)));
+    let inner = block.inner(buffer.area);
+    block.render(buffer.area, &mut buffer);
+    Paragraph::new(Line::styled(label, accent)).render(inner, &mut buffer);
+    let colors = Colors::new(palette);
+    let mut runs = overlays(&buffer, top, left, &colors);
+    for overlay in &mut runs {
+        overlay.transparent = true;
+    }
+    Some((runs, (top, left, width)))
+}
+
 /// The yellow `DEBUG MODE` label shown in the top right corner of debug builds.
 pub fn debug_mode_overlay(cols: usize, rows: usize) -> Option<Overlay> {
     const TEXT: &str = " DEBUG MODE ";
@@ -381,6 +481,7 @@ pub fn debug_mode_overlay(cols: usize, rows: usize) -> Option<Overlay> {
         text: TEXT.to_owned(),
         fg: [0x1a, 0x1a, 0x1a],
         bg: [0xf5, 0xc2, 0x11],
+        transparent: false,
         underline: false,
     })
 }
@@ -474,6 +575,7 @@ fn overlays(buffer: &Buffer, top: usize, left: usize, colors: &Colors) -> Vec<Ov
                         text: symbol.to_owned(),
                         fg,
                         bg,
+                        transparent: false,
                         underline: false,
                     });
                 }
@@ -623,5 +725,52 @@ mod tests {
         assert_eq!(label.bg, [0xf5, 0xc2, 0x11]);
         assert!(debug_mode_overlay(5, 24).is_none());
         assert!(debug_mode_overlay(80, 0).is_none());
+    }
+
+    #[test]
+    fn secure_input_card_prefers_empty_corner() {
+        let palette = Palette::default();
+        // Default: top-right when all corners are empty.
+        let (card, (row, col, width)) = secure_input_overlay(80, 24, &palette, |_, _, _, _| 0).expect("fits in 80x24");
+        assert_eq!((row, col, width), (1, 80 - SECURE_CARD_WIDTH - 1, SECURE_CARD_WIDTH));
+        assert!(card[0].text.starts_with('╭'));
+        assert_eq!(card[0].fg, SECURE_COLOR);
+        assert!(card.iter().any(|o| o.text.contains("Secure input")));
+        assert!(card.iter().all(|o| o.transparent));
+
+        // When top-right is busy, moves to bottom-right.
+        let (_, (row, col, _)) =
+            secure_input_overlay(80, 24, &palette, |t, l, _, _| usize::from(t == 1 && l > 40)).expect("fits in 80x24");
+        assert_eq!((row, col), (24 - SECURE_CARD_HEIGHT - 1, 80 - SECURE_CARD_WIDTH - 1));
+
+        // When all corners have text, picks the least crowded one (bottom-left here).
+        let (_, (row, col, _)) = secure_input_overlay(80, 24, &palette, |t, l, _, _| match (t > 10, l > 40) {
+            (false, true) => 12,
+            (true, true) => 8,
+            (true, false) => 2,
+            (false, false) => 5,
+        })
+        .expect("fits in 80x24");
+        assert_eq!((row, col), (24 - SECURE_CARD_HEIGHT - 1, 1));
+
+        // Narrow window falls back to compact padlock-only pill.
+        let (compact, (_, _, compact_w)) =
+            secure_input_overlay(12, 24, &palette, |_, _, _, _| 0).expect("compact fits in 12x24");
+        assert_eq!(compact_w, SECURE_PILL_WIDTH);
+        assert!(compact.iter().all(|o| o.transparent));
+        assert!(!compact.iter().any(|o| o.text.contains("Secure")));
+
+        assert!(secure_input_overlay(4, 24, &palette, |_, _, _, _| 0).is_none());
+    }
+
+    #[test]
+    fn search_box_shows_regex_and_case_toggles() {
+        let palette = Palette::default();
+        let overlays = search_overlays_with("foo", " 2 matches ", true, SearchCase::Sensitive, 80, 24, &palette);
+        let regex = overlays.iter().find(|o| o.text == " .* ").expect("regex toggle");
+        let case = overlays.iter().find(|o| o.text == " Aa ").expect("case toggle");
+        assert_eq!(regex.bg, palette.cursor);
+        assert_eq!(case.bg, palette.cursor);
+        assert!(overlays.iter().any(|o| o.text.contains("2 matches")));
     }
 }

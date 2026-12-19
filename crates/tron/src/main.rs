@@ -43,13 +43,16 @@ use tron_config::{
     Action, Animation, Bell, BindKey, Binding, Blinking, Config, KeyCombo, NotifyMode, Osc52, Paths, Watcher,
 };
 use tron_core::{
-    CursorShape, FileLink, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchMatch, Selection,
-    SelectionKind, Snapshot, TermEvent, Terminal,
+    CursorShape, FileLink, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchCase, SearchMatch,
+    SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, TermEvent, Terminal,
 };
 use tron_font::{CellMetrics, FontSystem};
 use tron_inspect::Inspector;
 use tron_pty::{Pty, SpawnOptions, WindowSize};
-use tron_render::{GlowLine, Gpu, LinkHighlight, Overlay, PostShader, Renderer, Scrollbar, Streak, Theme};
+use tron_render::{
+    BackgroundImageData, BackgroundImageFit, GlowLine, Gpu, LinkHighlight, Overlay, PostShader, Renderer, Scrollbar,
+    Streak, Theme,
+};
 
 use clipboard::Clipboard;
 
@@ -336,6 +339,8 @@ struct Settings {
     notify_command: String,
     /// `[window] progress_bar`: draw the progress programs report.
     progress_bar: bool,
+    /// `[window] secure_input_indicator`: show a badge while echo is off for a password prompt.
+    secure_input_indicator: bool,
     #[cfg(target_os = "macos")]
     option_as_alt: tron_config::OptionAsAlt,
 }
@@ -364,6 +369,7 @@ impl Settings {
             notify_mode: config.notifications.mode,
             notify_command: config.notifications.command.clone(),
             progress_bar: config.window.progress_bar,
+            secure_input_indicator: config.window.secure_input_indicator,
             #[cfg(target_os = "macos")]
             option_as_alt: config.window.option_as_alt,
         }
@@ -384,6 +390,16 @@ enum PreviewRequest {
 struct SearchState {
     query: String,
     current: Option<SearchMatch>,
+    regex: bool,
+    case: SearchCase,
+    invalid_regex: bool,
+    match_count: usize,
+}
+
+impl SearchState {
+    fn options(&self) -> SearchOptions {
+        SearchOptions { regex: self.regex, case: self.case }
+    }
 }
 
 #[derive(Default)]
@@ -640,6 +656,14 @@ struct Session {
     harness_watch: Arc<harness::Watch>,
     harness_line: HarnessLine,
     harness_config: tron_config::HarnessConfig,
+    /// Whether the terminal is waiting for hidden line input (password prompt).
+    password_prompt: bool,
+    /// Animated expansion (0.0..=1.0) of the secure input glow bar.
+    secure_line_span: f32,
+    /// Active transition `(started_at, start_span, expanding)`.
+    secure_line_anim: Option<(Instant, f32, bool)>,
+    /// Background image last loaded: `(path, opacity_bits, fit)`.
+    applied_background_image: Option<(String, u32, tron_config::BackgroundImageFit)>,
     /// The progress the program reports, and its bar.
     progress: Progress,
     progress_bar: ProgressBar,
@@ -868,6 +892,10 @@ impl App {
             harness_watch,
             harness_line: HarnessLine::new(),
             harness_config: config.harness.clone(),
+            password_prompt: false,
+            secure_line_span: 0.0,
+            secure_line_anim: None,
+            applied_background_image: None,
             progress: Progress::Hidden,
             progress_bar: ProgressBar {
                 shown: 0.0,
@@ -1025,6 +1053,9 @@ impl App {
                     self.preview.as_deref().and_then(|overlay| Config::with_overlay(Some(paths), overlay).ok());
                 for session in self.sessions.values_mut() {
                     session.apply_config(previewed.as_ref().unwrap_or(&self.config), self.paths.as_ref());
+                    if previewed.is_none() {
+                        session.apply_appearance(&self.config, self.paths.as_ref());
+                    }
                 }
                 if !self.config.updates.check {
                     self.set_update_notice(None);
@@ -1060,6 +1091,7 @@ impl App {
                 if self.preview.take().is_some() {
                     for session in self.sessions.values_mut() {
                         session.apply_config(&self.config, self.paths.as_ref());
+                        session.apply_appearance(&self.config, self.paths.as_ref());
                     }
                 }
             }
@@ -1171,7 +1203,10 @@ impl ApplicationHandler for App {
             }
             let output = session.shared.wake_pending.swap(false, Ordering::AcqRel);
             session.poll_shaders();
-            session.update_harness();
+            if session.update_harness() && self.preview.is_none() {
+                session.apply_appearance(&self.config, self.paths.as_ref());
+            }
+            session.update_password_prompt();
             if session.shared.exited.load(Ordering::Acquire) && !session.exited {
                 if session.settings.close_on_exit {
                     closed.push(id);
@@ -1616,29 +1651,9 @@ impl Session {
         }
         self.renderer.set_bidi(config.font.bidi);
         self.renderer.set_vsync(config.window.vsync);
-
-        match config.colors(paths) {
-            Ok(colors) => {
-                let palette = Palette::from_ansi(
-                    colors.foreground.to_array(),
-                    colors.background.to_array(),
-                    colors.cursor.to_array(),
-                    colors.ansi(),
-                );
-                self.shared.term.lock().set_default_palette(palette);
-                // Decorations follow the background: light title text on dark themes, and on
-                // macOS a matching blur material.
-                self.window.set_theme(Some(window_theme(colors.background.to_array())));
-                self.renderer.set_theme(Theme {
-                    cursor_text: colors.cursor_text.map(|c| c.to_array()),
-                    selection_background: colors.selection_background.to_array(),
-                    selection_foreground: colors.selection_foreground.map(|c| c.to_array()),
-                    opacity: config.window.opacity.clamp(0.0, 1.0),
-                    bold_is_bright: colors.bold_is_bright,
-                });
-            }
-            Err(error) => problems.push(error.to_string()),
-        }
+        self.renderer.set_exit_marks(config.scrollback.exit_marks);
+        self.apply_background_image(config, paths, &mut problems);
+        self.apply_theme_and_shaders(config, paths, &mut problems, false);
 
         let translucent = config.window.opacity < 1.0 && self.renderer.supports_transparency();
         let blur = translucent && config.window.blur;
@@ -1649,33 +1664,6 @@ impl Session {
         }
         #[cfg(target_os = "macos")]
         macos::set_option_as_alt(self.window.as_ref(), config.window.option_as_alt);
-
-        let shaders: Vec<PostShader> = config
-            .shader_sources(paths)
-            .into_iter()
-            .filter_map(|source| match source {
-                Ok(source) => Some(PostShader { name: source.name, source: source.source }),
-                Err(error) => {
-                    problems.push(error.to_string());
-                    None
-                }
-            })
-            .collect();
-        let animation = match config.shader.animation {
-            Animation::Auto => None,
-            Animation::Always => Some(true),
-            Animation::Never => Some(false),
-        };
-        // Pipelines compile in the background; an unchanged chain keeps its pipelines and errors.
-        let chain: Vec<(String, String)> = shaders.iter().map(|s| (s.name.clone(), s.source.clone())).collect();
-        if self
-            .applied_shaders
-            .as_ref()
-            .is_none_or(|(applied, applied_animation)| *applied != chain || *applied_animation != animation)
-        {
-            self.renderer.set_shaders(&shaders, animation);
-            self.applied_shaders = Some((chain, animation));
-        }
 
         {
             let mut term = self.shared.term.lock();
@@ -1694,6 +1682,123 @@ impl Session {
         problems.extend(self.shader_errors.iter().cloned());
         self.show_config_errors(problems);
         self.window.request_redraw();
+    }
+
+    fn apply_appearance(&mut self, config: &Config, paths: Option<&Paths>) {
+        let mut problems = Vec::new();
+        self.apply_theme_and_shaders(config, paths, &mut problems, true);
+        if !problems.is_empty() {
+            self.show_config_errors(problems);
+        }
+        self.window.request_redraw();
+    }
+
+    fn apply_theme_and_shaders(
+        &mut self,
+        config: &Config,
+        paths: Option<&Paths>,
+        problems: &mut Vec<String>,
+        use_harness_overrides: bool,
+    ) {
+        let harness_name =
+            if use_harness_overrides { self.harness_line.harness.as_ref().map(|h| h.name.as_str()) } else { None };
+        let theme_name = harness_name
+            .and_then(|name| config.harness.themes.get(name).map(String::as_str))
+            .or(config.theme.as_deref());
+        match config.colors_for(theme_name, paths) {
+            Ok(colors) => {
+                let palette = Palette::from_ansi(
+                    colors.foreground.to_array(),
+                    colors.background.to_array(),
+                    colors.cursor.to_array(),
+                    colors.ansi(),
+                );
+                self.shared.term.lock().set_default_palette(palette);
+                self.window.set_theme(Some(window_theme(colors.background.to_array())));
+                self.renderer.set_theme(Theme {
+                    cursor_text: colors.cursor_text.map(|c| c.to_array()),
+                    selection_background: colors.selection_background.to_array(),
+                    selection_foreground: colors.selection_foreground.map(|c| c.to_array()),
+                    opacity: config.window.opacity.clamp(0.0, 1.0),
+                    bold_is_bright: colors.bold_is_bright,
+                    minimum_contrast: colors.minimum_contrast,
+                });
+            }
+            Err(error) => problems.push(error.to_string()),
+        }
+
+        let shader_files =
+            harness_name.and_then(|name| config.harness.shaders.get(name)).unwrap_or(&config.shader.files);
+        let shaders: Vec<PostShader> = config
+            .shader_sources_for(shader_files, paths)
+            .into_iter()
+            .filter_map(|source| match source {
+                Ok(source) => Some(PostShader { name: source.name, source: source.source }),
+                Err(error) => {
+                    problems.push(error.to_string());
+                    None
+                }
+            })
+            .collect();
+        let animation = match config.shader.animation {
+            Animation::Auto => None,
+            Animation::Always => Some(true),
+            Animation::Never => Some(false),
+        };
+        let chain: Vec<(String, String)> = shaders.iter().map(|s| (s.name.clone(), s.source.clone())).collect();
+        if self
+            .applied_shaders
+            .as_ref()
+            .is_none_or(|(applied, applied_animation)| *applied != chain || *applied_animation != animation)
+        {
+            self.renderer.set_shaders(&shaders, animation);
+            self.applied_shaders = Some((chain, animation));
+        }
+    }
+
+    fn apply_background_image(&mut self, config: &Config, paths: Option<&Paths>, problems: &mut Vec<String>) {
+        let Some(raw_path) = config.window.background_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            if self.applied_background_image.take().is_some() {
+                self.renderer.set_background_image(None);
+            }
+            return;
+        };
+        let opacity = config.window.background_image_opacity.clamp(0.0, 1.0);
+        let fit = config.window.background_image_fit;
+        let key = (raw_path.to_owned(), opacity.to_bits(), fit);
+        if self.applied_background_image.as_ref() == Some(&key) {
+            return;
+        }
+        let path = resolve_config_path(raw_path, paths);
+        match std::fs::read(&path) {
+            Ok(bytes) => match tron_core::graphics::decode_image_bytes(&bytes) {
+                Ok((width, height, rgba)) => {
+                    let render_fit = match fit {
+                        tron_config::BackgroundImageFit::Cover => BackgroundImageFit::Cover,
+                        tron_config::BackgroundImageFit::Contain => BackgroundImageFit::Contain,
+                        tron_config::BackgroundImageFit::Stretch => BackgroundImageFit::Stretch,
+                    };
+                    self.renderer.set_background_image(Some(BackgroundImageData {
+                        width,
+                        height,
+                        rgba,
+                        opacity,
+                        fit: render_fit,
+                    }));
+                    self.applied_background_image = Some(key);
+                }
+                Err(error) => {
+                    problems.push(format!("background_image {}: {error}", path.display()));
+                    self.renderer.set_background_image(None);
+                    self.applied_background_image = None;
+                }
+            },
+            Err(error) => {
+                problems.push(format!("background_image {}: {error}", path.display()));
+                self.renderer.set_background_image(None);
+                self.applied_background_image = None;
+            }
+        }
     }
 
     /// Installs shaders compiled in the background and shows their errors.
@@ -2057,6 +2162,9 @@ impl Session {
         if let Some(due) = self.update_progress(now) {
             wake_at(due);
         }
+        if self.search.is_some() {
+            self.update_search_highlights();
+        }
 
         // Built without the lock, so the reader keeps parsing meanwhile.
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
@@ -2177,9 +2285,10 @@ impl Session {
         if changed && let Err(error) = self.pty.resize(window_size(cols, rows, self.fonts.metrics())) {
             log::warn!("failed to resize pty: {error}");
         }
-        // The Find box, command palette, update notice and debug label sit at the right edge, which moved.
+        // The Find box, command palette, update notice, debug label and secure indicator sit at the right edge.
         if changed
             && (cfg!(debug_assertions)
+                || self.password_prompt
                 || self.search.is_some()
                 || self.palette.is_some()
                 || self.update_notice.is_some())
@@ -2256,6 +2365,7 @@ impl Session {
             }
             Action::CommandPalette => {
                 self.search = None;
+                self.renderer.set_search_highlights(Vec::new());
                 self.palette = Some(panel::PaletteState::default());
                 self.update_overlays();
                 self.window.request_redraw();
@@ -2305,6 +2415,7 @@ impl Session {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.search = None;
+                self.renderer.set_search_highlights(Vec::new());
                 self.shared.term.lock().set_selection(None);
                 self.update_overlays();
                 self.window.request_redraw();
@@ -2317,9 +2428,24 @@ impl Session {
                 search.query.pop();
                 self.search_step(true, true);
             }
+            Key::Character(ch)
+                if (self.modifiers.alt_key() || self.modifiers.control_key()) && ch.eq_ignore_ascii_case("r") =>
+            {
+                search.regex = !search.regex;
+                self.search_step(true, true);
+            }
+            Key::Character(ch) if self.modifiers.alt_key() && ch.eq_ignore_ascii_case("c") => {
+                search.case = match search.case {
+                    SearchCase::Smart => SearchCase::Sensitive,
+                    SearchCase::Sensitive => SearchCase::Insensitive,
+                    SearchCase::Insensitive => SearchCase::Smart,
+                };
+                self.search_step(true, true);
+            }
             _ => {
                 if let Some(text) = event.text.clone()
                     && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
                 {
                     self.search_text(&text);
                 }
@@ -2413,10 +2539,24 @@ impl Session {
     /// Moves to the next match. `restart` searches again from the bottom after the query changed.
     fn search_step(&mut self, backwards: bool, restart: bool) {
         let Some(search) = &mut self.search else { return };
+        let options = search.options();
         {
             let mut term = self.shared.term.lock();
             let from = if restart { None } else { search.current.map(|m| m.start) };
-            search.current = if search.query.is_empty() { None } else { term.search(&search.query, from, backwards) };
+            match if search.query.is_empty() {
+                Ok(None)
+            } else {
+                term.search_with(&search.query, from, backwards, options)
+            } {
+                Ok(found) => {
+                    search.invalid_regex = false;
+                    search.current = found;
+                }
+                Err(_) => {
+                    search.invalid_regex = true;
+                    search.current = None;
+                }
+            }
             match search.current {
                 Some(found) => {
                     term.set_selection(Some(Selection {
@@ -2429,8 +2569,34 @@ impl Session {
                 None => term.set_selection(None),
             }
         }
+        self.update_search_highlights();
         self.update_overlays();
         self.window.request_redraw();
+    }
+
+    fn update_search_highlights(&mut self) {
+        let Some(search) = &mut self.search else {
+            self.renderer.set_search_highlights(Vec::new());
+            return;
+        };
+        if search.query.is_empty() || search.invalid_regex {
+            search.match_count = 0;
+            self.renderer.set_search_highlights(Vec::new());
+            return;
+        }
+        let options = search.options();
+        let highlights = {
+            let term = self.shared.term.lock();
+            term.search_visible(&search.query, options).unwrap_or_default()
+        };
+        let count = highlights.len();
+        if count != search.match_count {
+            search.match_count = count;
+            self.update_overlays();
+        }
+        let ranges =
+            highlights.into_iter().map(|m| SelectionRange { start: m.start, end: m.end, block: false }).collect();
+        self.renderer.set_search_highlights(ranges);
     }
 
     /// Rebuilds the search box, command palette, config error and IME preedit overlays.
@@ -2440,18 +2606,75 @@ impl Session {
             let term = self.shared.term.lock();
             (term.rows(), term.cols(), *term.palette(), term.cursor())
         };
+        let mut secure_card = None;
         if cfg!(debug_assertions)
             && let Some(label) = panel::debug_mode_overlay(cols, rows)
         {
             overlays.push(label);
         }
-        if let Some(search) = &self.search {
-            let status = match (&search.current, search.query.is_empty()) {
-                (_, true) => " esc close ",
-                (Some(_), false) => " ⏎ older  ⇧⏎ newer  esc close ",
-                (None, false) => " no matches ",
+        let show_secure_card = self.settings.secure_input_indicator
+            && self.password_prompt
+            && self.search.is_none()
+            && self.palette.is_none();
+        if show_secure_card {
+            let has_notice = self.update_notice.is_some();
+            let err_rows = self.config_errors.len().min(4);
+            let placement = {
+                let term = self.shared.term.lock();
+                let grid = term.grid();
+                let score_fn = |top: usize, left: usize, width: usize, height: usize| {
+                    let mut occupied = 0usize;
+                    if cursor.row >= top && cursor.row < top + height && cursor.col >= left && cursor.col < left + width
+                    {
+                        occupied += 1000;
+                    }
+                    if has_notice && top > rows / 2 && left > cols / 2 {
+                        occupied += 1000;
+                    }
+                    if top < err_rows {
+                        occupied += 1000;
+                    }
+                    for r in top..(top + height).min(rows) {
+                        let row = grid.visible_row(r);
+                        for c in left..(left + width).min(cols) {
+                            if row.cells.get(c).is_some_and(|cell| cell.ch != ' ' && cell.ch != '\0') {
+                                occupied += 1;
+                            }
+                        }
+                    }
+                    occupied
+                };
+                panel::secure_input_overlay(cols, rows, &palette, score_fn)
             };
-            overlays.extend(panel::search_overlays(&search.query, status, cols, rows, &palette));
+            if let Some((card, (row, col, width))) = placement {
+                overlays.extend(card);
+                secure_card = Some((row, col, width, panel::SECURE_CARD_HEIGHT));
+            }
+        }
+        self.renderer.set_secure_input(self.settings.secure_input_indicator && self.password_prompt, secure_card);
+        if let Some(search) = &self.search {
+            let status_owned;
+            let status = if search.query.is_empty() {
+                " alt+r regex  alt+c case  esc close "
+            } else if search.invalid_regex {
+                " invalid regex "
+            } else if search.current.is_none() {
+                " no matches "
+            } else if search.match_count > 1 {
+                status_owned = format!(" {} visible  ⏎ older  ⇧⏎ newer ", search.match_count);
+                &status_owned
+            } else {
+                " ⏎ older  ⇧⏎ newer  esc close "
+            };
+            overlays.extend(panel::search_overlays_with(
+                &search.query,
+                status,
+                search.regex,
+                search.case,
+                cols,
+                rows,
+                &palette,
+            ));
         }
         if let Some(version) = &self.update_notice {
             overlays.extend(panel::notice_overlays(version, self.notice_hover, cols, rows, &palette));
@@ -2473,6 +2696,7 @@ impl Session {
                 text: format!(" config: {first_line}{more} "),
                 fg: [0xff, 0xff, 0xff],
                 bg: [0xb0, 0x30, 0x40],
+                transparent: false,
                 underline: false,
             });
         }
@@ -2483,6 +2707,7 @@ impl Session {
                 text: preedit.clone(),
                 fg: palette.foreground,
                 bg: palette.background,
+                transparent: false,
                 underline: true,
             });
         }
@@ -3303,12 +3528,20 @@ impl Session {
         moving
     }
 
-    /// Starts the harness line's sweep when a coding agent harness starts, but not
-    /// when one already running comes to the foreground, such as in another tmux pane.
-    fn update_harness(&mut self) {
+    /// Starts the harness line's sweep when a coding agent harness starts, notifies
+    /// when one finishes while unfocused, and returns whether the active harness name changed.
+    fn update_harness(&mut self) -> bool {
         let found = self.harness_watch.found();
         if found == self.harness_line.harness {
-            return;
+            return false;
+        }
+        let prev_name = self.harness_line.harness.as_ref().map(|h| h.name.clone());
+        let next_name = found.as_ref().map(|h| h.name.clone());
+        if let Some(prev) = &self.harness_line.harness
+            && found.is_none()
+            && self.harness_config.notify
+        {
+            self.notify(&format!("{} finished", prev.name), "Returned to the shell.", None);
         }
         if let Some(found) = &found
             && found.starting
@@ -3319,6 +3552,17 @@ impl Session {
             self.window.request_redraw();
         }
         self.harness_line.harness = found;
+        prev_name != next_name
+    }
+
+    /// Updates the secure input indicator when the terminal toggles canonical no-echo mode.
+    fn update_password_prompt(&mut self) {
+        let active = self.settings.secure_input_indicator && self.pty.password_prompt();
+        if active != self.password_prompt {
+            self.password_prompt = active;
+            self.update_overlays();
+            self.window.request_redraw();
+        }
     }
 
     /// Draws the harness line's sweep. Returns when the next frame is due while it runs.
@@ -3420,7 +3664,55 @@ impl Session {
             Progress::Paused(_) => Some(streak(0.0, width * bar.shown, [1.0, 1.0], palette.colors[11])),
             Progress::Hidden => None,
         };
-        self.renderer.set_progress_bar(streaks.as_slice());
+        let mut bar_streaks: Vec<Streak> = streaks.into_iter().collect();
+        let secure_active = self.settings.secure_input_indicator && self.password_prompt;
+        let secure_target = if secure_active { 1.0 } else { 0.0 };
+        if paused {
+            self.secure_line_span = secure_target;
+            self.secure_line_anim = None;
+        } else {
+            let needs_start = match self.secure_line_anim {
+                Some((_, _, expanding)) => expanding != secure_active,
+                None => (self.secure_line_span - secure_target).abs() > 0.001,
+            };
+            if needs_start {
+                self.secure_line_anim = Some((now, self.secure_line_span, secure_active));
+            }
+            if let Some((started_at, start_span, expanding)) = self.secure_line_anim {
+                let duration = if expanding { Duration::from_millis(360) } else { Duration::from_millis(260) };
+                let t = (now.saturating_duration_since(started_at).as_secs_f32() / duration.as_secs_f32()).min(1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                self.secure_line_span = start_span + (secure_target - start_span) * eased;
+                if t >= 1.0 {
+                    self.secure_line_span = secure_target;
+                    self.secure_line_anim = None;
+                } else {
+                    wake(smooth);
+                }
+            }
+        }
+        if self.secure_line_span > 0.002 {
+            let phase = (now.saturating_duration_since(self.opened_at).as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
+            let pulse = if paused { 0.85 } else { 0.65 + 0.30 * phase };
+            if secure_active && !paused {
+                wake(ambient);
+            }
+            let center = width * 0.5;
+            let half = center * self.secure_line_span;
+            let alpha =
+                if self.secure_line_anim.is_some() { (self.secure_line_span * 1.4).min(1.0) * pulse } else { pulse };
+            bar_streaks.push(Streak {
+                left: center - half,
+                right: center + half,
+                top: self.top_inset,
+                thickness: (2.0 * scale).max(1.0),
+                glow: 8.0 * scale,
+                brightness: [1.0, 1.0],
+                color: panel::SECURE_COLOR,
+                alpha,
+            });
+        }
+        self.renderer.set_progress_bar(&bar_streaks);
 
         // Text the harness writes fades in when enabled, but not what typing echoes.
         let typing = self.last_key.is_some_and(|at| now.saturating_duration_since(at) < TYPING_ECHO);
@@ -4219,6 +4511,19 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_config_path(raw: &str, paths: Option<&Paths>) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    let path = PathBuf::from(raw);
+    match paths {
+        Some(paths) if path.is_relative() => paths.config_dir.join(path),
+        _ => path,
+    }
 }
 
 /// Light or dark window decorations for a background color, so the title text

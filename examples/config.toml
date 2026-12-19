@@ -64,6 +64,13 @@ close_on_exit = true
 option_as_alt = "none"
 # Draw the progress programs report (OSC 9;4) as a glowing bar at the top edge.
 progress_bar = true
+# Show a SECURE INPUT badge while a program turns off echo for a password prompt.
+secure_input_indicator = true
+# Path to a PNG or JPEG background image drawn behind terminal cells.
+# background_image = "~/Pictures/wallpaper.png"
+# background_image_opacity = 0.35
+# cover, contain or stretch
+# background_image_fit = "cover"
 
 [cursor]
 # block, beam or underline
@@ -84,6 +91,8 @@ blink_interval_ms = 530
 # bright = ["#4a5568", "#ff8095", "#86f0bf", "#ffd99a", "#7fb8ff", "#d6adff", "#8ae6ff", "#eef4f8"]
 # Draw bold text in ANSI colors 0-7 with the bright variant.
 # bold_is_bright = false
+# Minimum WCAG contrast ratio between foreground and background (1.0 disables, up to 21.0).
+# minimum_contrast = 1.0
 
 [scrollback]
 lines = 10000
@@ -98,6 +107,8 @@ smooth_ms = 80
 # Fade text out at the top and bottom edges where history continues past them.
 # Never on the alternate screen, where programs like vim and tmux draw.
 fade_edges = true
+# Draw a colored tick in the left margin for OSC 133 command exit codes.
+exit_marks = true
 
 [shell]
 # program = "/usr/bin/fish"
@@ -173,10 +184,18 @@ line = true
 fade_in = false
 # How long the fade-in takes in milliseconds when fade_in is true. 0 shows at once.
 fade_in_ms = 150
+# Notify when a coding agent exits while the window is unfocused.
+notify = true
 # Colors by command name. Overrides the brand colors and adds other harnesses.
 # [harness.colors]
 # claude = "#d97757"
 # my-agent = "#44cc88"
+# Theme overrides by command name, applied while that harness runs.
+# [harness.themes]
+# claude = "catppuccin-mocha"
+# Shader chain overrides by command name, applied while that harness runs.
+# [harness.shaders]
+# claude = ["bloom.wgsl"]
 
 # Key combination = action. Entries override the defaults, "none" removes one.
 # Actions: copy, paste, paste_selection, increase_font_size, decrease_font_size,

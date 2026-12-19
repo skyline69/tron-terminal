@@ -121,6 +121,18 @@ pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
             Kind::Integer { min: 0, max: 80, step: 2 },
         ),
         setting(
+            "window.secure_input_indicator",
+            "Secure input badge",
+            "Show a badge while a program turns off echo for a password prompt.",
+            Kind::Bool,
+        ),
+        setting(
+            "colors.minimum_contrast",
+            "Minimum contrast",
+            "Boost text contrast against its background (1 disables, 4.5 is AA).",
+            Kind::Float { min: 1.0, max: 21.0, step: 0.5 },
+        ),
+        setting(
             "shader.animation",
             "Shader animation",
             "Auto animates shaders that read the time. Always and never override it.",
@@ -165,9 +177,21 @@ pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
             Kind::Bool,
         ),
         setting(
+            "scrollback.exit_marks",
+            "Command exit marks",
+            "Show a green or red tick in the margin for OSC 133 exit codes.",
+            Kind::Bool,
+        ),
+        setting(
             "harness.fade_in",
             "Agent text fade-in",
             "Fade in new text written by a coding agent. Typed text shows at once.",
+            Kind::Bool,
+        ),
+        setting(
+            "harness.notify",
+            "Agent finish notify",
+            "Notify when a coding agent exits while the window is unfocused.",
             Kind::Bool,
         ),
         setting(
@@ -237,6 +261,8 @@ pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
         ("window.vsync", Boolean(config.window.vsync)),
         ("window.padding_x", Integer(i64::from(config.window.padding_x))),
         ("window.padding_y", Integer(i64::from(config.window.padding_y))),
+        ("window.secure_input_indicator", Boolean(config.window.secure_input_indicator)),
+        ("colors.minimum_contrast", Float(clean_f32(config.colors.minimum_contrast.unwrap_or(1.0).max(1.0)))),
         ("shader.animation", name(config.shader.animation)),
         (
             "shader.fps",
@@ -247,7 +273,9 @@ pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
         ("cursor.blinking", name(config.cursor.blinking)),
         ("scrollback.lines", Integer(config.scrollback.lines as i64)),
         ("scrollback.smooth", Boolean(config.scrollback.smooth)),
+        ("scrollback.exit_marks", Boolean(config.scrollback.exit_marks)),
         ("harness.fade_in", Boolean(config.harness.fade_in)),
+        ("harness.notify", Boolean(config.harness.notify)),
         ("selection.copy_on_select", Boolean(config.selection.copy_on_select)),
         ("bell.mode", name(config.bell.mode)),
         ("notifications.mode", name(config.notifications.mode)),
@@ -403,6 +431,8 @@ fn config_value(key: &str, value: &toml::Value) -> Option<toml::Value> {
         },
         // The display rate is the default: no key.
         ("shader.fps", toml::Value::String(text)) => text.parse::<i64>().ok().map(toml::Value::Integer),
+        // Minimum contrast 1.0 disables boosting: no key.
+        ("colors.minimum_contrast", toml::Value::Float(ratio)) if *ratio <= 1.0 => None,
         _ => Some(value.clone()),
     }
 }

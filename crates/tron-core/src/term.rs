@@ -198,6 +198,8 @@ pub struct CommandMark {
     /// Last line of output, once the command finished. Below `output_start`
     /// when the command printed nothing.
     pub output_end: Option<i64>,
+    /// Exit code reported by `OSC 133;D;<code>`, if present.
+    pub exit_code: Option<i32>,
 }
 
 /// A kitty notification (OSC 99) being received in chunks.
@@ -509,6 +511,21 @@ impl Terminal {
         snapshot.extended.truncate(known);
         snapshot.extended.extend_from_slice(&self.extended.entries()[known..]);
         snapshot.selection = selection;
+        snapshot.exit_marks.clear();
+        if self.active == PRIMARY {
+            let first = snapshot.top_line - 1;
+            let last = snapshot.top_line + rows as i64 - 1;
+            for mark in self.marks.iter().rev() {
+                if mark.prompt < first {
+                    break;
+                }
+                if mark.prompt <= last
+                    && let Some(code) = mark.exit_code
+                {
+                    snapshot.exit_marks.push((mark.prompt, code));
+                }
+            }
+        }
         snapshot.next_frame_due = self.graphics.tick(Instant::now());
         if snapshot.graphics_generation != self.graphics.generation() {
             snapshot.graphics_generation = self.graphics.generation();
@@ -585,9 +602,32 @@ impl Terminal {
 
     /// Searches the screen and scrollback. See [`crate::text::search`].
     pub fn search(&self, query: &str, from: Option<Point>, backwards: bool) -> Option<crate::SearchMatch> {
+        self.search_with(query, from, backwards, crate::SearchOptions::default()).ok().flatten()
+    }
+
+    /// Searches the screen and scrollback with `options`.
+    pub fn search_with(
+        &self,
+        query: &str,
+        from: Option<Point>,
+        backwards: bool,
+        options: crate::SearchOptions,
+    ) -> Result<Option<crate::SearchMatch>, String> {
         let grid = self.grid();
-        let from = from.unwrap_or(Point::new(grid.last_line(), grid.cols() - 1));
-        crate::text::search(grid, query, from, backwards)
+        let from = from.unwrap_or(Point::new(grid.last_line(), grid.cols().saturating_sub(1)));
+        crate::text::search_with(grid, query, from, backwards, options)
+    }
+
+    /// Finds every match visible in the current viewport.
+    pub fn search_visible(
+        &self,
+        query: &str,
+        options: crate::SearchOptions,
+    ) -> Result<Vec<crate::SearchMatch>, String> {
+        let grid = self.grid();
+        let first = grid.viewport_line(0);
+        let last = first + grid.rows().saturating_sub(1) as i64;
+        crate::text::search_in_range(grid, query, first, last, options)
     }
 
     /// Scrolls the viewport to show absolute line `line`.
@@ -630,7 +670,7 @@ impl Terminal {
     }
 
     /// Shell integration marks (OSC 133): A prompt start, C command start, D command end.
-    fn shell_mark(&mut self, kind: Option<u8>) {
+    fn shell_mark(&mut self, kind: Option<u8>, rest: &[&[u8]]) {
         if self.active != PRIMARY {
             return;
         }
@@ -647,7 +687,12 @@ impl Terminal {
                 if self.marks.len() == MAX_COMMAND_MARKS {
                     self.marks.pop_front();
                 }
-                self.marks.push_back(CommandMark { prompt: line, output_start: None, output_end: None });
+                self.marks.push_back(CommandMark {
+                    prompt: line,
+                    output_start: None,
+                    output_end: None,
+                    exit_code: None,
+                });
             }
             Some(b'C') => {
                 self.prompt_line = None;
@@ -659,11 +704,17 @@ impl Terminal {
             }
             Some(b'D') => {
                 self.prompt_line = None;
-                if let Some(mark) = self.marks.back_mut()
-                    && let (Some(start), None) = (mark.output_start, mark.output_end)
-                {
-                    let end = if self.cursor.col == 0 { line - 1 } else { line };
-                    mark.output_end = Some(end.max(start - 1));
+                if let Some(mark) = self.marks.back_mut() {
+                    if mark.exit_code.is_none() {
+                        mark.exit_code = rest
+                            .first()
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            .and_then(|text| text.parse::<i32>().ok());
+                    }
+                    if let (Some(start), None) = (mark.output_start, mark.output_end) {
+                        let end = if self.cursor.col == 0 { line - 1 } else { line };
+                        mark.output_end = Some(end.max(start - 1));
+                    }
                 }
             }
             _ => {}
@@ -2622,7 +2673,7 @@ impl Perform for Terminal {
                 }
                 self.update_pen_extended();
             }
-            [b"133", kind, ..] => self.shell_mark(kind.first().copied()),
+            [b"133", kind, rest @ ..] => self.shell_mark(kind.first().copied(), rest),
             // `OSC 9 ; 4 ; ...` is ConEmu's progress report, not a notification.
             [b"9", b"4", rest @ ..] => match Progress::parse(rest.first().copied(), rest.get(1).copied()) {
                 Some(progress) => self.set_progress(progress),
@@ -3583,5 +3634,15 @@ mod tests {
         t.resize(15, 4);
         parser.advance(&mut t, b"\r\nv\r\nw");
         assert_snapshot_current(&mut t, &mut kept, "resized");
+    }
+
+    #[test]
+    fn osc_133_records_exit_codes_in_snapshot() {
+        let mut t = term(20, 4, b"\x1b]133;A\x07$ ok\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ fail\r\n\x1b]133;C\x07\x1b]133;D;2\x07");
+        let mut snap = crate::Snapshot::default();
+        t.snapshot(&mut snap);
+        assert_eq!(snap.exit_marks.len(), 2);
+        assert!(snap.exit_marks.iter().any(|&(_, code)| code == 0));
+        assert!(snap.exit_marks.iter().any(|&(_, code)| code == 2));
     }
 }

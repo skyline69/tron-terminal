@@ -16,6 +16,7 @@ log.workspace = true
 base64.workspace = true
 foldhash.workspace = true
 png.workspace = true
+regex.workspace = true
 miniz_oxide.workspace = true
 gif.workspace = true
 zune-jpeg.workspace = true

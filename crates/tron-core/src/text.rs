@@ -243,16 +243,85 @@ pub struct SearchMatch {
     pub end: Point,
 }
 
+/// Case handling for terminal search.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SearchCase {
+    /// Ignore case unless the query contains uppercase characters.
+    #[default]
+    Smart,
+    /// Match exact letter case.
+    Sensitive,
+    /// Always ignore letter case.
+    Insensitive,
+}
+
+/// Options controlling terminal search matching.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub regex: bool,
+    pub case: SearchCase,
+}
+
+impl SearchOptions {
+    fn ignore_case(self, query: &str) -> bool {
+        match self.case {
+            SearchCase::Smart => !query.chars().any(char::is_uppercase),
+            SearchCase::Sensitive => false,
+            SearchCase::Insensitive => true,
+        }
+    }
+}
+
 /// Finds `query` starting after (or before, when `backwards`) `from`. Wraps
 /// around once. Matching ignores case unless the query has uppercase letters.
 pub fn search(grid: &Grid, query: &str, from: Point, backwards: bool) -> Option<SearchMatch> {
-    let needle: Vec<char> = query.chars().collect();
-    if needle.is_empty() {
-        return None;
+    search_with(grid, query, from, backwards, SearchOptions::default()).ok().flatten()
+}
+
+/// Compiles `query` under `options` into a matcher that returns `(start_char, end_char_inclusive)` ranges.
+fn compile_matcher(query: &str, options: SearchOptions) -> Result<Option<regex::Regex>, String> {
+    if query.is_empty() {
+        return Ok(None);
     }
-    let ignore_case = !query.chars().any(char::is_uppercase);
-    let fold = |c: char| if ignore_case { c.to_lowercase().next().unwrap_or(c) } else { c };
-    let needle: Vec<char> = needle.into_iter().map(fold).collect();
+    let ignore_case = options.ignore_case(query);
+    let pattern = if options.regex { query.to_owned() } else { regex::escape(query) };
+    let re =
+        regex::RegexBuilder::new(&pattern).case_insensitive(ignore_case).build().map_err(|error| error.to_string())?;
+    Ok(Some(re))
+}
+
+fn line_matches(logical: &LogicalLine, re: &regex::Regex) -> Vec<SearchMatch> {
+    if logical.chars.is_empty() {
+        return Vec::new();
+    }
+    let mut text = String::with_capacity(logical.chars.len());
+    let mut byte_to_char = Vec::with_capacity(logical.chars.len() + 1);
+    for (idx, &ch) in logical.chars.iter().enumerate() {
+        byte_to_char.resize(text.len() + ch.len_utf8(), idx);
+        text.push(ch);
+    }
+    let mut hits = Vec::new();
+    for m in re.find_iter(&text) {
+        if m.start() == m.end() {
+            continue;
+        }
+        let start_idx = byte_to_char[m.start()];
+        let end_idx = byte_to_char[m.end() - 1];
+        hits.push(SearchMatch { start: logical.points[start_idx], end: logical.points[end_idx] });
+    }
+    hits
+}
+
+/// Finds `query` with `options`, starting after (or before, when `backwards`) `from`.
+/// Wraps around once. Returns `Err` when `options.regex` is true and the pattern is invalid.
+pub fn search_with(
+    grid: &Grid,
+    query: &str,
+    from: Point,
+    backwards: bool,
+    options: SearchOptions,
+) -> Result<Option<SearchMatch>, String> {
+    let Some(re) = compile_matcher(query, options)? else { return Ok(None) };
     let (oldest, newest) = (grid.oldest_line(), grid.last_line());
     let total = (newest - oldest + 1).max(1);
 
@@ -260,32 +329,49 @@ pub fn search(grid: &Grid, query: &str, from: Point, backwards: bool) -> Option<
     let mut scanned = 0;
     let mut wrapped = false;
     while scanned <= total + MAX_WRAPPED_ROWS {
-        let logical = LogicalLine::at(grid, line)?;
-        let hay: Vec<char> = logical.chars.iter().map(|&c| fold(c)).collect();
-        let mut hits: Vec<usize> = (0..hay.len().saturating_sub(needle.len() - 1))
-            .filter(|&i| hay[i..i + needle.len()] == needle[..])
-            .collect();
+        let Some(logical) = LogicalLine::at(grid, line) else { return Ok(None) };
+        let mut hits = line_matches(&logical, &re);
         if backwards {
             hits.reverse();
         }
-        for i in hits {
-            let start = logical.points[i];
-            let after = if backwards { start < from } else { start > from };
+        for hit in hits {
+            let after = if backwards { hit.start < from } else { hit.start > from };
             if after || wrapped {
-                return Some(SearchMatch { start, end: logical.points[i + needle.len() - 1] });
+                return Ok(Some(hit));
             }
         }
         scanned += logical.last - logical.first + 1;
         line = if backwards { logical.first - 1 } else { logical.last + 1 };
         if line < oldest || line > newest {
             if wrapped {
-                return None;
+                return Ok(None);
             }
             wrapped = true;
             line = if backwards { newest } else { oldest };
         }
     }
-    None
+    Ok(None)
+}
+
+/// Finds every match of `query` in logical lines overlapping `first_line..=last_line`.
+pub fn search_in_range(
+    grid: &Grid,
+    query: &str,
+    first_line: i64,
+    last_line: i64,
+    options: SearchOptions,
+) -> Result<Vec<SearchMatch>, String> {
+    let Some(re) = compile_matcher(query, options)? else { return Ok(Vec::new()) };
+    let (oldest, newest) = (grid.oldest_line(), grid.last_line());
+    let end = last_line.min(newest);
+    let mut line = first_line.max(oldest);
+    let mut matches = Vec::new();
+    while line <= end {
+        let Some(logical) = LogicalLine::at(grid, line) else { break };
+        matches.extend(line_matches(&logical, &re));
+        line = logical.last + 1;
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -325,6 +411,23 @@ mod tests {
         let wrapped = search(grid, "alpha", Point::new(grid.screen_line(0), 0), true).unwrap();
         assert_eq!(wrapped.start, Point::new(grid.screen_line(0), 0));
         assert!(search(grid, "missing", bottom, true).is_none());
+    }
+
+    #[test]
+    fn search_supports_regex_case_modes_and_range_highlights() {
+        let t = term(20, 4, "foo123 BAR\r\nFoo456 baz\r\nfoo789");
+        let grid = t.grid();
+        let regex_opts = SearchOptions { regex: true, case: SearchCase::Insensitive };
+        let all = search_in_range(grid, r"foo\d+", grid.oldest_line(), grid.last_line(), regex_opts).unwrap();
+        assert_eq!(all.len(), 3);
+
+        let sensitive = SearchOptions { regex: true, case: SearchCase::Sensitive };
+        let only_upper = search_in_range(grid, r"Foo\d+", grid.oldest_line(), grid.last_line(), sensitive).unwrap();
+        assert_eq!(only_upper.len(), 1);
+        assert_eq!(only_upper[0].start.line, grid.screen_line(1));
+
+        let err = search_with(grid, "[unclosed", Point::new(grid.last_line(), 0), true, regex_opts);
+        assert!(err.is_err());
     }
 
     #[test]

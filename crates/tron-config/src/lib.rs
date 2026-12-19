@@ -202,30 +202,44 @@ impl Config {
 
     /// Final colors: built-in defaults, then the theme, then `[colors]`.
     pub fn colors(&self, paths: Option<&Paths>) -> Result<Colors, ConfigError> {
+        self.colors_for(self.theme.as_deref(), paths)
+    }
+
+    /// Final colors using `theme_name` in place of the top-level `theme`.
+    pub fn colors_for(&self, theme_name: Option<&str>, paths: Option<&Paths>) -> Result<Colors, ConfigError> {
         let mut colors = Colors::default();
-        if let Some(name) = &self.theme {
+        if let Some(name) = theme_name {
             let file = paths.map(|p| p.themes_dir.join(format!("{name}.toml"))).filter(|p| p.exists());
-            let (path, text) = match (file, BUILTIN_THEMES.iter().find(|(builtin, _)| builtin == name)) {
+            let (path, text) = match (file, BUILTIN_THEMES.iter().find(|(builtin, _)| *builtin == name)) {
                 (Some(path), _) => {
                     let text = std::fs::read_to_string(&path)
                         .map_err(|source| ConfigError::Read { path: path.clone(), source })?;
                     (path, text)
                 }
                 (None, Some((_, text))) => (PathBuf::from(format!("<built-in theme {name}>")), (*text).to_owned()),
-                (None, None) => return Err(ConfigError::ThemeNotFound(name.clone())),
+                (None, None) => return Err(ConfigError::ThemeNotFound(name.to_owned())),
             };
             let theme: ColorOverrides =
                 toml::from_str(&text).map_err(|source| ConfigError::Parse { path, source: Box::new(source) })?;
             theme.apply(&mut colors);
         }
         self.colors.apply(&mut colors);
+        colors.minimum_contrast = normalize_minimum_contrast(colors.minimum_contrast);
         Ok(colors)
     }
 
     /// Reads the shader files listed in `[shader] files`, in order.
     pub fn shader_sources(&self, paths: Option<&Paths>) -> Vec<Result<ShaderSource, ConfigError>> {
-        self.shader
-            .files
+        self.shader_sources_for(&self.shader.files, paths)
+    }
+
+    /// Reads the given shader `files`, relative to `shaders/` or built-in, in order.
+    pub fn shader_sources_for(
+        &self,
+        files: &[String],
+        paths: Option<&Paths>,
+    ) -> Vec<Result<ShaderSource, ConfigError>> {
+        files
             .iter()
             .map(|file| {
                 let path = PathBuf::from(file);
@@ -396,6 +410,23 @@ pub struct WindowConfig {
     pub option_as_alt: OptionAsAlt,
     /// Draw the progress programs report (`OSC 9 ; 4`) as a glowing bar at the top edge.
     pub progress_bar: bool,
+    /// Show a `SECURE INPUT` badge while a program turns off echo for a password prompt.
+    pub secure_input_indicator: bool,
+    /// Path to a PNG or JPEG background image drawn behind terminal cells.
+    pub background_image: Option<String>,
+    /// Opacity of the background image from 0.0 to 1.0.
+    pub background_image_opacity: f32,
+    /// How the background image fills the window.
+    pub background_image_fit: BackgroundImageFit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundImageFit {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -423,6 +454,10 @@ impl Default for WindowConfig {
             close_on_exit: true,
             option_as_alt: OptionAsAlt::None,
             progress_bar: true,
+            secure_input_indicator: true,
+            background_image: None,
+            background_image_opacity: 0.35,
+            background_image_fit: BackgroundImageFit::Cover,
         }
     }
 }
@@ -761,13 +796,27 @@ pub struct HarnessConfig {
     /// How long new text the harness writes takes to fade in, in milliseconds.
     /// Used when `fade_in` is true; 0 shows it at once.
     pub fade_in_ms: u64,
+    /// Send a desktop notification when a harness exits while the window is unfocused.
+    pub notify: bool,
     /// Line colors by command name. Adds harnesses and overrides the brand colors.
     pub colors: BTreeMap<String, Rgb>,
+    /// Theme override by command name, applied while that harness runs.
+    pub themes: BTreeMap<String, String>,
+    /// Shader chain override by command name, applied while that harness runs.
+    pub shaders: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for HarnessConfig {
     fn default() -> Self {
-        Self { line: true, fade_in: false, fade_in_ms: 150, colors: BTreeMap::new() }
+        Self {
+            line: true,
+            fade_in: false,
+            fade_in_ms: 150,
+            notify: true,
+            colors: BTreeMap::new(),
+            themes: BTreeMap::new(),
+            shaders: BTreeMap::new(),
+        }
     }
 }
 
@@ -820,11 +869,13 @@ pub struct ScrollbackConfig {
     /// Fade text out at the top and bottom edges where history continues past
     /// them. Never on the alternate screen, where full screen programs draw. On by default.
     pub fade_edges: bool,
+    /// Draw a subtle colored mark in the left margin for OSC 133 command exit codes.
+    pub exit_marks: bool,
 }
 
 impl Default for ScrollbackConfig {
     fn default() -> Self {
-        Self { lines: 10_000, multiplier: 3.0, smooth: false, smooth_ms: 80, fade_edges: true }
+        Self { lines: 10_000, multiplier: 3.0, smooth: false, smooth_ms: 80, fade_edges: true, exit_marks: true }
     }
 }
 
@@ -976,6 +1027,8 @@ pub struct Colors {
     pub bright: [Rgb; 8],
     /// Draw bold text in colors 0-7 with the matching bright color.
     pub bold_is_bright: bool,
+    /// Minimum WCAG contrast ratio between foreground and background (1.0 disables, up to 21.0).
+    pub minimum_contrast: f32,
 }
 
 impl Default for Colors {
@@ -1009,8 +1062,13 @@ impl Default for Colors {
                 Rgb::hex(0xeef4f8),
             ],
             bold_is_bright: false,
+            minimum_contrast: 1.0,
         }
     }
+}
+
+fn normalize_minimum_contrast(value: f32) -> f32 {
+    if !value.is_finite() || value <= 1.0 { 1.0 } else { value.min(21.0) }
 }
 
 impl Colors {
@@ -1038,6 +1096,7 @@ pub struct ColorOverrides {
     pub normal: Option<[Rgb; 8]>,
     pub bright: Option<[Rgb; 8]>,
     pub bold_is_bright: Option<bool>,
+    pub minimum_contrast: Option<f32>,
 }
 
 impl ColorOverrides {
@@ -1045,7 +1104,7 @@ impl ColorOverrides {
         macro_rules! set {
             ($($field:ident),*) => { $( if let Some(value) = self.$field { colors.$field = value; } )* };
         }
-        set!(foreground, background, cursor, selection_background, normal, bright, bold_is_bright);
+        set!(foreground, background, cursor, selection_background, normal, bright, bold_is_bright, minimum_contrast);
         if self.cursor_text.is_some() {
             colors.cursor_text = self.cursor_text;
         }
@@ -1275,5 +1334,41 @@ mod tests {
         let example = Config::parse(EXAMPLE_CONFIG).unwrap();
         assert!(!example.harness.fade_in);
         assert_eq!(example.harness.fade_in_ms, 150);
+    }
+
+    #[test]
+    fn parses_new_feature_configs() {
+        let cfg = Config::parse(
+            r#"
+            [window]
+            secure_input_indicator = false
+            background_image = "~/bg.png"
+            background_image_opacity = 0.5
+            background_image_fit = "contain"
+
+            [colors]
+            minimum_contrast = 4.5
+
+            [scrollback]
+            exit_marks = false
+
+            [harness]
+            notify = false
+            [harness.themes]
+            agy = "nord"
+            [harness.shaders]
+            agy = ["crt.wgsl"]
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.window.secure_input_indicator);
+        assert_eq!(cfg.window.background_image.as_deref(), Some("~/bg.png"));
+        assert_eq!(cfg.window.background_image_opacity, 0.5);
+        assert_eq!(cfg.window.background_image_fit, BackgroundImageFit::Contain);
+        assert_eq!(cfg.colors(None).unwrap().minimum_contrast, 4.5);
+        assert!(!cfg.scrollback.exit_marks);
+        assert!(!cfg.harness.notify);
+        assert_eq!(cfg.harness.themes.get("agy").map(String::as_str), Some("nord"));
+        assert_eq!(cfg.harness.shaders.get("agy").map(Vec::as_slice), Some(&["crt.wgsl".to_owned()][..]));
     }
 }

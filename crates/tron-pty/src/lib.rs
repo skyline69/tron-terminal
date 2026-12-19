@@ -203,6 +203,18 @@ impl Pty {
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
+
+    /// Whether the terminal is waiting for hidden line input such as a password
+    /// prompt: canonical mode is on while echo is off. Raw-mode TUIs turn both off.
+    pub fn password_prompt(&self) -> bool {
+        use rustix::termios::LocalModes;
+        match rustix::termios::tcgetattr(&self.master) {
+            Ok(termios) => {
+                termios.local_modes.contains(LocalModes::ICANON) && !termios.local_modes.contains(LocalModes::ECHO)
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 impl Drop for Pty {

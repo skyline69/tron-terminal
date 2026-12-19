@@ -379,8 +379,61 @@ impl ColorContext<'_> {
                 fg = color;
             }
         }
+        if self.theme.minimum_contrast > 1.0 && !cell.flags.contains(Flags::HIDDEN) {
+            fg = ensure_contrast(fg, bg, self.theme.minimum_contrast);
+        }
         (self.rgba(fg), show_background.then(|| self.rgba(bg)))
     }
+}
+
+/// Relative luminance (WCAG 2.x) of an sRGB color.
+fn luminance(color: [u8; 3]) -> f32 {
+    let linear = to_rgba(color, true);
+    0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+}
+
+fn contrast_ratio(l1: f32, l2: f32) -> f32 {
+    let (light, dark) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (light + 0.05) / (dark + 0.05)
+}
+
+fn linear_to_srgb_byte(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let srgb = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Nudges `fg` toward white or black in linear RGB until its WCAG contrast
+/// ratio against `bg` reaches at least `min_ratio`.
+pub fn ensure_contrast(fg: [u8; 3], bg: [u8; 3], min_ratio: f32) -> [u8; 3] {
+    if min_ratio <= 1.0 {
+        return fg;
+    }
+    let bg_l = luminance(bg);
+    let fg_l = luminance(fg);
+    if contrast_ratio(fg_l, bg_l) >= min_ratio {
+        return fg;
+    }
+    let toward_white = contrast_ratio(1.0, bg_l) >= contrast_ratio(0.0, bg_l);
+    let target = if toward_white { 1.0f32 } else { 0.0f32 };
+    let fg_lin = to_rgba(fg, true);
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let mut best = [target as u8 * 255; 3];
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5;
+        let cand = [
+            linear_to_srgb_byte(fg_lin[0] + (target - fg_lin[0]) * mid),
+            linear_to_srgb_byte(fg_lin[1] + (target - fg_lin[1]) * mid),
+            linear_to_srgb_byte(fg_lin[2] + (target - fg_lin[2]) * mid),
+        ];
+        if contrast_ratio(luminance(cand), bg_l) >= min_ratio {
+            best = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
 }
 
 pub fn to_rgba(color: [u8; 3], srgb: bool) -> [f32; 4] {
@@ -470,6 +523,11 @@ pub struct CellPipeline {
     progress_bar: Vec<Streak>,
     /// Strength of the fades at the top and bottom edges of the grid, 0 to 1.
     edge_fade: [f32; 2],
+    exit_marks: bool,
+    search_highlights: Vec<SelectionRange>,
+    secure_input: bool,
+    /// Card rectangle `(top_row, left_col, width_cells, height_cells)` for backdrop & padlock.
+    secure_card: Option<(usize, usize, usize, usize)>,
     overlay_instances: RowInstances,
     bidi: bool,
     flash: f32,
@@ -621,6 +679,10 @@ impl CellPipeline {
             glow_line: None,
             progress_bar: Vec::new(),
             edge_fade: [0.0; 2],
+            exit_marks: true,
+            search_highlights: Vec::new(),
+            secure_input: false,
+            secure_card: None,
             overlay_instances: RowInstances::default(),
             bidi: true,
             flash: 0.0,
@@ -756,6 +818,20 @@ impl CellPipeline {
 
     pub fn set_edge_fade(&mut self, top: f32, bottom: f32) {
         self.edge_fade = [top.clamp(0.0, 1.0), bottom.clamp(0.0, 1.0)];
+    }
+
+    pub fn set_exit_marks(&mut self, enabled: bool) {
+        self.exit_marks = enabled;
+    }
+
+    pub fn set_search_highlights(&mut self, highlights: Vec<SelectionRange>) {
+        self.search_highlights = highlights;
+    }
+
+    /// Shows the secure input cursor tint and optional card `(row, col, width, height)`.
+    pub fn set_secure_input(&mut self, active: bool, card: Option<(usize, usize, usize, usize)>) {
+        self.secure_input = active;
+        self.secure_card = if active { card } else { None };
     }
 
     fn rebind(&mut self, device: &wgpu::Device) {
@@ -965,12 +1041,56 @@ impl CellPipeline {
         self.clipped = clipped;
 
         self.cursor_quads.clear();
+        if !self.search_highlights.is_empty() && snapshot.cols > 0 {
+            let cell_w = self.metrics.width as f32;
+            let left = self.padding[0];
+            let mut color = colors.rgba(colors.palette.colors[11]);
+            color[3] = 0.35;
+            let top_line = snapshot.top_line;
+            let last_line = top_line + rows as i64 - 1;
+            let max_col = snapshot.cols - 1;
+            for range in &self.search_highlights {
+                let first = range.start.line.max(top_line);
+                let last = range.end.line.min(last_line);
+                for line in first..=last {
+                    let y = top + (line - top_line) as f32 * cell_h + scroll;
+                    let c0 = if line == range.start.line { range.start.col.min(max_col) } else { 0 };
+                    let c1 = if line == range.end.line { range.end.col.min(max_col) } else { max_col };
+                    if c1 >= c0 {
+                        let x = left + c0 as f32 * cell_w;
+                        let width = (c1 - c0 + 1) as f32 * cell_w;
+                        self.cursor_quads.push(solid(x, y, width, cell_h, color));
+                    }
+                }
+            }
+        }
         let cursor_rect = self.push_cursor(snapshot, &colors, focused);
         if scroll > 0.0 {
             clip_range(&mut self.cursor_quads, 0, top, bottom);
         }
 
         self.above.clear();
+        if self.exit_marks && !snapshot.exit_marks.is_empty() && !snapshot.alt_screen {
+            let width = (self.padding[0] * 0.4).clamp(2.0, 4.0);
+            let x = (self.padding[0] * 0.25).clamp(0.0, (self.padding[0] - width).max(0.0));
+            let mark_height = (cell_h * 0.72).max(2.0);
+            let mark_inset = (cell_h - mark_height) * 0.5;
+            let top_line = snapshot.top_line;
+            let start_idx = self.above.len();
+            for &(line, code) in &snapshot.exit_marks {
+                let row = line - top_line;
+                if row < -1 || row >= rows as i64 {
+                    continue;
+                }
+                let y = top + row as f32 * cell_h + scroll + mark_inset;
+                let mut color = colors.rgba(colors.palette.colors[if code == 0 { 2 } else { 1 }]);
+                color[3] = if code == 0 { 0.8 } else { 0.95 };
+                self.above.push(solid(x, y, width, mark_height, color));
+            }
+            if scroll > 0.0 {
+                clip_range(&mut self.above, start_idx, top, bottom);
+            }
+        }
         let shifted = |instance: &Instance, offset: f32| Instance {
             pos: [instance.pos[0], instance.pos[1] + offset],
             ..*instance
@@ -994,6 +1114,19 @@ impl CellPipeline {
         }
         if fade_bottom > 0.0 && fade_height > 0.0 {
             self.above.push(fade(bottom - fade_height, 0.0, fade_bottom));
+        }
+        if let Some((card_row, card_col, card_w, card_h)) = self.secure_card
+            && card_row + card_h <= rows
+        {
+            // Inset to the centerline of the rounded border so no dark square corners stick out.
+            let cell_w = self.metrics.width as f32;
+            let x = self.padding[0] + (card_col as f32 + 0.45) * cell_w;
+            let y = top + (card_row as f32 + 0.45) * cell_h;
+            let w = (card_w as f32 - 0.9) * cell_w;
+            let h = (card_h as f32 - 0.9) * cell_h;
+            let mut tint = colors.rgba(colors.palette.background);
+            tint[3] = 0.82;
+            self.above.push(solid(x, y, w.max(0.0), h.max(0.0), tint));
         }
         // Overlays (search bar, IME preedit) are drawn above the terminal text.
         if !self.overlays.is_empty() {
@@ -1073,6 +1206,44 @@ impl CellPipeline {
                     born: 0,
                 });
             }
+        }
+        if let Some((card_row, card_col, card_w, _)) = self.secure_card
+            && card_row + 1 < rows
+        {
+            let cell_w = self.metrics.width as f32;
+            let cx = if card_w <= 6 {
+                self.padding[0] + (card_col as f32 + card_w as f32 * 0.5) * cell_w
+            } else {
+                self.padding[0] + (card_col as f32 + 1.85) * cell_w
+            };
+            let y = top + (card_row + 1) as f32 * cell_h;
+            let lock_color = colors.rgba([0x2e, 0xcc, 0x71]);
+            let s = (cell_h * 0.68).max(8.0);
+            let cy = y + cell_h * 0.5;
+            let bw = (s * 0.78).round().max(6.0);
+            let bh = (s * 0.50).round().max(5.0);
+            let body_top = cy - bh * 0.14;
+            let sh = (s * 0.36).round().max(3.0);
+            let sw = (bw * 0.64).round().max(4.0);
+            let st = (s * 0.14).round().max(1.5);
+            // Shackle (U arch above body).
+            self.above.push(solid(cx - sw * 0.5, body_top - sh, sw, st, lock_color));
+            self.above.push(solid(cx - sw * 0.5, body_top - sh, st, sh, lock_color));
+            self.above.push(solid(cx + sw * 0.5 - st, body_top - sh, st, sh, lock_color));
+            // Padlock body built around an open keyhole so transparent windows show through.
+            let kw = (st * 1.25).max(1.5);
+            let kh = (bh * 0.44).max(2.0);
+            let bx = cx - bw * 0.5;
+            let hole_x = cx - kw * 0.5;
+            let hole_y = body_top + (bh - kh) * 0.5;
+            let top_h = (hole_y - body_top).max(0.0);
+            let bot_y = hole_y + kh;
+            let bot_h = (body_top + bh - bot_y).max(0.0);
+            let side_w = (hole_x - bx).max(0.0);
+            self.above.push(solid(bx, body_top, bw, top_h, lock_color));
+            self.above.push(solid(bx, bot_y, bw, bot_h, lock_color));
+            self.above.push(solid(bx, hole_y, side_w, kh, lock_color));
+            self.above.push(solid(hole_x + kw, hole_y, side_w, kh, lock_color));
         }
         if self.flash > 0.0 {
             self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], [1.0, 1.0, 1.0, self.flash * 0.18]));
@@ -1517,7 +1688,8 @@ impl CellPipeline {
         if self.cursor_hidden || covered {
             return NONE;
         }
-        let color = colors.rgba(colors.palette.cursor);
+        let cursor_rgb = if self.secure_input { [0x2e, 0xcc, 0x71] } else { colors.palette.cursor };
+        let color = colors.rgba(cursor_rgb);
         let stroke = (m.underline_thickness as f32).max((cell_h / 16.0).round()).max(1.0);
 
         if !focused {
@@ -1731,7 +1903,7 @@ fn overlay_row(overlay: &Overlay, cols: usize) -> Row {
     let [r, g, b] = overlay.fg;
     let fg = Color::rgb(r, g, b);
     let [r, g, b] = overlay.bg;
-    let bg = Color::rgb(r, g, b);
+    let bg = if overlay.transparent { Color::DEFAULT } else { Color::rgb(r, g, b) };
     let base = if overlay.underline { Flags::UNDERLINE } else { Flags::empty() };
     let mut col = overlay.col;
     for c in overlay.text.chars() {
@@ -1852,5 +2024,15 @@ mod tests {
         let clipped = clip_vertical(glyph, 0.0, 16.0).unwrap();
         assert_eq!((clipped.pos[1], clipped.size[1], clipped.uv[1], clipped.uv[3]), (0.0, 10.0, 110.0, 120.0));
         assert!(clip_vertical(glyph, 20.0, 36.0).is_none());
+    }
+
+    #[test]
+    fn ensure_contrast_boosts_low_contrast_text() {
+        let bg = [0x0a, 0x0e, 0x14];
+        let dark_fg = [0x1b, 0x22, 0x30];
+        let boosted = ensure_contrast(dark_fg, bg, 4.5);
+        assert!(contrast_ratio(luminance(boosted), luminance(bg)) >= 4.5);
+        let white = [0xff, 0xff, 0xff];
+        assert_eq!(ensure_contrast(white, bg, 4.5), white);
     }
 }
