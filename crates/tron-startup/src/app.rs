@@ -1934,6 +1934,36 @@ mod tests {
     }
 
     #[test]
+    fn harness_fade_in_defaults_off_toggles_and_fits_narrow_help() {
+        let mut app = App::new(true, catalog(), &[]);
+        app.apply(Command::Select(Tab::Settings), Rect::default());
+        let index = app.settings.iter().position(|s| s.key == "harness.fade_in").unwrap();
+        app.apply(Command::Move(index as isize), Rect::default());
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow.draw(|frame| app.draw(frame, Duration::from_secs(2))).unwrap();
+        let text: String = narrow
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains("Agent text fade-in") && text.contains("‹ off ›"), "{text}");
+        assert!(text.contains("Typed text shows at once."), "help text truncated at 80 columns:\n{text}");
+
+        app.apply(app.on_key(key(KeyCode::Right)), Rect::default());
+        let preview = app.take_preview(Instant::now() + PREVIEW_DELAY).unwrap();
+        assert!(tron_config::Config::parse(&preview).unwrap().harness.fade_in);
+        assert_eq!(
+            app.choices.changes(&app.saved, &app.settings),
+            vec![("Agent text fade-in".into(), "off".into(), "on".into())]
+        );
+        app.apply(Command::Undo, Rect::default());
+        let preview = app.take_preview(Instant::now() + PREVIEW_DELAY).unwrap();
+        assert!(!tron_config::Config::parse(&preview).unwrap().harness.fade_in);
+    }
+
+    #[test]
     fn saving_asks_first_and_writes_the_file() {
         let dir = std::env::temp_dir().join(format!("tron-startup-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

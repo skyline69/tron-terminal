@@ -3412,9 +3412,9 @@ impl Session {
         };
         self.renderer.set_progress_bar(streaks.as_slice());
 
-        // Text the harness writes fades in, but not what typing echoes.
+        // Text the harness writes fades in when enabled, but not what typing echoes.
         let typing = self.last_key.is_some_and(|at| now.saturating_duration_since(at) < TYPING_ECHO);
-        let fade_in = self.harness_config.fade_in_ms.min(2000) as u32;
+        let fade_in = if self.harness_config.fade_in { self.harness_config.fade_in_ms.min(2000) as u32 } else { 0 };
         self.renderer.set_fade_in(fade_in, self.harness_line.harness.is_some() && !typing);
         due
     }

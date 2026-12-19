@@ -756,8 +756,10 @@ impl Default for UpdatesConfig {
 pub struct HarnessConfig {
     /// Show the glowing line at the top edge when a harness starts.
     pub line: bool,
-    /// New text the harness writes fades in over this many milliseconds. 0 shows
-    /// it at once.
+    /// Fade in new text the harness writes. Off by default.
+    pub fade_in: bool,
+    /// How long new text the harness writes takes to fade in, in milliseconds.
+    /// Used when `fade_in` is true; 0 shows it at once.
     pub fade_in_ms: u64,
     /// Line colors by command name. Adds harnesses and overrides the brand colors.
     pub colors: BTreeMap<String, Rgb>,
@@ -765,7 +767,7 @@ pub struct HarnessConfig {
 
 impl Default for HarnessConfig {
     fn default() -> Self {
-        Self { line: true, fade_in_ms: 150, colors: BTreeMap::new() }
+        Self { line: true, fade_in: false, fade_in_ms: 150, colors: BTreeMap::new() }
     }
 }
 
@@ -1254,5 +1256,24 @@ mod tests {
             Err(ConfigError::ThemeNotFound(_))
         ));
         let _ = std::fs::remove_dir_all(&paths.config_dir);
+    }
+
+    #[test]
+    fn harness_fade_in_defaults_off_and_keeps_duration() {
+        let default = Config::default();
+        assert!(!default.harness.fade_in);
+        assert_eq!(default.harness.fade_in_ms, 150);
+
+        let duration_only = Config::parse("[harness]\nfade_in_ms = 250").unwrap();
+        assert!(!duration_only.harness.fade_in);
+        assert_eq!(duration_only.harness.fade_in_ms, 250);
+
+        let enabled = Config::parse("[harness]\nfade_in = true\nfade_in_ms = 250").unwrap();
+        assert!(enabled.harness.fade_in);
+        assert_eq!(enabled.harness.fade_in_ms, 250);
+
+        let example = Config::parse(EXAMPLE_CONFIG).unwrap();
+        assert!(!example.harness.fade_in);
+        assert_eq!(example.harness.fade_in_ms, 150);
     }
 }

@@ -166,11 +166,12 @@ check = true
 [harness]
 # A glowing line grows from the center of the top edge while a coding agent
 # harness runs in the window, also inside tmux, in the color of its brand:
-# claude, codex, opencode, pi, gemini, amp, crush, qwen and cursor-agent.
+# claude, codex, opencode, pi, gemini, agy, amp, crush, qwen and cursor-agent.
 line = true
-# New text the harness writes fades in over this many milliseconds. Typed
-# text, text replacing other text and screenfuls of output show at once.
-# 0 turns it off.
+# Fade in new text the harness writes. Typed text, text replacing other text
+# and screenfuls of output show at once. Off by default.
+fade_in = false
+# How long the fade-in takes in milliseconds when fade_in is true. 0 shows at once.
 fade_in_ms = 150
 # Colors by command name. Overrides the brand colors and adds other harnesses.
 # [harness.colors]

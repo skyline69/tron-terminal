@@ -165,6 +165,12 @@ pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
             Kind::Bool,
         ),
         setting(
+            "harness.fade_in",
+            "Agent text fade-in",
+            "Fade in new text written by a coding agent. Typed text shows at once.",
+            Kind::Bool,
+        ),
+        setting(
             "selection.copy_on_select",
             "Copy on select",
             "Selected text goes to the primary selection, pasted with a middle click.",
@@ -241,6 +247,7 @@ pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
         ("cursor.blinking", name(config.cursor.blinking)),
         ("scrollback.lines", Integer(config.scrollback.lines as i64)),
         ("scrollback.smooth", Boolean(config.scrollback.smooth)),
+        ("harness.fade_in", Boolean(config.harness.fade_in)),
         ("selection.copy_on_select", Boolean(config.selection.copy_on_select)),
         ("bell.mode", name(config.bell.mode)),
         ("notifications.mode", name(config.notifications.mode)),
@@ -638,6 +645,31 @@ mod tests {
         again.settings.insert("startup", toml::Value::String(FIRST_LAUNCH.into()));
         again.save(&choices, &paths).unwrap();
         assert_eq!(Config::load(&paths).unwrap().startup, None);
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+    }
+
+    #[test]
+    fn harness_fade_in_defaults_off_and_saves_without_changing_other_settings() {
+        let paths = temp_paths("harness-fade-in");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(&paths.config_file, "# my settings\n[harness]\nfade_in_ms = 200 # keep ms\n").unwrap();
+        let saved = Choices::from_config(&Config::load(&paths).unwrap());
+        assert_eq!(saved.settings["harness.fade_in"], toml::Value::Boolean(false));
+        assert_eq!(display(&saved.settings["harness.fade_in"]), "off");
+
+        let mut choices = saved.clone();
+        choices.settings.insert("harness.fade_in", toml::Value::Boolean(true));
+        let preview = Config::parse(&choices.overlay("tron", &[])).unwrap();
+        assert!(preview.harness.fade_in);
+        choices.save(&saved, &paths).unwrap();
+
+        let text = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(text.starts_with("# my settings\n"), "{text}");
+        assert!(text.contains("fade_in_ms = 200 # keep ms"), "{text}");
+        let written = Config::load(&paths).unwrap();
+        assert!(written.harness.fade_in);
+        assert_eq!(written.harness.fade_in_ms, 200);
+        assert_eq!(Choices::from_config(&written), choices);
         let _ = std::fs::remove_dir_all(&paths.config_dir);
     }
 }

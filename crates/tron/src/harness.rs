@@ -31,6 +31,8 @@ const KNOWN: &[(&str, [u8; 3])] = &[
     ("pi", [0xF0, 0x90, 0x82]),
     // Gemini CLI: Gemini blue.
     ("gemini", [0x47, 0x96, 0xE3]),
+    // Antigravity CLI: Antigravity blue.
+    ("agy", [0x53, 0x7F, 0xC4]),
     // Amp: its orange.
     ("amp", [0xF6, 0x83, 0x3B]),
     // Crush: Charm's purple.
@@ -237,6 +239,11 @@ mod tests {
         assert_eq!(identify(&args("/opt/opencode/.opencode"), &names).as_deref(), Some("opencode"));
         assert_eq!(identify(&args("bun --smol /usr/bin/pi"), &names).as_deref(), Some("pi"));
         assert_eq!(identify(&args("npx @google/gemini-cli"), &names).as_deref(), Some("gemini"));
+        assert_eq!(identify(&args("agy"), &names).as_deref(), Some("agy"));
+        assert_eq!(
+            identify(&args("/Users/me/.local/bin/agy --dangerously-skip-permissions"), &names).as_deref(),
+            Some("agy")
+        );
         assert_eq!(identify(&args("fish"), &names), None);
         assert_eq!(identify(&args("node server.js"), &names), None);
         assert_eq!(identify(&args("vim claude.md"), &names), None);
