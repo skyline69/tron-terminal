@@ -40,12 +40,12 @@ harfrust = "0.16.2"
 log = "0.4.35"
 env_logger = "0.11.13"
 # Since 0.37 the bundled fonts are opt-in; without them the inspector draws every glyph as a box.
-egui = { version = "0.38.0", features = ["default_fonts"] }
-egui-wgpu = { version = "0.38.0", default-features = false }
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.1", default-features = false }
 etcetera = "0.11.0"
 memchr = "2.8.4"
 miniz_oxide = "0.9.1"
-notify = "9.0.0"
+notify = "9.0.1"
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -89,18 +89,18 @@ rustix = { version = "1.1.6", features = ["pty", "termios", "process", "fs", "st
 smithay-clipboard = "0.7.3"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
-swash = "0.2.10"
-tar = { version = "0.4.46", default-features = false }
+swash = "0.2.11"
+tar = { version = "0.4.47", default-features = false }
 thiserror = "2.0.21"
 toml = "1.2.3"
-toml_edit = "0.25.21"
+toml_edit = "0.25.22"
 unicode-bidi = "0.3.18"
 unicode-width = "0.2.3"
 # Only `tron update` uses it; rustls with aws-lc-rs needs no system TLS library or cmake.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 wgpu = "30.0.2"
 winit = "0.31.0-beta.5"
-zune-jpeg = "0.5.15"
+zune-jpeg = "0.5.17"
 zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]
