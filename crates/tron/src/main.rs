@@ -2500,6 +2500,14 @@ impl Session {
         self.update_pointer_icon(modes);
     }
 
+    /// What the pointer is over on the search box, or `None` while it is closed.
+    fn search_hit(&self) -> Option<panel::SearchHit> {
+        let search = self.search.as_ref()?;
+        let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
+        let (cols, rows) = self.renderer.grid_size();
+        Some(panel::search_hit(search.case, cols, rows, row, col)).filter(|&hit| hit != panel::SearchHit::Outside)
+    }
+
     /// What the pointer is over on the update notice, or `None` while it is hidden.
     fn notice_hit(&self) -> Option<panel::NoticeHit> {
         let version = self.update_notice.as_deref()?;
@@ -3090,12 +3098,18 @@ impl Session {
         // A hand over the commands and buttons of tron's own boxes, an arrow over the rest of them.
         let palette = self.palette_hit().filter(|&hit| hit != panel::PaletteHit::Outside);
         let over_palette = palette.is_some();
+        let search = self.search_hit();
         let notice = self.notice_hit();
         let icon = if matches!(palette, Some(panel::PaletteHit::Entry(_)))
+            || matches!(search, Some(panel::SearchHit::Regex | panel::SearchHit::Case))
             || (!over_palette && matches!(notice, Some(panel::NoticeHit::Button(_))))
         {
             CursorIcon::Pointer
-        } else if self.in_title_bar(self.mouse.position.1) || self.scrollbar.hovered || over_palette || notice.is_some()
+        } else if self.in_title_bar(self.mouse.position.1)
+            || self.scrollbar.hovered
+            || over_palette
+            || search.is_some()
+            || notice.is_some()
         {
             CursorIcon::Default
         } else if self.hovered_link.is_some() {
@@ -3157,6 +3171,31 @@ impl Session {
                 }
                 panel::PaletteHit::Outside if pressed => self.close_palette(),
                 _ => {}
+            }
+            return;
+        }
+        // The search box toggle pills take left clicks on them.
+        if let Some(hit) = self.search_hit() {
+            if pressed && button == MouseButton::Left {
+                match hit {
+                    panel::SearchHit::Regex => {
+                        if let Some(search) = &mut self.search {
+                            search.regex = !search.regex;
+                        }
+                        self.search_step(true, true);
+                    }
+                    panel::SearchHit::Case => {
+                        if let Some(search) = &mut self.search {
+                            search.case = match search.case {
+                                SearchCase::Smart => SearchCase::Sensitive,
+                                SearchCase::Sensitive => SearchCase::Insensitive,
+                                SearchCase::Insensitive => SearchCase::Smart,
+                            };
+                        }
+                        self.search_step(true, true);
+                    }
+                    panel::SearchHit::Inside | panel::SearchHit::Outside => {}
+                }
             }
             return;
         }

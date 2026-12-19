@@ -190,6 +190,51 @@ pub fn search_overlays(query: &str, status: &str, cols: usize, rows: usize, pale
     search_overlays_with(query, status, false, SearchCase::Smart, cols, rows, palette)
 }
 
+/// What a viewport cell is on the search box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchHit {
+    Regex,
+    Case,
+    /// Elsewhere inside the search box.
+    Inside,
+    Outside,
+}
+
+fn search_case_label(case: SearchCase) -> &'static str {
+    match case {
+        SearchCase::Smart => " smart ",
+        SearchCase::Sensitive => " Aa ",
+        SearchCase::Insensitive => " aa ",
+    }
+}
+
+/// What the viewport cell at `row` and `col` is on the search box.
+pub fn search_hit(case: SearchCase, cols: usize, rows: usize, row: usize, col: usize) -> SearchHit {
+    let width = SEARCH_WIDTH.min(cols.saturating_sub(2));
+    let Some((top, left)) = place(cols, rows, width, 3).filter(|_| width >= 16) else {
+        return SearchHit::Outside;
+    };
+    if !(top..top + 3).contains(&row) || !(left..left + width).contains(&col) {
+        return SearchHit::Outside;
+    }
+    if row == top {
+        let case_len = search_case_label(case).len();
+        let right = left + width - 1;
+        let case_start = right - 1 - case_len;
+        let case_end = case_start + case_len;
+        let regex_len = " .* ".len();
+        let regex_start = case_start - 1 - regex_len;
+        let regex_end = regex_start + regex_len;
+        if (regex_start..regex_end).contains(&col) {
+            return SearchHit::Regex;
+        }
+        if (case_start..case_end).contains(&col) {
+            return SearchHit::Case;
+        }
+    }
+    SearchHit::Inside
+}
+
 /// The search box with regex and case mode indicators in its top border.
 pub fn search_overlays_with(
     query: &str,
@@ -206,11 +251,7 @@ pub fn search_overlays_with(
     let mut buffer = Buffer::empty(Rect::new(0, 0, width as u16, 3));
     let active = Style::new().fg(color(colors.bg)).bg(color(colors.accent));
     let inactive = Style::new().fg(color(colors.dim));
-    let case_label = match case {
-        SearchCase::Smart => " smart ",
-        SearchCase::Sensitive => " Aa ",
-        SearchCase::Insensitive => " aa ",
-    };
+    let case_label = search_case_label(case);
     let case_style = if case == SearchCase::Sensitive { active } else { inactive };
     let regex_style = if regex { active } else { inactive };
     let flags = Line::from(vec![
@@ -772,5 +813,12 @@ mod tests {
         assert_eq!(regex.bg, palette.cursor);
         assert_eq!(case.bg, palette.cursor);
         assert!(overlays.iter().any(|o| o.text.contains("2 matches")));
+
+        assert_eq!(search_hit(SearchCase::Sensitive, 80, 24, regex.row, regex.col), SearchHit::Regex);
+        assert_eq!(search_hit(SearchCase::Sensitive, 80, 24, regex.row, regex.col + 3), SearchHit::Regex);
+        assert_eq!(search_hit(SearchCase::Sensitive, 80, 24, case.row, case.col), SearchHit::Case);
+        assert_eq!(search_hit(SearchCase::Sensitive, 80, 24, case.row, case.col + 3), SearchHit::Case);
+        assert_eq!(search_hit(SearchCase::Sensitive, 80, 24, case.row + 1, case.col), SearchHit::Inside);
+        assert_eq!(search_hit(SearchCase::Sensitive, 80, 24, 0, 0), SearchHit::Outside);
     }
 }

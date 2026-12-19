@@ -282,6 +282,7 @@ pub struct App {
     previewed: String,
     settings: Vec<Setting>,
     settings_picker: Picker,
+    background_images: Vec<String>,
     /// Installed fonts, listed on a background thread.
     fonts: Option<Receiver<Vec<String>>>,
     dialog: Option<Dialog>,
@@ -321,13 +322,19 @@ impl App {
         let theme_index = catalog.themes.iter().position(|t| t.name == saved.theme).unwrap_or(0);
         let previewed = saved.overlay(&saved.theme, &saved.shaders);
         let agents = catalog.config.harness.names();
+        let background_images = settings::background_image_choices(&catalog.config, catalog.paths.as_ref());
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
             let _ = sender.send(crate::catalog::monospace_families());
         });
         Self {
-            settings: settings::list(std::slice::from_ref(&catalog.config.font.family), crate::max_fps()),
+            settings: settings::list_with_images(
+                std::slice::from_ref(&catalog.config.font.family),
+                crate::max_fps(),
+                &background_images,
+            ),
             settings_picker: Picker::new(0),
+            background_images,
             fonts: Some(receiver),
             dialog: None,
             dialog_fresh: false,
@@ -1047,7 +1054,7 @@ impl App {
                 families.insert(1.min(families.len()), family.clone());
             }
         }
-        self.settings = settings::list(&families, crate::max_fps());
+        self.settings = settings::list_with_images(&families, crate::max_fps(), &self.background_images);
         self.fonts = None;
     }
 

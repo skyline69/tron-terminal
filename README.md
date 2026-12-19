@@ -131,6 +131,7 @@ tron [OPTIONS] [COMMAND]
       --startup                  Show the startup screen: welcome, setup and tour
   tron settings                  Change settings with a live preview
   tron themes | shaders | keys   Preview themes or shaders, show the key bindings
+  tron agents                    Configure per-agent themes and shaders with a live preview
   tron tour | credits | about    Take the tour, show credits or the version
   tron completions <SHELL>       Print shell completions (bash, zsh, fish, ...)
 ```
@@ -152,7 +153,7 @@ The startup screen opens by itself the first time tron starts. Set
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font size bigger / smaller / reset |
 | `Shift+PageUp` / `Shift+PageDown` | Scroll a page |
 | `Shift+Home` / `Shift+End` | Scroll to top / bottom |
-| `Ctrl+Shift+F` | Search scrollback (Enter older, Shift+Enter newer, Esc close) |
+| `Ctrl+Shift+F` | Search scrollback (Enter older, Shift+Enter newer, Alt+R/Ctrl+R regex, Alt+C case, Esc close) |
 | `Ctrl+Shift+Z` / `Ctrl+Shift+X` | Scroll to the previous / next shell prompt |
 | `Ctrl+Shift+G` | Select the output of the last command |
 | `Ctrl+Shift+N` | New window in the current directory |
@@ -308,9 +309,10 @@ cached in `~/.cache/tron`.
 
 When the shell marks prompts with OSC 133, tron clears and lets the shell
 redraw its prompt on resize, `Ctrl+Shift+Z` and `Ctrl+Shift+X` jump between
-prompts, and `Ctrl+Shift+G` selects the output of the last command (or of the
-command at the top of the view after jumping). fish 4 sends the marks out of
-the box. For bash and zsh:
+prompts, `Ctrl+Shift+G` selects the output of the last command (or of the
+command at the top of the view after jumping), and `OSC 133;D;<code>` exit codes
+appear as green or red ticks in the left margin (`[scrollback] exit_marks`).
+fish 4 sends the marks out of the box. For bash and zsh:
 
 ```sh
 # bash (~/.bashrc)

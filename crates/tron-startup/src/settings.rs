@@ -57,9 +57,46 @@ fn fps_choices(max_fps: Option<u32>) -> Kind {
     Kind::Choice(choices)
 }
 
+/// Discovers PNG and JPEG background image choices: `"none"`, any currently
+/// configured path, and files in `config_dir` or `config_dir/backgrounds`.
+pub fn background_image_choices(config: &Config, paths: Option<&Paths>) -> Vec<String> {
+    let mut choices = vec!["none".to_owned()];
+    if let Some(current) = config.window.background_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        choices.push(current.to_owned());
+    }
+    let Some(paths) = paths else { return choices };
+    for (dir, prefix) in [(paths.config_dir.clone(), ""), (paths.config_dir.join("backgrounds"), "backgrounds/")] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+            })
+            .filter_map(|path| path.file_name().map(|name| format!("{prefix}{}", name.to_string_lossy())))
+            .collect();
+        names.sort();
+        for name in names {
+            if !choices.contains(&name) {
+                choices.push(name);
+            }
+        }
+    }
+    choices
+}
+
 /// All settings. `fonts` are the families offered for `font.family`, `max_fps` the
 /// highest refresh rate of the connected monitors.
+#[cfg(test)]
 pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
+    list_with_images(fonts, max_fps, &["none".to_owned()])
+}
+
+/// All settings, including the choices offered for `window.background_image`.
+pub fn list_with_images(fonts: &[String], max_fps: Option<u32>, images: &[String]) -> Vec<Setting> {
     let setting = |key, label, help, kind| Setting { key, label, help, kind };
     vec![
         setting(
@@ -125,6 +162,24 @@ pub fn list(fonts: &[String], max_fps: Option<u32>) -> Vec<Setting> {
             "Secure input badge",
             "Show a badge while a program turns off echo for a password prompt.",
             Kind::Bool,
+        ),
+        setting(
+            "window.background_image",
+            "Background image",
+            "PNG or JPEG from backgrounds/, config dir, or config.toml.",
+            Kind::Choice(images.to_vec()),
+        ),
+        setting(
+            "window.background_image_opacity",
+            "Background opacity",
+            "Opacity of the background image from 0 to 1.",
+            Kind::Float { min: 0.0, max: 1.0, step: 0.05 },
+        ),
+        setting(
+            "window.background_image_fit",
+            "Background fit",
+            "How the background image fills the window.",
+            choice(&["cover", "contain", "stretch"]),
         ),
         setting(
             "colors.minimum_contrast",
@@ -262,6 +317,19 @@ pub fn read(config: &Config) -> BTreeMap<&'static str, toml::Value> {
         ("window.padding_x", Integer(i64::from(config.window.padding_x))),
         ("window.padding_y", Integer(i64::from(config.window.padding_y))),
         ("window.secure_input_indicator", Boolean(config.window.secure_input_indicator)),
+        (
+            "window.background_image",
+            String(
+                config
+                    .window
+                    .background_image
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "none".to_owned()),
+            ),
+        ),
+        ("window.background_image_opacity", Float(clean_f32(config.window.background_image_opacity.clamp(0.0, 1.0)))),
+        ("window.background_image_fit", name(config.window.background_image_fit)),
         ("colors.minimum_contrast", Float(clean_f32(config.colors.minimum_contrast.unwrap_or(1.0).max(1.0)))),
         ("shader.animation", name(config.shader.animation)),
         (
@@ -520,6 +588,8 @@ fn config_value(key: &str, value: &toml::Value) -> Option<toml::Value> {
         ("shader.fps", toml::Value::String(text)) => text.parse::<i64>().ok().map(toml::Value::Integer),
         // Minimum contrast 1.0 disables boosting: no key.
         ("colors.minimum_contrast", toml::Value::Float(ratio)) if *ratio <= 1.0 => None,
+        // "none" removes the background image override.
+        ("window.background_image", toml::Value::String(text)) if text == "none" => None,
         _ => Some(value.clone()),
     }
 }
@@ -818,6 +888,28 @@ mod tests {
         let reloaded = Config::load(&paths).unwrap();
         assert!(reloaded.harness.themes.is_empty());
         assert!(reloaded.harness.shaders.is_empty());
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+    }
+
+    #[test]
+    fn background_image_settings_discover_files_and_clear_on_none() {
+        let paths = temp_paths("bg-image");
+        let bg_dir = paths.config_dir.join("backgrounds");
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        std::fs::write(bg_dir.join("wall.png"), b"").unwrap();
+        std::fs::write(bg_dir.join("ignore.txt"), b"").unwrap();
+        let config = Config::parse("[window]\nbackground_image = \"~/custom.jpg\"\nbackground_image_opacity = 0.5\nbackground_image_fit = \"contain\"").unwrap();
+        let images = background_image_choices(&config, Some(&paths));
+        assert_eq!(images, vec!["none", "~/custom.jpg", "backgrounds/wall.png"]);
+
+        let settings = list_with_images(&["monospace".into()], None, &images);
+        let mut choices = Choices::from_config(&config);
+        assert_eq!(choices.settings["window.background_image"], toml::Value::String("~/custom.jpg".into()));
+        assert_eq!(choices.settings["window.background_image_fit"], toml::Value::String("contain".into()));
+        choices.settings.insert("window.background_image", toml::Value::String("none".into()));
+        let overlay = Config::parse(&choices.overlay("tron", &[])).unwrap();
+        assert!(overlay.window.background_image.is_none());
+        assert!(settings.iter().any(|s| s.key == "window.background_image_opacity"));
         let _ = std::fs::remove_dir_all(&paths.config_dir);
     }
 }
