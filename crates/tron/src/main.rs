@@ -2177,8 +2177,13 @@ impl Session {
         if changed && let Err(error) = self.pty.resize(window_size(cols, rows, self.fonts.metrics())) {
             log::warn!("failed to resize pty: {error}");
         }
-        // The Find box and the command palette sit at the right edge, which moved.
-        if changed && (self.search.is_some() || self.palette.is_some() || self.update_notice.is_some()) {
+        // The Find box, command palette, update notice and debug label sit at the right edge, which moved.
+        if changed
+            && (cfg!(debug_assertions)
+                || self.search.is_some()
+                || self.palette.is_some()
+                || self.update_notice.is_some())
+        {
             self.update_overlays();
         }
         self.window.request_redraw();
@@ -2435,6 +2440,11 @@ impl Session {
             let term = self.shared.term.lock();
             (term.rows(), term.cols(), *term.palette(), term.cursor())
         };
+        if cfg!(debug_assertions)
+            && let Some(label) = panel::debug_mode_overlay(cols, rows)
+        {
+            overlays.push(label);
+        }
         if let Some(search) = &self.search {
             let status = match (&search.current, search.query.is_empty()) {
                 (_, true) => " esc close ",

@@ -369,6 +369,22 @@ pub fn notice_overlays(
     overlays(&buffer, top, left, &colors)
 }
 
+/// The yellow `DEBUG MODE` label shown in the top right corner of debug builds.
+pub fn debug_mode_overlay(cols: usize, rows: usize) -> Option<Overlay> {
+    const TEXT: &str = " DEBUG MODE ";
+    if rows == 0 || cols < TEXT.len() {
+        return None;
+    }
+    Some(Overlay {
+        row: 0,
+        col: cols - TEXT.len(),
+        text: TEXT.to_owned(),
+        fg: [0x1a, 0x1a, 0x1a],
+        bg: [0xf5, 0xc2, 0x11],
+        underline: false,
+    })
+}
+
 /// A rounded box in the theme's colors.
 fn frame<'a>(colors: &Colors, title: &'a str) -> Block<'a> {
     Block::bordered()
@@ -596,5 +612,16 @@ mod tests {
         let bottom = commands.iter().map(|o| o.row).max().unwrap();
         assert_eq!(bottom, 1 + PALETTE_ROWS + 3);
         assert!(search_overlays("", "", 10, 24, &palette).is_empty());
+    }
+
+    #[test]
+    fn debug_mode_label_sits_at_the_top_right_in_yellow() {
+        let label = debug_mode_overlay(80, 24).expect("fits in 80x24");
+        assert_eq!(label.row, 0);
+        assert_eq!(label.col, 80 - label.text.len());
+        assert_eq!(label.text, " DEBUG MODE ");
+        assert_eq!(label.bg, [0xf5, 0xc2, 0x11]);
+        assert!(debug_mode_overlay(5, 24).is_none());
+        assert!(debug_mode_overlay(80, 0).is_none());
     }
 }
