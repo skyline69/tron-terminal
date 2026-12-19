@@ -575,7 +575,7 @@ fn sweep_head(elapsed: Duration, half: f32, tail: f32) -> Option<f32> {
 #[derive(Clone, Copy)]
 enum ClipboardTarget {
     Paste,
-    Osc52(&'static str),
+    Osc52 { primary: bool, terminator: &'static str },
 }
 
 struct Session {
@@ -664,6 +664,9 @@ struct Session {
     harness_watch: Arc<harness::Watch>,
     harness_line: HarnessLine,
     harness_config: tron_config::HarnessConfig,
+    harness_turn: harness::TurnState,
+    harness_read_bytes: u64,
+    harness_notify_at: Option<Instant>,
     /// Whether the terminal is waiting for hidden line input (password prompt).
     password_prompt: bool,
     /// Animated expansion (0.0..=1.0) of the secure input glow bar.
@@ -901,6 +904,9 @@ impl App {
             harness_watch,
             harness_line: HarnessLine::new(),
             harness_config: config.harness.clone(),
+            harness_turn: harness::TurnState::default(),
+            harness_read_bytes: 0,
+            harness_notify_at: None,
             password_prompt: false,
             secure_line_span: 0.0,
             secure_line_anim: None,
@@ -1181,13 +1187,26 @@ impl ApplicationHandler for App {
                     session.inspector_wake = None;
                     inspector.window().request_redraw();
                 }
+                if session.harness_notify_at.is_some_and(|at| at <= now) {
+                    session.harness_notify_at = None;
+                    if let Some(name) = session.harness_turn.poll_idle(now)
+                        && session.harness_config.notify
+                    {
+                        session.notify(&format!("{name} finished"), "Ready for input.", None);
+                    }
+                }
             }
         }
     }
 
     /// Sleeps until the earliest window needs to wake.
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
-        let next = self.sessions.values().flat_map(|session| [session.wake_at, session.inspector_wake]).flatten().min();
+        let next = self
+            .sessions
+            .values()
+            .flat_map(|session| [session.wake_at, session.inspector_wake, session.harness_notify_at])
+            .flatten()
+            .min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -1214,6 +1233,12 @@ impl ApplicationHandler for App {
             session.poll_shaders();
             if session.update_harness() && self.preview.is_none() {
                 session.apply_appearance(&self.config, self.paths.as_ref());
+            }
+            let total_read = session.shared.read_bytes.load(Ordering::Relaxed);
+            let read_delta = total_read.saturating_sub(session.harness_read_bytes);
+            session.harness_read_bytes = total_read;
+            if read_delta > 0 {
+                session.harness_notify_at = session.harness_turn.on_output(Instant::now(), read_delta);
             }
             session.update_password_prompt();
             if session.shared.exited.load(Ordering::Acquire) && !session.exited {
@@ -1528,6 +1553,10 @@ impl App {
                     if pressed {
                         session.prepare_input();
                         session.note_key(&event, None, Some(&bytes));
+                        let is_submit =
+                            matches!(event.logical_key, Key::Named(NamedKey::Enter)) && !mods.shift && !mods.alt;
+                        session.harness_turn.on_key(session.blink_epoch, is_submit);
+                        session.harness_notify_at = session.harness_turn.next_wake();
                     }
                     session.send(bytes);
                 }
@@ -1546,6 +1575,8 @@ impl App {
                     session.search_text(&text);
                 } else {
                     session.prepare_input();
+                    session.harness_turn.on_key(Instant::now(), text.contains(['\r', '\n']));
+                    session.harness_notify_at = session.harness_turn.next_wake();
                     session.send(text.into_bytes());
                 }
             }
@@ -1593,6 +1624,7 @@ impl Session {
             app_cursor: term.modes().contains(Modes::APP_CURSOR),
             app_keypad: term.modes().contains(Modes::APP_KEYPAD),
             kitty_flags: term.keyboard_flags(),
+            modify_other_keys: term.modify_other_keys(),
         }
     }
 
@@ -1963,14 +1995,15 @@ impl Session {
             return;
         }
         #[cfg(not(target_os = "macos"))]
-        let command = {
+        {
             let mut command = Command::new(&self.settings.notify_command);
             command.args(["--app-name", "tron", "--", title, body]);
-            command
-        };
+            spawn_detached(command);
+        }
         #[cfg(target_os = "macos")]
-        let command = macos::notification(&self.settings.notify_command, title, body);
-        spawn_detached(command);
+        if let Some(command) = macos::notify(&self.settings.notify_command, title, body) {
+            spawn_detached(command);
+        }
     }
 
     /// Output of the command at the top of a scrolled view, or of the last command.
@@ -1996,6 +2029,13 @@ impl Session {
                     if matches!(self.settings.bell, Bell::Visual | Bell::Both) {
                         self.flash_until = Some(Instant::now() + FLASH);
                     }
+                    if self.harness_config.notify && !self.focused {
+                        let recent_key = self.last_key.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
+                        if let Some(name) = self.harness_turn.on_bell(Instant::now(), recent_key) {
+                            self.harness_notify_at = None;
+                            self.notify(&format!("{name} needs attention"), "Waiting in the terminal.", None);
+                        }
+                    }
                 }
                 TermEvent::ClipboardStore { primary, text } => {
                     if self.settings.osc52 != Osc52::Disabled {
@@ -2005,7 +2045,7 @@ impl Session {
                 TermEvent::ClipboardLoad { primary, terminator } => {
                     if self.settings.osc52 == Osc52::CopyPaste {
                         if self.clipboard.needs_event_loop(primary) {
-                            self.clipboard_requests.push_back(ClipboardTarget::Osc52(terminator));
+                            self.clipboard_requests.push_back(ClipboardTarget::Osc52 { primary, terminator });
                             continue;
                         }
                         let text = self.clipboard.load(primary).unwrap_or_default();
@@ -2019,10 +2059,23 @@ impl Session {
                         }
                     }
                 }
-                TermEvent::Notification { title, body, when } => self.notify(&title, &body, when),
+                TermEvent::Notification { title, body, when } => {
+                    self.harness_turn.on_explicit_notification();
+                    self.harness_notify_at = None;
+                    self.notify(&title, &body, when);
+                }
                 TermEvent::Progress(progress) => {
+                    let was_active = self.progress != Progress::Hidden;
                     self.progress = progress;
                     self.renderer.set_progress(progress);
+                    if was_active
+                        && progress == Progress::Hidden
+                        && self.harness_config.notify
+                        && let Some(name) = self.harness_turn.on_progress_done()
+                    {
+                        self.harness_notify_at = None;
+                        self.notify(&format!("{name} finished"), "Ready for input.", None);
+                    }
                 }
                 TermEvent::StartupScreen { token, payload } => self.startup_command(&token, &payload),
                 TermEvent::PointerShape(name) => self.app_pointer = pointer_icon(&name),
@@ -2821,14 +2874,26 @@ impl Session {
         self.renderer.set_overlays(overlays);
     }
 
-    /// The shell's working directory: reported through OSC 7, else read from the
-    /// shell process, since shells without integration do not report it.
+    /// Whether the shell's last OSC 7 report came from a remote host.
+    fn cwd_is_remote(&self) -> bool {
+        let shared = self.suspended.as_ref().map_or(&self.shared, |shell| &shell.shared);
+        let term = shared.term.lock();
+        !is_local_host(term.cwd_host(), tron_pty::hostname())
+    }
+
+    /// The shell's working directory: reported through OSC 7 when from this host,
+    /// else read from the shell process, since shells without integration do not report it.
     fn working_directory(&self) -> Option<PathBuf> {
         let (shared, pty) = match &self.suspended {
             Some(shell) => (&shell.shared, &shell.pty),
             None => (&self.shared, &self.pty),
         };
-        let reported = shared.term.lock().cwd().map(percent_decode).map(PathBuf::from);
+        let reported = {
+            let term = shared.term.lock();
+            is_local_host(term.cwd_host(), tron_pty::hostname())
+                .then(|| term.cwd().map(percent_decode).map(PathBuf::from))
+                .flatten()
+        };
         reported.or_else(|| pty.cwd()).filter(|path| path.is_dir())
     }
 
@@ -2861,6 +2926,9 @@ impl Session {
         // A delayed clipboard result belongs to the terminal that requested it.
         self.clipboard_requests.clear();
         self.clipboard_pending = None;
+        self.harness_read_bytes = 0;
+        self.harness_turn.set_harness(None);
+        self.harness_notify_at = None;
         self.suspended = Some(Suspended {
             pty: std::mem::replace(&mut self.pty, pty),
             shared: std::mem::replace(&mut self.shared, shared),
@@ -2883,6 +2951,9 @@ impl Session {
         self.pty = shell.pty;
         self.shared = shell.shared;
         self.input = shell.input;
+        self.harness_read_bytes = self.shared.read_bytes.load(Ordering::Relaxed);
+        self.harness_turn.set_harness(None);
+        self.harness_notify_at = None;
         self.search = None;
         self.snapshot = Snapshot::default();
         self.apply_config(config, paths);
@@ -2964,6 +3035,8 @@ impl Session {
             resolve_file_path(&file.path, None, std::env::home_dir().as_deref())?
         } else if Path::new(&file.path).is_absolute() {
             PathBuf::from(&file.path)
+        } else if self.cwd_is_remote() {
+            return None;
         } else {
             resolve_file_path(&file.path, self.working_directory().as_deref(), None)?
         };
@@ -3114,17 +3187,17 @@ impl Session {
                 Some(text) if !text.is_empty() => self.paste(&text),
                 _ => self.try_paste_image(),
             },
-            ClipboardTarget::Osc52(terminator) if self.settings.osc52 == Osc52::CopyPaste => {
+            ClipboardTarget::Osc52 { primary, terminator } if self.settings.osc52 == Osc52::CopyPaste => {
                 let reply = {
                     let mut term = self.shared.term.lock();
-                    term.clipboard_reply(false, text.as_deref().unwrap_or_default(), terminator);
+                    term.clipboard_reply(primary, text.as_deref().unwrap_or_default(), terminator);
                     term.take_responses()
                 };
                 if let Some(reply) = reply {
                     self.send(reply);
                 }
             }
-            ClipboardTarget::Osc52(_) => {}
+            ClipboardTarget::Osc52 { .. } => {}
         }
     }
 
@@ -3138,6 +3211,10 @@ impl Session {
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
         };
+        if !bracketed && text.contains(['\r', '\n']) {
+            self.harness_turn.on_key(Instant::now(), true);
+            self.harness_notify_at = self.harness_turn.next_wake();
+        }
         self.prepare_input();
         self.send(bytes);
     }
@@ -3682,7 +3759,8 @@ impl Session {
     }
 
     /// Starts the harness line's sweep when a coding agent harness starts, notifies
-    /// when one finishes while unfocused, and returns whether the active harness name changed.
+    /// when its process exits while unfocused (ignoring pane switches and detaches),
+    /// and returns whether the active harness name changed.
     fn update_harness(&mut self) -> bool {
         let found = self.harness_watch.found();
         if found == self.harness_line.harness {
@@ -3693,8 +3771,16 @@ impl Session {
         if let Some(prev) = &self.harness_line.harness
             && found.is_none()
             && self.harness_config.notify
+            && !self.harness_turn.was_notified()
+            && !tron_pty::process_group_alive(prev.group)
         {
             self.notify(&format!("{} finished", prev.name), "Returned to the shell.", None);
+        }
+        if prev_name != next_name {
+            self.harness_turn.set_harness(next_name.as_deref());
+            self.harness_notify_at = None;
+            // Sync read counter so initial startup redraws do not count as a finished turn.
+            self.harness_read_bytes = self.shared.read_bytes.load(Ordering::Relaxed);
         }
         if let Some(found) = &found
             && found.starting
@@ -3960,7 +4046,12 @@ impl Session {
                 shell: foreground_command(&self.pty),
                 pid: Some(self.pty.child_id()),
                 tty: self.pty.tty_path().map(|path| path.display().to_string()),
-                working_directory: term.cwd().map(str::to_owned),
+                working_directory: match (term.cwd_host(), term.cwd()) {
+                    (Some(host), Some(path)) if !is_local_host(Some(host), tron_pty::hostname()) => {
+                        Some(format!("{host}:{path}"))
+                    }
+                    (_, path) => path.map(str::to_owned),
+                },
                 harness: self.harness_line.harness.as_ref().map(|found| found.name.clone()),
                 uptime: now.duration_since(self.opened_at),
                 exited: self.exited,
@@ -4385,6 +4476,18 @@ fn dropped_text(value: &dyn TypedData) -> Option<String> {
         }
         _ => value.try_as_string().ok(),
     }
+}
+
+/// Whether an OSC 7 hostname refers to this machine.
+fn is_local_host(host: Option<&str>, local_hostname: Option<&str>) -> bool {
+    let Some(host) = host.filter(|h| !h.is_empty()) else { return true };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some(local) = local_hostname.filter(|h| !h.is_empty()) else { return false };
+    let host_short = host.split('.').next().unwrap_or(host);
+    let local_short = local.split('.').next().unwrap_or(local);
+    host.eq_ignore_ascii_case(local) || host_short.eq_ignore_ascii_case(local_short)
 }
 
 /// Local path of a `file:` URI with an empty or `localhost` host, `%XX`
@@ -5310,5 +5413,18 @@ mod tests {
             file_editor_command(Some("custom-ed"), "open", path, 42, Some(5)),
             EditorLaunch::Detached(vec!["custom-ed".into(), "/work/src/main.rs".into()])
         );
+    }
+
+    #[test]
+    fn osc7_host_matches_local_machine_only() {
+        assert!(is_local_host(None, Some("dev.local")));
+        assert!(is_local_host(Some(""), Some("dev.local")));
+        assert!(is_local_host(Some("localhost"), Some("dev.local")));
+        assert!(is_local_host(Some("LOCALHOST"), None));
+        assert!(is_local_host(Some("dev.local"), Some("dev.local")));
+        assert!(is_local_host(Some("DEV"), Some("dev.local")));
+        assert!(is_local_host(Some("dev.home"), Some("dev")));
+        assert!(!is_local_host(Some("prod.example"), Some("dev.local")));
+        assert!(!is_local_host(Some("prod"), None));
     }
 }

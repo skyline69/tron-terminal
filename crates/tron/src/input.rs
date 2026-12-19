@@ -68,12 +68,22 @@ pub struct KeyModes {
     pub app_keypad: bool,
     /// Kitty progressive enhancement flags.
     pub kitty_flags: u8,
+    /// xterm `modifyOtherKeys` level (`CSI > 4 ; level m`), 0 when off.
+    pub modify_other_keys: u8,
 }
 
 /// Bytes to send to the pty for a key event, if any.
 pub fn encode(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
     if modes.kitty_flags == 0 {
-        return (event.state == ElementState::Pressed).then(|| legacy(event, mods, modes)).flatten();
+        if event.state != ElementState::Pressed {
+            return None;
+        }
+        if modes.modify_other_keys > 0
+            && let Some(bytes) = modify_other_keys(event, mods, modes.modify_other_keys)
+        {
+            return Some(bytes);
+        }
+        return legacy(event, mods, modes);
     }
     kitty(event, mods, modes)
 }
@@ -418,6 +428,54 @@ fn app_keypad_key(event: &KeyEvent) -> Option<Vec<u8>> {
     Some(vec![0x1b, b'O', final_byte])
 }
 
+/// xterm `modifyOtherKeys` encoding (`CSI 27 ; modifier ; code ~`).
+fn modify_other_keys(event: &KeyEvent, mods: Mods, level: u8) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    if mods.super_key {
+        return None;
+    }
+    let (ctrl, alt, shift) = (mods.ctrl, mods.alt, mods.shift);
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    if modifier == 1 {
+        return None;
+    }
+    match &event.logical_key {
+        Key::Named(named) => {
+            let (code, level1) = match named {
+                NamedKey::Enter => (13u32, ctrl || shift),
+                NamedKey::Tab => {
+                    // Keep Shift+Tab as CSI Z (kcbt), matching xterm and TUIs.
+                    if modifier == 2 {
+                        return None;
+                    }
+                    (9, ctrl)
+                }
+                NamedKey::Backspace => (127, ctrl || shift),
+                NamedKey::Escape => (27, ctrl || shift),
+                _ => return None,
+            };
+            (level >= 2 || level1).then(|| format!("\x1b[27;{modifier};{code}~").into_bytes())
+        }
+        Key::Character(text) => {
+            // Never encode Shift+char without Ctrl or Alt: that breaks typing uppercase.
+            if !ctrl && !alt {
+                return None;
+            }
+            let mut chars = text.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let code = if shift && c.is_ascii_lowercase() { c.to_ascii_uppercase() as u32 } else { c as u32 };
+            if level >= 2 || (ctrl && (shift || control_byte(c).is_none())) {
+                return Some(format!("\x1b[27;{modifier};{code}~").into_bytes());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// xterm style encoding.
 fn legacy(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
     // Command combinations are shortcuts on macOS. Unbound ones type nothing
@@ -648,5 +706,47 @@ mod tests {
         assert_eq!(mods.bits(), 4 | 8 | 16 | 32);
         assert!(Mods { hyper: true, ..Mods::default() }.command());
         assert_eq!(Mods::default().bits(), 0);
+    }
+
+    #[test]
+    fn modify_other_keys_encodes_modified_keys_by_level() {
+        let mok = |level| KeyModes { modify_other_keys: level, ..KeyModes::default() };
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let alt = Mods { alt: true, ..Mods::default() };
+        let shift = Mods { shift: true, ..Mods::default() };
+        let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+        let enter = key(Key::Named(NamedKey::Enter), KeyCode::Enter, KeyLocation::Standard, Some("\r"));
+        let tab = key(Key::Named(NamedKey::Tab), KeyCode::Tab, KeyLocation::Standard, Some("\t"));
+        let bs = key(Key::Named(NamedKey::Backspace), KeyCode::Backspace, KeyLocation::Standard, None);
+        let a = key(Key::Character("a".into()), KeyCode::KeyA, KeyLocation::Standard, Some("a"));
+        let upper_a = key(Key::Character("A".into()), KeyCode::KeyA, KeyLocation::Standard, Some("A"));
+        let semi = key(Key::Character(";".into()), KeyCode::Semicolon, KeyLocation::Standard, Some(";"));
+        let space = key(Key::Character(" ".into()), KeyCode::Space, KeyLocation::Standard, Some(" "));
+        let i = key(Key::Character("i".into()), KeyCode::KeyI, KeyLocation::Standard, Some("i"));
+
+        // Level 1: ambiguous keys only; standard C0 and Shift+Tab keep legacy forms.
+        assert_eq!(encode(&enter, ctrl, mok(1)).as_deref(), Some(&b"\x1b[27;5;13~"[..]));
+        assert_eq!(encode(&enter, shift, mok(1)).as_deref(), Some(&b"\x1b[27;2;13~"[..]));
+        assert_eq!(encode(&enter, alt, mok(1)).as_deref(), Some(&b"\x1b\r"[..]));
+        assert_eq!(encode(&tab, shift, mok(1)).as_deref(), Some(&b"\x1b[Z"[..]));
+        assert_eq!(encode(&tab, ctrl, mok(1)).as_deref(), Some(&b"\x1b[27;5;9~"[..]));
+        assert_eq!(encode(&a, ctrl, mok(1)).as_deref(), Some(&b"\x01"[..]));
+        assert_eq!(encode(&a, ctrl_shift, mok(1)).as_deref(), Some(&b"\x1b[27;6;65~"[..]));
+        assert_eq!(encode(&semi, ctrl, mok(1)).as_deref(), Some(&b"\x1b[27;5;59~"[..]));
+        assert_eq!(encode(&upper_a, shift, mok(1)).as_deref(), Some(&b"A"[..]));
+
+        // Level 2: encodes Ctrl/Alt combinations, preserves Shift+Tab and Shift+char.
+        assert_eq!(encode(&enter, alt, mok(2)).as_deref(), Some(&b"\x1b[27;3;13~"[..]));
+        assert_eq!(encode(&tab, shift, mok(2)).as_deref(), Some(&b"\x1b[Z"[..]));
+        assert_eq!(encode(&tab, ctrl_shift, mok(2)).as_deref(), Some(&b"\x1b[27;6;9~"[..]));
+        assert_eq!(encode(&bs, alt, mok(2)).as_deref(), Some(&b"\x1b[27;3;127~"[..]));
+        assert_eq!(encode(&a, alt, mok(2)).as_deref(), Some(&b"\x1b[27;3;97~"[..]));
+        assert_eq!(encode(&space, ctrl, mok(2)).as_deref(), Some(&b"\x1b[27;5;32~"[..]));
+        assert_eq!(encode(&i, ctrl, mok(2)).as_deref(), Some(&b"\x1b[27;5;105~"[..]));
+        assert_eq!(encode(&upper_a, shift, mok(2)).as_deref(), Some(&b"A"[..]));
+
+        // Kitty keyboard protocol takes precedence over modifyOtherKeys.
+        let both = KeyModes { kitty_flags: DISAMBIGUATE, modify_other_keys: 2, ..KeyModes::default() };
+        assert_eq!(encode(&a, ctrl, both).as_deref(), Some(&b"\x1b[97;5u"[..]));
     }
 }

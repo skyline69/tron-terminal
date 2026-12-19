@@ -167,6 +167,8 @@ mod tests {
 printf 'TERM=%s %s\n' "$TERM" "$*" >>"$FAKE_LOG"
 if [ "$1" = -G ]; then
     printf 'user u\nhostname h\nport 22\n'
+    [ -n "$FAKE_REMOTE_CMD" ] && printf 'remotecommand %s\n' "$FAKE_REMOTE_CMD"
+    [ -n "$FAKE_REQUEST_TTY" ] && printf 'requesttty %s\n' "$FAKE_REQUEST_TTY"
     exit 0
 fi
 for last; do :; done
@@ -296,11 +298,62 @@ esac
         let calls = fixture.run(&["user@host"], false);
         assert_eq!(calls, ["TERM=xterm-256color user@host"]);
 
-        // Unknown host with a remote command: no install.
+        // Unknown host with a remote command and no -t: no install.
         std::fs::remove_file(&cache).unwrap();
         let calls = fixture.run(&["user@host", "-p", "22", "ls", "-l"], true);
         assert_eq!(calls.last().unwrap(), "TERM=xterm-256color user@host -p 22 ls -l");
         assert_eq!(calls.len(), 2, "{calls:?}");
+
+        // Unknown host with -t and a remote command (e.g. ssh -t host tmux): installs.
+        let calls = fixture.run(&["-t", "user@host", "tmux"], true);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[1].contains("-o RequestTTY=no"), "{calls:?}");
+        assert!(calls[2].ends_with(" -t user@host tmux"), "{calls:?}");
+
+        // Remote stale entry is overwritten when the host is not cached.
+        std::fs::remove_file(&cache).unwrap();
+        let stale_path = if fixture.root.join("home/.terminfo/x/xterm-tron").exists() {
+            fixture.root.join("home/.terminfo/x/xterm-tron")
+        } else {
+            fixture.root.join("home/.terminfo/78/xterm-tron")
+        };
+        std::fs::write(&stale_path, b"stale").unwrap();
+        let calls = fixture.run(&["user@host"], true);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_ne!(std::fs::read(&stale_path).unwrap(), b"stale");
+
+        // RemoteCommand or RequestTTY no skips probing and falls back cleanly.
+        std::fs::remove_file(&cache).unwrap();
+        let mut rc_fixture = Fixture::new("remote-cmd", true);
+        rc_fixture.env.push(("FAKE_REMOTE_CMD".into(), "tmux new".into()));
+        let calls = rc_fixture.run(&["user@host"], true);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[1], "TERM=xterm-256color user@host");
+        std::fs::remove_dir_all(&rc_fixture.root).unwrap();
+
+        let mut no_tty_fixture = Fixture::new("request-tty-no", true);
+        no_tty_fixture.env.push(("FAKE_REQUEST_TTY".into(), "no".into()));
+        let calls = no_tty_fixture.run(&["user@host"], true);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[1], "TERM=xterm-256color user@host");
+        std::fs::remove_dir_all(&no_tty_fixture.root).unwrap();
+
+        // Long XDG_RUNTIME_DIR picks a short ControlPath under macOS's 104-byte limit.
+        let mut long_fixture = Fixture::new("long-runtime", true);
+        let long_dir = long_fixture.root.join("a-very-long-runtime-directory-name-exceeding-limit");
+        std::fs::create_dir_all(&long_dir).unwrap();
+        for (k, v) in &mut long_fixture.env {
+            if k == "XDG_RUNTIME_DIR" {
+                *v = long_dir.clone().into();
+            }
+        }
+        let calls = long_fixture.run(&["user@host"], true);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let control =
+            calls[1].split_whitespace().find_map(|tok| tok.strip_prefix("ControlPath=")).expect("ControlPath present");
+        // `%C` expands to 40 bytes and OpenSSH appends a 17-byte temp suffix.
+        assert!(control.len() - 2 + 40 + 17 <= 103, "ControlPath too long: {control}");
+        std::fs::remove_dir_all(&long_fixture.root).unwrap();
 
         std::fs::remove_dir_all(&fixture.root).unwrap();
     }
@@ -352,7 +405,11 @@ esac
         let fake_dir = root.join("fake");
         std::fs::create_dir_all(&fake_dir).unwrap();
         let fake = fake_dir.join("tmux");
-        std::fs::write(&fake, "#!/bin/sh\nprintf '%s|' \"$@\" >>\"$FAKE_LOG\"\necho >>\"$FAKE_LOG\"\n").unwrap();
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nif [ \"$1\" = -V ]; then\n    if [ -n \"$FAKE_LOG_V\" ]; then printf '%s|' \"$@\" >>\"$FAKE_LOG\"; echo >>\"$FAKE_LOG\"; fi\n    printf '%s\\n' \"${FAKE_TMUX_VERSION:-tmux 3.8a}\"\n    exit 0\nfi\nprintf '%s|' \"$@\" >>\"$FAKE_LOG\"\necho >>\"$FAKE_LOG\"\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut path = OsString::from(&wrapper_dir);
         path.push(":");
@@ -360,10 +417,11 @@ esac
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let log = root.join("log");
-        let run = |term: &str, args: &[&str]| {
+        let run_ver = |term: &str, version: &str, args: &[&str]| {
             let status = Command::new(wrapper_dir.join("tmux"))
                 .args(args)
                 .env("TERM", term)
+                .env("FAKE_TMUX_VERSION", version)
                 .env("PATH", &path)
                 .env("FAKE_LOG", &log)
                 .status()
@@ -373,15 +431,34 @@ esac
             std::fs::remove_file(&log).unwrap();
             call.trim_end().to_owned()
         };
-        let set = r"set-option|-s|terminal-overrides[9173]|xterm-tron:Se=\E[0 q|;|";
+        let run = |term: &str, args: &[&str]| run_ver(term, "tmux 3.8a", args);
+        let set_override = r"set-option|-s|terminal-overrides[9173]|xterm-tron:Se=\E[0 q|;|";
+        let set_features = "set-option|-s|terminal-features[9173]|xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:osc7:overline:progressbar:sixel:strikethrough:sync:title:usstyle|;|";
+        let set = format!("{set_override}{set_features}");
         assert_eq!(run("xterm-tron", &[]), format!("{set}new-session|"));
         assert_eq!(run("xterm-tron", &["-L", "work", "a", "-t", "main"]), format!("-L|work|{set}a|-t|main|"));
         assert_eq!(run("xterm-tron", &["-2u", "-Lwork", "new", "-s", "x"]), format!("-2u|-Lwork|{set}new|-s|x|"));
         assert_eq!(run("xterm-tron", &["--", "attach-session"]), format!("--|{set}attach-session|"));
+        // tmux 3.2+ next builds get terminal-features; older tmux gets only terminal-overrides.
+        assert_eq!(run_ver("xterm-tron", "tmux next-3.5", &["attach"]), format!("{set}attach|"));
+        assert_eq!(run_ver("xterm-tron", "tmux 3.1c", &["attach"]), format!("{set_override}attach|"));
+        assert_eq!(run_ver("xterm-tron", "tmux 2.9a", &["attach"]), format!("{set_override}attach|"));
         // Commands that attach nothing, and other terminals, run as they are.
         assert_eq!(run("xterm-tron", &["ls"]), "ls|");
         assert_eq!(run("xterm-tron", &["new-window"]), "new-window|");
-        assert_eq!(run("xterm-tron", &["-V"]), "-V|");
+        // `-V` is passed straight through without injecting options.
+        let status = Command::new(wrapper_dir.join("tmux"))
+            .arg("-V")
+            .env("TERM", "xterm-tron")
+            .env("FAKE_LOG_V", "1")
+            .env("PATH", &path)
+            .env("FAKE_LOG", &log)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim_end(), "-V|");
+        std::fs::remove_file(&log).unwrap();
         assert_eq!(run("xterm-tron", &["-c", "echo attach"]), "-c|echo attach|");
         assert_eq!(run("tmux-256color", &["attach"]), "attach|");
         std::fs::remove_dir_all(&root).unwrap();

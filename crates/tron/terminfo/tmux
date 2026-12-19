@@ -1,10 +1,9 @@
 #!/bin/sh
 # Written by tron. tmux replaces the cursor reset of terminals named xterm-*
-# with \E[2 q, a steady block, so a program that resets the cursor in tmux,
-# such as Neovim when it exits, leaves a block instead of the configured
-# cursor. tmux reads its terminal-overrides only when a client attaches, so
-# before a command that attaches this terminal, an override makes it reset
-# with \E[0 q, which gives back the configured cursor.
+# with \E[2 q on some releases, and does not automatically enable features such
+# as extended keys, hyperlinks, overline, strikethrough or progress bars for
+# xterm-tron. tmux reads terminal-overrides and terminal-features only when a
+# client attaches, so before a command that attaches this terminal, set both.
 
 bin=${0%/*}
 
@@ -63,11 +62,25 @@ case $command in
     *) exec "$real" "$@" ;;
 esac
 
-# A fixed index, so attaching again replaces the override instead of adding one.
+# terminal-features was added in tmux 3.2.
+has_features=
+version=$("$real" -V 2>/dev/null)
+version=${version#tmux }
+version=${version#next-}
+case $version in
+    [4-9].* | [1-9][0-9].* | 3.[2-9]* | 3.[1-9][0-9]*)
+        has_features=1 ;;
+esac
+features='xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:osc7:overline:progressbar:sixel:strikethrough:sync:title:usstyle'
+
+# Fixed indices, so attaching again replaces the entries instead of appending.
 i=0
 for arg; do
     if [ "$i" = "$options" ]; then
         set -- "$@" set-option -s 'terminal-overrides[9173]' 'xterm-tron:Se=\E[0 q' ';'
+        if [ -n "$has_features" ]; then
+            set -- "$@" set-option -s 'terminal-features[9173]' "$features" ';'
+        fi
     fi
     set -- "$@" "$arg"
     shift
@@ -75,6 +88,10 @@ for arg; do
 done
 # No command: tmux creates a session.
 if [ -z "$command" ]; then
-    set -- "$@" set-option -s 'terminal-overrides[9173]' 'xterm-tron:Se=\E[0 q' ';' new-session
+    set -- "$@" set-option -s 'terminal-overrides[9173]' 'xterm-tron:Se=\E[0 q' ';'
+    if [ -n "$has_features" ]; then
+        set -- "$@" set-option -s 'terminal-features[9173]' "$features" ';'
+    fi
+    set -- "$@" new-session
 fi
 exec "$real" "$@"

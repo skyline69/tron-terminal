@@ -5,13 +5,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::rc::{Rc, Weak};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-use objc2::runtime::{AnyObject, Imp, Sel};
-use objc2::{AllocAnyThread, MainThreadMarker, sel};
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSEvent, NSFont, NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightRegular, NSView,
 };
-use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSString, NSURL};
+use objc2_foundation::{NSAttributedString, NSBundle, NSDictionary, NSError, NSPoint, NSString, NSURL, NSUUID};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationPresentationOptions,
+    UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+};
 use tron_config::OptionAsAlt as Setting;
 use winit::event::Modifiers;
 use winit::keyboard::ModifiersKeyState;
@@ -162,6 +170,152 @@ pub fn option_is_alt(setting: Setting, (left, right): (bool, bool)) -> bool {
     }
 }
 
+const AUTH_UNKNOWN: u8 = 0;
+const AUTH_PENDING: u8 = 1;
+const AUTH_GRANTED: u8 = 2;
+const AUTH_DENIED: u8 = 3;
+const MAX_PENDING_NOTIFICATIONS: usize = 16;
+
+static AUTH_STATE: AtomicU8 = AtomicU8::new(AUTH_UNKNOWN);
+static PENDING_NOTIFICATIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// `UNUserNotificationCenter` does not retain its delegate, so keep it alive here.
+    static NOTIFICATION_DELEGATE: RefCell<Option<Retained<NotificationDelegate>>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and `NotificationDelegate` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TronNotificationDelegate"]
+    struct NotificationDelegate;
+
+    // SAFETY: No extra protocol invariants.
+    unsafe impl NSObjectProtocol for NotificationDelegate {}
+
+    // SAFETY: Method signatures match `UNUserNotificationCenterDelegate`.
+    unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present_notification(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            // `main.rs` already filters by `notifications.mode`; when a notification
+            // reaches macOS while focused, present it as a banner and list entry.
+            completion_handler
+                .call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+        }
+
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn did_receive_notification_response(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _response: &UNNotificationResponse,
+            completion_handler: &DynBlock<dyn Fn()>,
+        ) {
+            completion_handler.call(());
+        }
+    }
+);
+
+impl NotificationDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: `init` is NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Whether this process runs inside a macOS app bundle with a bundle identifier.
+/// Calling `UNUserNotificationCenter::currentNotificationCenter` without one
+/// raises `NSInternalInconsistencyException` and aborts the process.
+pub fn in_app_bundle() -> bool {
+    NSBundle::mainBundle().bundleIdentifier().is_some()
+}
+
+fn post_native(title: &str, body: &str) {
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    let id = NSUUID::UUID().UUIDString();
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+    let completion = RcBlock::new(|error: *mut NSError| {
+        if !error.is_null() {
+            // SAFETY: Apple passes either null or a valid `NSError` for the duration of the callback.
+            let description = unsafe { &*error }.localizedDescription();
+            log::debug!("native notification failed: {description}");
+        }
+    });
+    center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+}
+
+fn send_native(title: &str, body: &str) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        NOTIFICATION_DELEGATE.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                let delegate = NotificationDelegate::new(mtm);
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+                *slot = Some(delegate);
+            }
+        });
+    }
+    match AUTH_STATE.load(Ordering::Acquire) {
+        AUTH_GRANTED => post_native(title, body),
+        AUTH_DENIED => {}
+        AUTH_PENDING => {
+            if let Ok(mut pending) = PENDING_NOTIFICATIONS.lock()
+                && pending.len() < MAX_PENDING_NOTIFICATIONS
+            {
+                pending.push((title.to_owned(), body.to_owned()));
+            }
+        }
+        _ => {
+            if AUTH_STATE.compare_exchange(AUTH_UNKNOWN, AUTH_PENDING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if let Ok(mut pending) = PENDING_NOTIFICATIONS.lock() {
+                    pending.push((title.to_owned(), body.to_owned()));
+                }
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+                let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
+                    if !error.is_null() {
+                        // SAFETY: Apple passes either null or a valid `NSError` for the duration of the callback.
+                        let description = unsafe { &*error }.localizedDescription();
+                        log::debug!("notification authorization failed: {description}");
+                    }
+                    let queued = PENDING_NOTIFICATIONS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+                    if granted.as_bool() {
+                        AUTH_STATE.store(AUTH_GRANTED, Ordering::Release);
+                        for (title, body) in queued {
+                            post_native(&title, &body);
+                        }
+                    } else {
+                        AUTH_STATE.store(AUTH_DENIED, Ordering::Release);
+                    }
+                });
+                center.requestAuthorizationWithOptions_completionHandler(options, &completion);
+            } else {
+                send_native(title, body);
+            }
+        }
+    }
+}
+
+/// Sends a native Notification Center banner when running inside `tron.app`
+/// with the default `osascript` command. Returns a fallback command when
+/// running as a bare binary (no bundle identifier) or using a custom command.
+pub fn notify(program: &str, title: &str, body: &str) -> Option<Command> {
+    if program == "osascript" && in_app_bundle() {
+        send_native(title, body);
+        return None;
+    }
+    Some(notification(program, title, body))
+}
+
 /// `program --app-name tron -- title body`, or a Notification Center banner when
 /// `program` is `osascript`. The text is passed as arguments, never as script source.
 pub fn notification(program: &str, title: &str, body: &str) -> Command {
@@ -181,4 +335,18 @@ pub fn notification(program: &str, title: &str, body: &str) -> Command {
         command.args(["--app-name", "tron", "--", title, body]);
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn falls_back_to_osascript_outside_app_bundle() {
+        assert!(!in_app_bundle());
+        let cmd = notify("osascript", "Title", "Body").expect("bare binary uses fallback");
+        assert_eq!(cmd.get_program(), "osascript");
+        let custom = notify("terminal-notifier", "Title", "Body").expect("custom command preserved");
+        assert_eq!(custom.get_program(), "terminal-notifier");
+    }
 }

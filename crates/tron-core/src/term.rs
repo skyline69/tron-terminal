@@ -294,6 +294,8 @@ pub struct Terminal {
     selection: Option<Selection>,
     word_separators: String,
     cwd: Option<String>,
+    /// Hostname reported with `cwd` (OSC 7 `file://host/path`), if any.
+    cwd_host: Option<String>,
     /// Absolute line where the shell's current prompt starts (OSC 133;A),
     /// cleared when a command runs (OSC 133;C or D).
     prompt_line: Option<i64>,
@@ -308,6 +310,8 @@ pub struct Terminal {
     multicell: bool,
     /// Kitty keyboard protocol flag stacks for the primary and alternate screen.
     keyboard: [Vec<u8>; 2],
+    /// xterm `modifyOtherKeys` level (`CSI > 4 ; level m`), 0 when off.
+    modify_other_keys: u8,
     dcs: Option<DcsRequest>,
     links: Vec<Hyperlink>,
     link_ids: std::collections::HashMap<(Option<String>, String), u16>,
@@ -352,6 +356,7 @@ impl Terminal {
             selection: None,
             word_separators: ",│`|:\"'()[]{}<>".to_owned(),
             cwd: None,
+            cwd_host: None,
             prompt_line: None,
             marks: VecDeque::new(),
             notification: None,
@@ -359,6 +364,7 @@ impl Terminal {
             multipart_image: None,
             multicell: false,
             keyboard: [Vec::new(), Vec::new()],
+            modify_other_keys: 0,
             dcs: None,
             links: Vec::new(),
             link_ids: std::collections::HashMap::new(),
@@ -538,6 +544,11 @@ impl Terminal {
     /// Active kitty keyboard protocol flags.
     pub fn keyboard_flags(&self) -> u8 {
         self.keyboard[self.active].last().copied().unwrap_or(0)
+    }
+
+    /// Active xterm `modifyOtherKeys` level (0, 1 or 2).
+    pub fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys
     }
 
     /// Extended attributes of a cell, from its `extended` index.
@@ -1106,6 +1117,11 @@ impl Terminal {
     /// Working directory reported by the shell (OSC 7).
     pub fn cwd(&self) -> Option<&str> {
         self.cwd.as_deref()
+    }
+
+    /// Hostname reported alongside [`Terminal::cwd`] (OSC 7), when non-empty.
+    pub fn cwd_host(&self) -> Option<&str> {
+        self.cwd_host.as_deref()
     }
 
     pub fn set_word_separators(&mut self, separators: &str) {
@@ -1874,6 +1890,32 @@ impl Terminal {
         }
     }
 
+    /// Soft terminal reset (DECSTR, `CSI ! p`): resets modes, margins,
+    /// charsets, pen and saved cursor without clearing the screen or history.
+    fn soft_reset(&mut self) {
+        self.modes.insert(Modes::AUTOWRAP | Modes::CURSOR_VISIBLE);
+        self.modes.remove(
+            Modes::ORIGIN
+                | Modes::INSERT
+                | Modes::APP_CURSOR
+                | Modes::APP_KEYPAD
+                | Modes::LINEFEED_NEWLINE
+                | Modes::CURSOR_BLINK,
+        );
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows() - 1;
+        self.charsets = [Charset::Ascii; 2];
+        self.active_charset = 0;
+        self.cursor.pen = Cell::BLANK;
+        self.cursor.underline_color = Color::DEFAULT;
+        self.cursor.link = 0;
+        self.cursor.link_extended = 0;
+        self.cursor.pending_wrap = false;
+        self.cursor_shape = self.default_cursor_shape;
+        self.saved[self.active] = None;
+        self.modify_other_keys = 0;
+    }
+
     fn reset(&mut self) {
         let title = std::mem::take(&mut self.title);
         let shape = self.default_cursor_shape;
@@ -2205,6 +2247,15 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
     hex.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect()
 }
 
+fn decode_osc52(data: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    if data.iter().any(u8::is_ascii_whitespace) {
+        let compact: Vec<u8> = data.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+        graphics::BASE64.decode(compact)
+    } else {
+        graphics::BASE64.decode(data)
+    }
+}
+
 /// Terminfo capabilities reported through XTGETTCAP. Empty strings are booleans.
 fn capability(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -2212,13 +2263,27 @@ fn capability(name: &str) -> Option<&'static str> {
         "Co" | "colors" => "256",
         "RGB" => "8/8/8",
         "Tc" => "",
+        "Sxl" => "",
+        "XF" => "",
         "Smulx" => "\x1b[4:%p1%dm",
         "Setulc" => "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m",
+        "Setulc1" => "\x1b[58:5:%p1%dm",
+        "ol" => "\x1b[59m",
+        "smxx" => "\x1b[9m",
+        "rmxx" => "\x1b[29m",
+        "Smol" => "\x1b[53m",
         "setrgbf" => "\x1b[38:2::%p1%d:%p2%d:%p3%dm",
         "setrgbb" => "\x1b[48:2::%p1%d:%p2%d:%p3%dm",
+        "Ms" => "\x1b]52;%p1%s;%p2%s\x07",
+        "Cs" => "\x1b]12;%p1%s\x07",
+        "Cr" => "\x1b]112\x07",
+        "Hls" => "\x1b]8;%p1%s;%p2%s\x1b\\",
+        "Spb" => "\x1b]9;4;%p1%d;%p2%d\x07",
         "Ss" => "\x1b[%p1%d q",
         "Se" => "\x1b[0 q",
         "Sync" => "\x1b[?2026%?%p1%{1}%-%tl%eh%;",
+        "Eneks" => "\x1b[>4;2m",
+        "Dseks" => "\x1b[>4m",
         "indn" => "\x1b[%p1%dS",
         "rin" => "\x1b[%p1%dT",
         "BE" => "\x1b[?2004h",
@@ -2229,6 +2294,7 @@ fn capability(name: &str) -> Option<&'static str> {
         "fd" => "\x1b[?1004l",
         "kxIN" => "\x1b[I",
         "kxOUT" => "\x1b[O",
+        "kbs" => "\x7f",
         _ => return None,
     })
 }
@@ -2511,6 +2577,22 @@ impl Perform for Terminal {
                 }
             }
             ([], b'm') => self.sgr(params),
+            ([b'>'], b'm') => {
+                if params.is_empty() {
+                    self.modify_other_keys = 0;
+                } else if params.raw(0) == Some(4) {
+                    let level = params.raw(1).unwrap_or(0);
+                    if level <= 2 {
+                        self.modify_other_keys = level as u8;
+                    }
+                }
+            }
+            ([b'?'], b'm') => {
+                if params.raw(0) == Some(4) {
+                    let level = self.modify_other_keys;
+                    self.respond(format!("\x1b[>4;{level}m").as_bytes());
+                }
+            }
             ([], b'n') => match mode(0) {
                 5 => self.respond(b"\x1b[0n"),
                 6 => {
@@ -2612,6 +2694,7 @@ impl Perform for Terminal {
                 self.cursor_shape = shape;
                 self.modes.set(Modes::CURSOR_BLINK, blinking);
             }
+            ([b'!'], b'p') => self.soft_reset(),
             ([b'?', b'$'], b'p') => {
                 let m = mode(0);
                 let state = match self.dec_mode_state(m) {
@@ -2740,7 +2823,7 @@ impl Perform for Terminal {
                 let primary = target.contains(&b'p') && !target.contains(&b'c');
                 if *data == b"?" {
                     self.events.push(TermEvent::ClipboardLoad { primary, terminator });
-                } else if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                } else if let Ok(bytes) = decode_osc52(data) {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     self.events.push(TermEvent::ClipboardStore { primary, text });
                 }
@@ -2786,11 +2869,22 @@ impl Perform for Terminal {
             }),
             [b"7", uri, ..] => {
                 let uri = String::from_utf8_lossy(uri);
-                let path = uri
-                    .strip_prefix("file://")
-                    .and_then(|rest| rest.find('/').map(|i| rest[i..].to_owned()))
-                    .unwrap_or_else(|| uri.into_owned());
-                self.cwd = Some(path);
+                if uri.is_empty() {
+                    self.cwd = None;
+                    self.cwd_host = None;
+                } else if let Some(rest) = uri.strip_prefix("file://") {
+                    if let Some(i) = rest.find('/') {
+                        let host = &rest[..i];
+                        self.cwd_host = (!host.is_empty()).then(|| host.to_owned());
+                        self.cwd = Some(rest[i..].to_owned());
+                    } else {
+                        self.cwd = None;
+                        self.cwd_host = None;
+                    }
+                } else if uri.starts_with('/') {
+                    self.cwd_host = None;
+                    self.cwd = Some(uri.into_owned());
+                }
             }
             [kind, ..] => self.unhandled(format_args!("OSC {}", String::from_utf8_lossy(kind))),
             [] => {}
@@ -3746,5 +3840,62 @@ mod tests {
         assert_eq!(links[1].uri, "https://plain.example/path");
         assert_eq!(links[2].uri, "src/main.rs:12:4");
         assert_eq!(links[2].file, Some(crate::FileLink { path: "src/main.rs".into(), line: 12, col: Some(4) }));
+    }
+
+    #[test]
+    fn osc52_accepts_whitespace_and_unpadded_base64() {
+        let mut t = term(10, 1, b"\x1b]52;c;aGVs\r\nbG8\x07");
+        assert_eq!(t.take_events(), vec![TermEvent::ClipboardStore { primary: false, text: "hello".into() }]);
+    }
+
+    #[test]
+    fn osc7_tracks_host_and_clears() {
+        let mut t = term(10, 1, b"\x1b]7;file://prod.example/var/log\x07");
+        assert_eq!(t.cwd_host(), Some("prod.example"));
+        assert_eq!(t.cwd(), Some("/var/log"));
+        Parser::new().advance(&mut t, b"\x1b]7;file:///tmp\x07");
+        assert_eq!(t.cwd_host(), None);
+        assert_eq!(t.cwd(), Some("/tmp"));
+        Parser::new().advance(&mut t, b"\x1b]7;/opt\x07");
+        assert_eq!(t.cwd_host(), None);
+        assert_eq!(t.cwd(), Some("/opt"));
+        Parser::new().advance(&mut t, b"\x1b]7;\x07");
+        assert_eq!(t.cwd_host(), None);
+        assert_eq!(t.cwd(), None);
+    }
+
+    #[test]
+    fn modify_other_keys_and_soft_reset() {
+        let mut t = term(10, 4, b"keep\x1b[1;31m\x1b[?1h\x1b=\x1b[2;3r\x1b[>4;2m\x1b[?4m");
+        assert_eq!(t.modify_other_keys(), 2);
+        assert_eq!(t.take_responses().unwrap(), b"\x1b[>4;2m");
+        Parser::new().advance(&mut t, b"\x1b[>4m");
+        assert_eq!(t.modify_other_keys(), 0);
+        Parser::new().advance(&mut t, b"\x1b[>4;1m\x1b[!p\x1b[?4m");
+        assert_eq!(t.modify_other_keys(), 0);
+        assert!(!t.modes().contains(Modes::APP_CURSOR | Modes::APP_KEYPAD | Modes::ORIGIN | Modes::INSERT));
+        assert!(t.modes().contains(Modes::AUTOWRAP | Modes::CURSOR_VISIBLE));
+        assert_eq!(line(&t, 0), "keep");
+        assert_eq!(t.take_responses().unwrap(), b"\x1b[>4;0m");
+    }
+
+    #[test]
+    fn xtgettcap_reports_multiplexer_capabilities() {
+        let to_hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let caps = [
+            "Ms", "Cs", "Cr", "smxx", "rmxx", "Smol", "Hls", "Spb", "Sxl", "Setulc1", "ol", "Eneks", "Dseks", "XF",
+            "kbs",
+        ];
+        let query = format!("\x1bP+q{}\x1b\\", caps.iter().map(|c| to_hex(c)).collect::<Vec<_>>().join(";"));
+        let mut t = term(10, 2, query.as_bytes());
+        let replies = String::from_utf8(t.take_responses().unwrap()).unwrap();
+        for cap in caps {
+            let hex = to_hex(cap).to_ascii_uppercase();
+            let marker = format!("\x1bP1+r{hex}");
+            assert!(
+                replies.contains(&marker) || replies.contains(&format!("\x1bP1+r{}", to_hex(cap))),
+                "missing {cap} in {replies:?}"
+            );
+        }
     }
 }

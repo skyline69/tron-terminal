@@ -5,11 +5,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tron_config::HarnessConfig;
 use winit::event_loop::EventLoopProxy;
+
+/// How long output must stay quiet after a harness turn before notifying.
+pub const TURN_IDLE: Duration = Duration::from_secs(4);
+/// Minimum delay after submitting a prompt before output starts a turn (skips key echo).
+const SUBMIT_ECHO_GRACE: Duration = Duration::from_millis(500);
+/// Minimum duration of work before an idle period counts as a finished turn.
+const MIN_WORK_DURATION: Duration = Duration::from_millis(1500);
+/// Window for accumulating unprompted output bursts.
+const BURST_WINDOW: Duration = Duration::from_secs(3);
+/// Unprompted output volume required to start a turn (ignores tmux status-bar ticks).
+const MIN_UNPROMPTED_BYTES: u64 = 2048;
+/// Cooldown after a harness bell notification to avoid rapid repeats.
+const BELL_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// How often the watcher looks at what runs in the window.
 const POLL: Duration = Duration::from_millis(500);
@@ -79,6 +92,136 @@ pub struct Harness {
     pub group: u32,
     /// Whether it had just started when the watcher found it.
     pub starting: bool,
+}
+
+/// Tracks whether the active coding agent harness is working on a turn and
+/// deduplicates notifications across explicit OSC, progress bar, bell and idle signals.
+#[derive(Default)]
+pub struct TurnState {
+    harness: Option<String>,
+    submitted_at: Option<Instant>,
+    work_started: Option<Instant>,
+    last_output: Option<Instant>,
+    burst_started: Option<Instant>,
+    burst_bytes: u64,
+    notified: bool,
+    last_bell_notify: Option<Instant>,
+}
+
+impl TurnState {
+    pub fn set_harness(&mut self, name: Option<&str>) {
+        if self.harness.as_deref() == name {
+            return;
+        }
+        self.harness = name.map(str::to_owned);
+        self.clear_turn();
+        self.notified = false;
+    }
+
+    pub fn was_notified(&self) -> bool {
+        self.notified
+    }
+
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.last_output.filter(|_| self.work_started.is_some() && !self.notified).map(|last| last + TURN_IDLE)
+    }
+
+    pub fn on_key(&mut self, now: Instant, is_submit: bool) {
+        if self.harness.is_none() {
+            return;
+        }
+        if is_submit {
+            self.submitted_at = Some(now);
+            self.work_started = None;
+            self.last_output = None;
+            self.burst_started = None;
+            self.burst_bytes = 0;
+            self.notified = false;
+        } else if self.work_started.is_none() {
+            self.submitted_at = None;
+        }
+    }
+
+    pub fn on_output(&mut self, now: Instant, bytes: u64) -> Option<Instant> {
+        if self.harness.is_none() || bytes == 0 {
+            return self.next_wake();
+        }
+        if self.work_started.is_some() {
+            self.last_output = Some(now);
+            return self.next_wake();
+        }
+        if let Some(submitted) = self.submitted_at {
+            if now.saturating_duration_since(submitted) >= SUBMIT_ECHO_GRACE {
+                self.work_started = Some(submitted);
+                self.last_output = Some(now);
+                self.notified = false;
+            }
+            return self.next_wake();
+        }
+        let fresh = self.burst_started.is_none_or(|start| now.saturating_duration_since(start) > BURST_WINDOW);
+        if fresh {
+            self.burst_started = Some(now);
+            self.burst_bytes = bytes;
+        } else {
+            self.burst_bytes = self.burst_bytes.saturating_add(bytes);
+        }
+        if self.burst_bytes >= MIN_UNPROMPTED_BYTES {
+            self.work_started = self.burst_started;
+            self.last_output = Some(now);
+            self.burst_started = None;
+            self.burst_bytes = 0;
+            self.notified = false;
+        }
+        self.next_wake()
+    }
+
+    pub fn poll_idle(&mut self, now: Instant) -> Option<String> {
+        let (started, last) = (self.work_started?, self.last_output?);
+        if self.harness.is_none() || now.saturating_duration_since(last) < TURN_IDLE {
+            return None;
+        }
+        let notify = !self.notified && last.saturating_duration_since(started) >= MIN_WORK_DURATION;
+        self.clear_turn();
+        if notify {
+            self.notified = true;
+            return self.harness.clone();
+        }
+        None
+    }
+
+    pub fn on_explicit_notification(&mut self) {
+        self.clear_turn();
+        self.notified = true;
+    }
+
+    pub fn on_progress_done(&mut self) -> Option<String> {
+        let name = self.harness.clone()?;
+        let notify = !self.notified;
+        self.clear_turn();
+        self.notified = true;
+        notify.then_some(name)
+    }
+
+    pub fn on_bell(&mut self, now: Instant, recent_key: bool) -> Option<String> {
+        if self.harness.is_none() || recent_key || self.notified {
+            return None;
+        }
+        if self.last_bell_notify.is_some_and(|at| now.saturating_duration_since(at) < BELL_COOLDOWN) {
+            return None;
+        }
+        self.last_bell_notify = Some(now);
+        self.clear_turn();
+        self.notified = true;
+        self.harness.clone()
+    }
+
+    fn clear_turn(&mut self) {
+        self.submitted_at = None;
+        self.work_started = None;
+        self.last_output = None;
+        self.burst_started = None;
+        self.burst_bytes = 0;
+    }
 }
 
 /// What a window's terminal runs: the harness found last, and the names to look for.
@@ -238,5 +381,78 @@ mod tests {
         assert_eq!(command_name("tmux: client"), "tmux");
         assert_eq!(command_name("cli.mjs"), "cli");
         assert_eq!(command_name(".opencode"), "opencode");
+    }
+
+    #[test]
+    fn turn_state_notifies_once_after_work_goes_idle() {
+        let t0 = Instant::now();
+        let mut state = TurnState::default();
+        state.set_harness(Some("agy"));
+
+        // Immediate key echo after Enter does not start a turn.
+        state.on_key(t0, true);
+        assert!(state.on_output(t0 + Duration::from_millis(100), 4).is_none());
+        assert!(state.poll_idle(t0 + Duration::from_secs(10)).is_none());
+
+        // Real output after echo grace starts a turn; notifies after idle.
+        let wake = state.on_output(t0 + Duration::from_millis(800), 120).unwrap();
+        assert_eq!(wake, t0 + Duration::from_millis(800) + TURN_IDLE);
+        let wake = state.on_output(t0 + Duration::from_secs(2), 200).unwrap();
+        assert!(state.poll_idle(wake - Duration::from_millis(1)).is_none());
+        assert_eq!(state.poll_idle(wake).as_deref(), Some("agy"));
+        assert!(state.poll_idle(wake + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn turn_state_ignores_short_and_status_bar_output() {
+        let t0 = Instant::now();
+        let mut state = TurnState::default();
+        state.set_harness(Some("agy"));
+
+        // Small periodic status-bar ticks never trigger a turn.
+        for s in 0..10 {
+            assert!(state.on_output(t0 + Duration::from_secs(s), 80).is_none());
+        }
+        assert!(state.poll_idle(t0 + Duration::from_secs(20)).is_none());
+
+        // Large unprompted burst starts a turn and notifies once idle.
+        assert!(state.on_output(t0 + Duration::from_secs(30), 2500).is_some());
+        let wake = state.on_output(t0 + Duration::from_secs(32), 100).unwrap();
+        assert_eq!(state.poll_idle(wake).as_deref(), Some("agy"));
+
+        // Non-submit typing cancels a pending Enter before work begins.
+        let t1 = t0 + Duration::from_secs(40);
+        state.on_key(t1, true);
+        state.on_key(t1 + Duration::from_millis(100), false);
+        assert!(state.on_output(t1 + Duration::from_millis(800), 500).is_none());
+    }
+
+    #[test]
+    fn turn_state_deduplicates_explicit_progress_and_bell_signals() {
+        let t0 = Instant::now();
+        let mut state = TurnState::default();
+        state.set_harness(Some("claude"));
+
+        // Explicit OSC notification suppresses idle and progress duplicates.
+        state.on_key(t0, true);
+        assert!(state.on_output(t0 + Duration::from_secs(2), 500).is_some());
+        state.on_explicit_notification();
+        assert!(state.on_progress_done().is_none());
+        assert!(state.on_bell(t0 + Duration::from_secs(3), false).is_none());
+        assert!(state.poll_idle(t0 + Duration::from_secs(10)).is_none());
+
+        // Progress completion notifies once for the next turn.
+        let t1 = t0 + Duration::from_secs(15);
+        state.on_key(t1, true);
+        assert_eq!(state.on_progress_done().as_deref(), Some("claude"));
+        assert!(state.on_progress_done().is_none());
+
+        // Bell notifies only without a recent key and respects cooldown.
+        let t2 = t0 + Duration::from_secs(25);
+        state.on_key(t2, true);
+        assert!(state.on_bell(t2 + Duration::from_millis(100), true).is_none());
+        assert_eq!(state.on_bell(t2 + Duration::from_secs(1), false).as_deref(), Some("claude"));
+        state.on_key(t2 + Duration::from_secs(2), true);
+        assert!(state.on_bell(t2 + Duration::from_secs(3), false).is_none());
     }
 }

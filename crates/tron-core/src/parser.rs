@@ -17,6 +17,7 @@ pub const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
 const MAX_OSC_LEN: usize = 64 * 1024;
+const MAX_OSC52_LEN: usize = 4 * 1024 * 1024;
 const MAX_APC_LEN: usize = 64 * 1024 * 1024;
 
 /// Receives parsed actions.
@@ -277,16 +278,23 @@ impl Parser {
         }
     }
 
-    /// Appends to the OSC string. iTerm2 inline images (`OSC 1337`) may be as
-    /// long as APC strings; other OSC strings are capped much lower.
+    /// Appends to the OSC string. iTerm2 inline images (`OSC 1337`) and OSC 52
+    /// clipboard payloads allow larger buffers; other OSC strings are capped lower.
     fn push_osc(&mut self, chunk: &[u8]) {
         const IMAGE_PREFIX: &[u8; 5] = b"1337;";
+        const CLIPBOARD_PREFIX: &[u8; 3] = b"52;";
         let mut head = [0u8; 5];
         let have = self.osc.len().min(5);
         head[..have].copy_from_slice(&self.osc[..have]);
         let added = (5 - have).min(chunk.len());
         head[have..have + added].copy_from_slice(&chunk[..added]);
-        let limit = if &head == IMAGE_PREFIX { MAX_APC_LEN } else { MAX_OSC_LEN };
+        let limit = if &head == IMAGE_PREFIX {
+            MAX_APC_LEN
+        } else if &head[..3] == CLIPBOARD_PREFIX {
+            MAX_OSC52_LEN
+        } else {
+            MAX_OSC_LEN
+        };
         let room = limit.saturating_sub(self.osc.len());
         self.osc.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
@@ -869,9 +877,10 @@ mod tests {
     #[test]
     fn long_strings_arrive_whole_across_chunks() {
         let image = format!("\x1b]1337;File=inline=1:{}\x07", "A".repeat(200_000));
+        let clipboard = format!("\x1b]52;c;{}\x07", "D".repeat(120_000));
         let kitty = format!("\x1b_Ga=t;{}\x1b\\", "B".repeat(100_000));
         let long_title = format!("\x1b]2;{}\x07", "C".repeat(100_000));
-        let input = format!("{image}{kitty}{long_title}");
+        let input = format!("{image}{clipboard}{kitty}{long_title}");
         let mut r = Recorder::default();
         let mut p = Parser::new();
         for chunk in input.as_bytes().chunks(4096) {
@@ -879,9 +888,11 @@ mod tests {
         }
         let Action::Osc(image, _) = &r.0[0] else { panic!("{:?}", r.0[0]) };
         assert_eq!(image[1].len(), 200_000 + "File=inline=1:".len());
-        let Action::Apc(kitty) = &r.0[1] else { panic!() };
+        let Action::Osc(clipboard, _) = &r.0[1] else { panic!("{:?}", r.0[1]) };
+        assert_eq!(clipboard[2].len(), 120_000);
+        let Action::Apc(kitty) = &r.0[2] else { panic!() };
         assert_eq!(kitty.len(), 100_000 + "Ga=t;".len());
-        let Action::Osc(title, _) = &r.0[3] else { panic!("{:?}", r.0[3]) };
+        let Action::Osc(title, _) = &r.0[4] else { panic!("{:?}", r.0[4]) };
         assert_eq!(title[1].len(), MAX_OSC_LEN - 2);
     }
 

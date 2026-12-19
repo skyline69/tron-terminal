@@ -75,15 +75,23 @@ fallback() {
 user=
 host=
 port=
+remote_command=
+request_tty=
 while read -r name value; do
     case $name in
         user) user=$value ;;
         hostname) host=$value ;;
         port) port=$value ;;
+        remotecommand) remote_command=$value ;;
+        requesttty) request_tty=$value ;;
     esac
 done <<EOF
 $("$real" -G "$@" 2>/dev/null)
 EOF
+if [ -n "$remote_command" ] && [ "$remote_command" != none ]; then
+    fallback "$@"
+fi
+[ "$request_tty" != no ] || fallback "$@"
 entry=
 hash=
 case :$TERMINFO_DIRS: in
@@ -103,23 +111,48 @@ fi
 cache=$data/ssh-terminfo-hosts
 key="$hash $user@$host:$port"
 grep -qxF -e "$key" "$cache" 2>/dev/null && exec "$real" "$@"
-[ -z "$command" ] || fallback "$@"
+# Skip installing for non-interactive commands unless -t requested a pty.
+[ -z "$command" ] || [ "$ttys" -eq 1 ] || fallback "$@"
 
 [ -n "$entry" ] || entry=$(infocmp -0 -x xterm-tron 2>/dev/null)
 [ -n "$entry" ] || fallback "$@"
 
-# The socket lives in a directory only this user can write to.
-runtime=$XDG_RUNTIME_DIR
-[ -n "$runtime" ] && [ -d "$runtime" ] || runtime=$data
-socket=$runtime/tron-ssh-%C
+# Keep the ControlPath short enough for macOS's 104-byte sun_path limit
+# (OpenSSH expands %C to 40 bytes and appends a 17-byte temp suffix).
+socket=$(
+    for dir in "$XDG_RUNTIME_DIR" "$data" "${TMPDIR%/}"; do
+        dir=${dir%/}
+        if [ -n "$dir" ] && [ -d "$dir" ] && [ "${#dir}" -le 36 ]; then
+            printf '%s/tron-ssh-%%C\n' "$dir"
+            exit 0
+        fi
+    done
+    uid=$(id -u 2>/dev/null)
+    if [ -n "$uid" ]; then
+        dir=/tmp/tron-ssh-$uid
+        [ -e "$dir" ] || mkdir -m 700 "$dir" 2>/dev/null
+        if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+            set -f
+            # shellcheck disable=SC2012,SC2046
+            set -- $(ls -ldn "$dir" 2>/dev/null)
+            if [ "$#" -ge 3 ] && [ "${1#d}" != "$1" ] && [ "$3" = "$uid" ]; then
+                chmod 700 "$dir" 2>/dev/null
+                [ "${#dir}" -le 41 ] && printf '%s/s-%%C\n' "$dir"
+            fi
+        fi
+    fi
+)
+[ -n "$socket" ] || fallback "$@"
 
 # Runs under sh on the remote host whatever its login shell is, so it has no
 # single quotes and fits on one line. It must expand there, not here.
+# Keeps a system-wide entry untouched, updates a per-user entry in ~/.terminfo,
+# and uses a PID-scoped temp file so concurrent logins do not race.
 # shellcheck disable=SC2016
-remote='infocmp xterm-tron >/dev/null 2>&1 && exit 0; command -v tic >/dev/null 2>&1 || exit 1; mkdir -p ~/.terminfo || exit 1; cat >~/.terminfo/.xterm-tron.src; tic -x -o ~/.terminfo ~/.terminfo/.xterm-tron.src >/dev/null 2>&1; s=$?; rm -f ~/.terminfo/.xterm-tron.src; [ $s = 0 ] && infocmp xterm-tron >/dev/null 2>&1'
+remote='if [ ! -f "$HOME/.terminfo/x/xterm-tron" ] && [ ! -f "$HOME/.terminfo/78/xterm-tron" ] && infocmp xterm-tron >/dev/null 2>&1; then exit 0; fi; if ! command -v tic >/dev/null 2>&1 || ! mkdir -p "$HOME/.terminfo"; then infocmp xterm-tron >/dev/null 2>&1; exit $?; fi; f=$HOME/.terminfo/.xterm-tron.$$.src; cat >"$f" && tic -x -o "$HOME/.terminfo" "$f" >/dev/null 2>&1; rm -f "$f"; infocmp xterm-tron >/dev/null 2>&1'
 
 if printf '%s\n' "$entry" |
-    "$real" -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=5 "$@" "sh -c '$remote'" >/dev/null 2>&1
+    "$real" -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=5 -o RequestTTY=no "$@" "sh -c '$remote'" >/dev/null 2>&1
 then
     printf '%s\n' "$key" >>"$cache"
     exec "$real" -o "ControlPath=$socket" "$@"

@@ -510,6 +510,24 @@ fn process_cwd(pid: u32) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
 }
 
+/// Whether any process in process group `group` still exists.
+pub fn process_group_alive(group: u32) -> bool {
+    let Ok(raw) = i32::try_from(group) else { return false };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else { return false };
+    !matches!(rustix::process::test_kill_process_group(pid), Err(rustix::io::Errno::SRCH))
+}
+
+/// The local machine's hostname, cached for the lifetime of the process.
+pub fn hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            let name = rustix::system::uname().nodename().to_string_lossy().into_owned();
+            (!name.is_empty()).then_some(name)
+        })
+        .as_deref()
+}
+
 /// Whether tron runs inside a Flatpak sandbox.
 pub fn in_flatpak() -> bool {
     static IN_FLATPAK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

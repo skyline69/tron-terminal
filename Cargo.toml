@@ -70,22 +70,37 @@ objc2-core-text = { version = "0.3.2", default-features = false, features = ["st
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSAttributedString",
+    "NSBundle",
     "NSData",
     "NSDictionary",
+    "NSError",
     "NSGeometry",
     "NSObject",
     "NSString",
     "NSURL",
+    "NSUUID",
     "objc2-core-foundation",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "UNUserNotificationCenter",
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationSettings",
+    "UNNotificationTrigger",
+] }
+block2 = "0.6.2"
 parking_lot = "0.13.0"
 png = "0.18.1"
 ratatui = "0.30.2"
 regex = "1.13.2"
 tachyonfx = { version = "0.25.3", default-features = false, features = ["std", "std-duration"] }
 pollster = "1.0.3"
-rustix = { version = "1.1.6", features = ["pty", "termios", "process", "fs", "stdio", "shm", "mm", "param"] }
+rustix = { version = "1.1.6", features = ["pty", "termios", "process", "fs", "stdio", "shm", "mm", "param", "system"] }
 smithay-clipboard = "0.7.3"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
