@@ -64,6 +64,8 @@ pub enum Command {
     Themes,
     /// Preview and pick post-processing shaders
     Shaders,
+    /// Configure per-agent themes and shaders with a live preview
+    Agents,
     /// Show the key bindings
     Keys,
     /// Take the tour of tron's features
@@ -105,6 +107,7 @@ impl Command {
             Self::Settings => "Settings",
             Self::Themes => "Themes",
             Self::Shaders => "Shaders",
+            Self::Agents => "Agents",
             Self::Keys => "Keys",
             Self::Tour => "Tour",
             Self::Credits => "Credits",
@@ -197,6 +200,7 @@ mod tests {
             ("settings", "Settings"),
             ("themes", "Themes"),
             ("shaders", "Shaders"),
+            ("agents", "Agents"),
             ("keys", "Keys"),
             ("tour", "Tour"),
             ("credits", "Credits"),
@@ -208,7 +212,7 @@ mod tests {
             let never = Config { startup: Some(false), ..Config::default() };
             assert!(cli.show_startup(&never, true, false), "{name} opens the startup screen");
         }
-        assert_eq!(titles.len(), 8, "every tab has a command");
+        assert_eq!(titles.len(), 9, "every tab has a command");
         assert_eq!(parse(&[]).startup_tab(), None);
     }
 

@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{
     MouseEventKind,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::{DefaultTerminal, Frame};
@@ -46,6 +46,7 @@ pub enum Tab {
     Settings,
     Themes,
     Shaders,
+    Agents,
     Keys,
     Tour,
     Credits,
@@ -53,8 +54,17 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] =
-        [Tab::Overview, Tab::Settings, Tab::Themes, Tab::Shaders, Tab::Keys, Tab::Tour, Tab::Credits, Tab::About];
+    pub const ALL: [Tab; 9] = [
+        Tab::Overview,
+        Tab::Settings,
+        Tab::Themes,
+        Tab::Shaders,
+        Tab::Agents,
+        Tab::Keys,
+        Tab::Tour,
+        Tab::Credits,
+        Tab::About,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -62,6 +72,7 @@ impl Tab {
             Tab::Settings => "Settings",
             Tab::Themes => "Themes",
             Tab::Shaders => "Shaders",
+            Tab::Agents => "Agents",
             Tab::Keys => "Keys",
             Tab::Tour => "Tour",
             Tab::Credits => "Credits",
@@ -103,6 +114,29 @@ impl Areas {
     }
 }
 
+/// Which section has focus inside the Agents tab.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum AgentSection {
+    List,
+    Theme,
+    Shaders,
+}
+
+impl AgentSection {
+    fn move_by(self, delta: isize) -> Self {
+        let index = match self {
+            Self::List => 0isize,
+            Self::Theme => 1,
+            Self::Shaders => 2,
+        };
+        match (index + delta).clamp(0, 2) {
+            0 => Self::List,
+            1 => Self::Theme,
+            _ => Self::Shaders,
+        }
+    }
+}
+
 /// Something on screen that reacts to the mouse.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Target {
@@ -112,6 +146,16 @@ enum Target {
     Item(usize),
     /// The checkbox of a Shaders row, by index.
     Toggle(usize),
+    /// A section header inside the Agents tab.
+    AgentSection(AgentSection),
+    /// A row of the Agents list, by index.
+    Agent(usize),
+    /// A row of the Agents theme list (`0` = default, `1..` = theme index + 1).
+    AgentTheme(usize),
+    /// A row of the Agents shader list (`0` = default, `1..` = shader index + 1).
+    AgentShader(usize),
+    /// The checkbox of an Agents shader row (`1..` = shader index + 1).
+    AgentShaderToggle(usize),
     /// The unsaved changes note in the status bar.
     SaveButton,
     DialogButton(DialogButton),
@@ -157,6 +201,14 @@ enum Command {
     Toggle(usize),
     /// Move the highlighted checked shader earlier or later in the chain.
     Reorder(isize),
+    /// Switch focus between sections in the Agents tab.
+    AgentFocus(AgentSection),
+    /// Pick a row in one of the Agents tab sections.
+    AgentPick(AgentSection, usize),
+    /// Toggle a shader checkbox inside the Agents tab (`1..` = shader index + 1).
+    AgentShaderToggle(usize),
+    /// Clear theme and shader overrides for the selected agent.
+    AgentClear,
     /// Change the highlighted setting by steps.
     Change(isize),
     OpenSave,
@@ -190,7 +242,7 @@ const UNDO_LIMIT: usize = 100;
 
 /// Tabs with lists long enough to search.
 fn searchable(tab: Tab) -> bool {
-    matches!(tab, Tab::Themes | Tab::Shaders | Tab::Credits)
+    matches!(tab, Tab::Themes | Tab::Shaders | Tab::Agents | Tab::Credits)
 }
 
 /// Whether every word of `query` appears in one of `fields`, ignoring case.
@@ -216,6 +268,12 @@ pub struct App {
     exit: Option<Instant>,
     themes: Picker,
     shaders: Picker,
+    /// Known + configured harness names shown on the Agents tab.
+    agents: Vec<String>,
+    agent_picker: Picker,
+    agent_theme_picker: Picker,
+    agent_shader_picker: Picker,
+    agent_section: AgentSection,
     /// What the user picked so far, and what the saved configuration has.
     choices: Choices,
     saved: Choices,
@@ -262,6 +320,7 @@ impl App {
         let saved = Choices::from_config(&catalog.config);
         let theme_index = catalog.themes.iter().position(|t| t.name == saved.theme).unwrap_or(0);
         let previewed = saved.overlay(&saved.theme, &saved.shaders);
+        let agents = catalog.config.harness.names();
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
             let _ = sender.send(crate::catalog::monospace_families());
@@ -291,6 +350,11 @@ impl App {
             tour_link_dirty: false,
             themes: Picker::new(theme_index),
             shaders: Picker::new(0),
+            agents,
+            agent_picker: Picker::new(0),
+            agent_theme_picker: Picker::new(0),
+            agent_shader_picker: Picker::new(0),
+            agent_section: AgentSection::List,
             choices: saved.clone(),
             saved,
             preview_due: None,
@@ -325,13 +389,16 @@ impl App {
             return;
         }
         self.search = None;
-        let lists = [Tab::Themes, Tab::Shaders];
+        let lists = [Tab::Themes, Tab::Shaders, Tab::Agents];
         let preview_changes = lists.contains(&tab) || lists.contains(&self.tab);
         if tab == Tab::Tour || self.tab == Tab::Tour {
             self.repaint_tour(true);
         }
         self.tab = tab;
         self.hover = None;
+        if tab == Tab::Agents {
+            self.sync_agent_pickers();
+        }
         if preview_changes {
             self.schedule_preview();
         }
@@ -406,6 +473,23 @@ impl App {
                         let visible = self.visible(Tab::Shaders);
                         self.shaders.move_within(delta, &visible)
                     }
+                    Tab::Agents => match self.agent_section {
+                        AgentSection::List => {
+                            let changed = self.agent_picker.move_by(delta, self.agents.len());
+                            if changed {
+                                self.sync_agent_pickers();
+                            }
+                            changed
+                        }
+                        AgentSection::Theme => {
+                            let visible = self.visible_agent_themes();
+                            self.agent_theme_picker.move_within(delta, &visible)
+                        }
+                        AgentSection::Shaders => {
+                            let visible = self.visible_agent_shaders();
+                            self.agent_shader_picker.move_within(delta, &visible)
+                        }
+                    },
                     Tab::Credits => {
                         let visible = self.visible(Tab::Credits);
                         self.credits_picker.move_within(delta, &visible);
@@ -483,6 +567,7 @@ impl App {
                     }
                 }
                 Tab::Shaders => self.toggle_shader(),
+                Tab::Agents => self.activate_agent_item(),
                 Tab::Credits => {
                     if let Some(credit) = self.credits.get(self.credits_picker.selected) {
                         open_link(&self.catalog.config.links.open_command, &credit.source_url);
@@ -521,16 +606,78 @@ impl App {
                 }
             }
             Command::Reorder(delta) => {
-                let len = self.choices.shaders.len();
-                if self.tab == Tab::Shaders
-                    && let Some(shader) = self.catalog.shaders.get(self.shaders.selected)
-                    && let Some(from) = self.choices.shaders.iter().position(|file| *file == shader.file)
+                if self.tab == Tab::Shaders {
+                    let len = self.choices.shaders.len();
+                    if let Some(shader) = self.catalog.shaders.get(self.shaders.selected)
+                        && let Some(from) = self.choices.shaders.iter().position(|file| *file == shader.file)
+                    {
+                        let to = (from as isize + delta).clamp(0, len as isize - 1) as usize;
+                        if to != from {
+                            let file = self.choices.shaders.remove(from);
+                            self.choices.shaders.insert(to, file);
+                            self.schedule_preview();
+                        }
+                    }
+                } else if self.tab == Tab::Agents && self.agent_section == AgentSection::Shaders {
+                    self.reorder_agent_shader(delta);
+                }
+            }
+            Command::AgentFocus(section) => {
+                if self.tab == Tab::Agents && section != self.agent_section {
+                    self.agent_section = section;
+                    self.search = None;
+                    self.schedule_preview();
+                }
+            }
+            Command::AgentPick(section, index) => {
+                if self.tab == Tab::Agents {
+                    let same_section = self.agent_section == section;
+                    self.agent_section = section;
+                    match section {
+                        AgentSection::List => {
+                            if self.agent_picker.set(index, self.agents.len()) {
+                                self.sync_agent_pickers();
+                                self.schedule_preview();
+                            }
+                        }
+                        AgentSection::Theme => {
+                            let already = same_section && self.agent_theme_picker.selected == index;
+                            self.agent_theme_picker.set(index, self.catalog.themes.len() + 1);
+                            if already {
+                                self.activate_agent_item();
+                            } else {
+                                self.schedule_preview();
+                            }
+                        }
+                        AgentSection::Shaders => {
+                            let already = same_section && self.agent_shader_picker.selected == index;
+                            self.agent_shader_picker.set(index, self.catalog.shaders.len() + 1);
+                            if already {
+                                self.activate_agent_item();
+                            } else {
+                                self.schedule_preview();
+                            }
+                        }
+                    }
+                }
+            }
+            Command::AgentShaderToggle(index) => {
+                if self.tab == Tab::Agents {
+                    self.agent_section = AgentSection::Shaders;
+                    self.agent_shader_picker.set(index, self.catalog.shaders.len() + 1);
+                    self.activate_agent_item();
+                }
+            }
+            Command::AgentClear => {
+                if self.tab == Tab::Agents
+                    && let Some(agent) = self.selected_agent().map(str::to_owned)
                 {
-                    let to = (from as isize + delta).clamp(0, len as isize - 1) as usize;
-                    if to != from {
-                        let file = self.choices.shaders.remove(from);
-                        self.choices.shaders.insert(to, file);
+                    let removed_theme = self.choices.harness_themes.remove(&agent).is_some();
+                    let removed_shaders = self.choices.harness_shaders.remove(&agent).is_some();
+                    if removed_theme || removed_shaders {
+                        self.sync_agent_pickers();
                         self.schedule_preview();
+                        self.show_toast(format!("Cleared overrides for {agent}"));
                     }
                 }
             }
@@ -567,6 +714,23 @@ impl App {
 
     /// Keeps the selection on a match while the search changes.
     fn follow_search(&mut self) {
+        if self.tab == Tab::Agents {
+            let moved = match self.agent_section {
+                AgentSection::Theme => {
+                    let visible = self.visible_agent_themes();
+                    self.agent_theme_picker.move_within(0, &visible)
+                }
+                AgentSection::Shaders => {
+                    let visible = self.visible_agent_shaders();
+                    self.agent_shader_picker.move_within(0, &visible)
+                }
+                AgentSection::List => false,
+            };
+            if moved {
+                self.schedule_preview();
+            }
+            return;
+        }
         let visible = self.visible(self.tab);
         let picker = match self.tab {
             Tab::Themes => &mut self.themes,
@@ -604,6 +768,9 @@ impl App {
         {
             self.themes.set(index, self.catalog.themes.len());
         }
+        if self.tab == Tab::Agents {
+            self.sync_agent_pickers();
+        }
         self.schedule_preview();
     }
 
@@ -638,8 +805,134 @@ impl App {
         }
     }
 
+    fn selected_agent(&self) -> Option<&str> {
+        self.agents.get(self.agent_picker.selected).map(String::as_str)
+    }
+
+    fn sync_agent_pickers(&mut self) {
+        let Some(agent) = self.selected_agent() else { return };
+        let theme_idx = self
+            .choices
+            .harness_themes
+            .get(agent)
+            .and_then(|name| self.catalog.themes.iter().position(|t| t.name == *name))
+            .map_or(0, |i| i + 1);
+        self.agent_theme_picker.set(theme_idx, self.catalog.themes.len() + 1);
+        self.agent_shader_picker.set(0, self.catalog.shaders.len() + 1);
+    }
+
+    fn visible_agent_themes(&self) -> Vec<usize> {
+        let query = self.search.as_ref().map_or("", |search| search.query.as_str());
+        let mut out = Vec::new();
+        if matches_query(query, &["default", "inherit", "base"]) {
+            out.push(0);
+        }
+        for (i, theme) in self.catalog.themes.iter().enumerate() {
+            if matches_query(query, &[&theme.name]) {
+                out.push(i + 1);
+            }
+        }
+        out
+    }
+
+    fn visible_agent_shaders(&self) -> Vec<usize> {
+        let query = self.search.as_ref().map_or("", |search| search.query.as_str());
+        let mut out = Vec::new();
+        if matches_query(query, &["default", "inherit", "base"]) {
+            out.push(0);
+        }
+        for (i, shader) in self.catalog.shaders.iter().enumerate() {
+            if matches_query(query, &[&shader.file, &shader.description]) {
+                out.push(i + 1);
+            }
+        }
+        out
+    }
+
+    fn activate_agent_item(&mut self) {
+        let Some(agent) = self.selected_agent().map(str::to_owned) else { return };
+        match self.agent_section {
+            AgentSection::List => {
+                self.agent_section = AgentSection::Theme;
+            }
+            AgentSection::Theme => {
+                if self.agent_theme_picker.selected == 0 {
+                    self.choices.harness_themes.remove(&agent);
+                } else if let Some(theme) = self.catalog.themes.get(self.agent_theme_picker.selected - 1) {
+                    self.choices.harness_themes.insert(agent, theme.name.clone());
+                }
+            }
+            AgentSection::Shaders => {
+                if self.agent_shader_picker.selected == 0 {
+                    self.choices.harness_shaders.remove(&agent);
+                } else if let Some(shader) = self.catalog.shaders.get(self.agent_shader_picker.selected - 1) {
+                    let list =
+                        self.choices.harness_shaders.entry(agent).or_insert_with(|| self.choices.shaders.clone());
+                    match list.iter().position(|file| *file == shader.file) {
+                        Some(pos) => {
+                            list.remove(pos);
+                        }
+                        None => list.push(shader.file.clone()),
+                    }
+                }
+            }
+        }
+        self.schedule_preview();
+    }
+
+    fn reorder_agent_shader(&mut self, delta: isize) {
+        let Some(agent) = self.selected_agent().map(str::to_owned) else { return };
+        let sel = self.agent_shader_picker.selected;
+        if sel == 0 {
+            return;
+        }
+        let Some(shader) = self.catalog.shaders.get(sel - 1) else { return };
+        if let Some(list) = self.choices.harness_shaders.get_mut(&agent)
+            && let Some(from) = list.iter().position(|file| *file == shader.file)
+        {
+            let to = (from as isize + delta).clamp(0, list.len() as isize - 1) as usize;
+            if to != from {
+                let file = list.remove(from);
+                list.insert(to, file);
+                self.schedule_preview();
+            }
+        }
+    }
+
+    fn agent_preview_theme(&self) -> &str {
+        let Some(agent) = self.selected_agent() else { return &self.choices.theme };
+        if self.agent_section == AgentSection::Theme {
+            if self.agent_theme_picker.selected == 0 {
+                return &self.choices.theme;
+            }
+            if let Some(theme) = self.catalog.themes.get(self.agent_theme_picker.selected - 1) {
+                return &theme.name;
+            }
+        }
+        self.choices.harness_themes.get(agent).map_or(self.choices.theme.as_str(), String::as_str)
+    }
+
+    fn agent_preview_shaders(&self) -> Vec<String> {
+        let Some(agent) = self.selected_agent() else { return self.choices.shaders.clone() };
+        let mut shaders =
+            self.choices.harness_shaders.get(agent).cloned().unwrap_or_else(|| self.choices.shaders.clone());
+        if self.agent_section == AgentSection::Shaders
+            && self.agent_shader_picker.selected > 0
+            && let Some(shader) = self.catalog.shaders.get(self.agent_shader_picker.selected - 1)
+            && !shaders.contains(&shader.file)
+        {
+            shaders.push(shader.file.clone());
+        }
+        shaders
+    }
+
     /// The configuration to show: the choices, plus the highlighted entry on its tab.
     fn preview_overlay(&self) -> String {
+        if self.tab == Tab::Agents {
+            let theme = self.agent_preview_theme();
+            let shaders = self.agent_preview_shaders();
+            return self.choices.overlay(theme, &shaders);
+        }
         let theme = match self.tab {
             Tab::Themes => self.catalog.themes.get(self.themes.selected).map_or(&self.choices.theme, |t| &t.name),
             _ => &self.choices.theme,
@@ -776,10 +1069,17 @@ impl App {
         }
     }
 
-    /// The startup effects pause on the Shaders tab so shaders show on their own,
-    /// and come back for the goodbye animation.
+    /// The startup effects pause on the Shaders tab (and while previewing agent
+    /// shaders) so shaders show on their own, and come back for the goodbye animation.
     fn wants_startup_shader(&self) -> bool {
-        self.tab != Tab::Shaders || self.exit.is_some()
+        if self.exit.is_some() {
+            return true;
+        }
+        match self.tab {
+            Tab::Shaders => false,
+            Tab::Agents => self.agent_section != AgentSection::Shaders && self.agent_preview_shaders().is_empty(),
+            _ => true,
+        }
     }
 
     fn exit_done(&self, now: Instant) -> bool {
@@ -806,7 +1106,8 @@ impl App {
             KeyCode::Char('y') if ctrl => return Command::Redo,
             _ => {}
         }
-        if searchable(self.tab) {
+        let can_search = searchable(self.tab) && (self.tab != Tab::Agents || self.agent_section != AgentSection::List);
+        if can_search {
             let editing = self.search.as_ref().is_some_and(|search| search.editing);
             match key.code {
                 KeyCode::Esc if self.search.is_some() => return Command::SearchClear,
@@ -851,6 +1152,32 @@ impl App {
                 _ => {}
             }
         }
+        if self.tab == Tab::Agents {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    return Command::AgentFocus(self.agent_section.move_by(-1));
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    return Command::AgentFocus(self.agent_section.move_by(1));
+                }
+                KeyCode::Up if shift && self.agent_section == AgentSection::Shaders => return Command::Reorder(-1),
+                KeyCode::Down if shift && self.agent_section == AgentSection::Shaders => return Command::Reorder(1),
+                KeyCode::Char('K') if self.agent_section == AgentSection::Shaders => return Command::Reorder(-1),
+                KeyCode::Char('J') if self.agent_section == AgentSection::Shaders => return Command::Reorder(1),
+                KeyCode::Up | KeyCode::Char('k') => return Command::Move(-1),
+                KeyCode::Down | KeyCode::Char('j') => return Command::Move(1),
+                KeyCode::PageUp => return Command::Move(-10),
+                KeyCode::PageDown => return Command::Move(10),
+                KeyCode::Enter | KeyCode::Char(' ') => return Command::Activate,
+                KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace
+                    if self.agent_section == AgentSection::List =>
+                {
+                    return Command::AgentClear;
+                }
+                _ => {}
+            }
+        }
         if matches!(self.tab, Tab::Themes | Tab::Shaders | Tab::Credits) {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => return Command::Move(-1),
@@ -869,7 +1196,7 @@ impl App {
             KeyCode::Enter if self.tab == Tab::Overview => self.leave(),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => Command::Select(self.tab.offset(1)),
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => Command::Select(self.tab.offset(-1)),
-            KeyCode::Char(digit @ '1'..='8') => Command::Select(Tab::ALL[digit as usize - '1' as usize]),
+            KeyCode::Char(digit @ '1'..='9') => Command::Select(Tab::ALL[digit as usize - '1' as usize]),
             _ => Command::None,
         }
     }
@@ -894,6 +1221,11 @@ impl App {
             (Some(Target::StartTerminal), None) => self.leave(),
             (Some(Target::Item(index)), None) => Command::Pick(index),
             (Some(Target::Toggle(index)), None) => Command::Toggle(index),
+            (Some(Target::AgentSection(section)), None) => Command::AgentFocus(section),
+            (Some(Target::Agent(index)), None) => Command::AgentPick(AgentSection::List, index),
+            (Some(Target::AgentTheme(index)), None) => Command::AgentPick(AgentSection::Theme, index),
+            (Some(Target::AgentShader(index)), None) => Command::AgentPick(AgentSection::Shaders, index),
+            (Some(Target::AgentShaderToggle(index)), None) => Command::AgentShaderToggle(index),
             (Some(Target::SaveButton), None) => Command::OpenSave,
             (None, None) => Command::None,
         }
@@ -964,6 +1296,7 @@ impl App {
             Tab::Settings => self.draw_settings(frame, inner),
             Tab::Themes => self.draw_themes(frame, inner),
             Tab::Shaders => self.draw_shaders(frame, inner),
+            Tab::Agents => self.draw_agents(frame, inner),
             Tab::Keys => draw_keys(frame, inner),
             Tab::Credits => self.draw_credits(frame, inner),
             Tab::About => draw_about(frame, inner),
@@ -1010,7 +1343,7 @@ impl App {
         let mut spans = Vec::new();
         let mut column = area.x;
         for (index, tab) in Tab::ALL.into_iter().enumerate() {
-            let label = format!(" {} {} ", index + 1, tab.title());
+            let label = format!("{} {}", index + 1, tab.title());
             let width = label.chars().count() as u16;
             let style = if tab == self.tab {
                 Style::new().fg(CYAN).add_modifier(Modifier::BOLD)
@@ -1021,8 +1354,8 @@ impl App {
             };
             self.hits.push((Rect::new(column, area.y, width, 1).intersection(area), Target::Tab(tab)));
             spans.push(Span::styled(label, style));
-            spans.push(Span::raw(" "));
-            column += width + 1;
+            spans.push(Span::raw("  "));
+            column += width + 2;
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
@@ -1057,6 +1390,20 @@ impl App {
                     label(" tabs"),
                 ]
             }
+            Tab::Agents => {
+                vec![
+                    key("←/→"),
+                    label(" section  "),
+                    key("↑/↓"),
+                    label(" browse  "),
+                    key("Enter/Space"),
+                    label(" set  "),
+                    key("x"),
+                    label(" clear  "),
+                    key("Tab"),
+                    label(" tabs"),
+                ]
+            }
             Tab::Settings => {
                 vec![key("↑/↓"), label(" select  "), key("←/→"), label(" change  "), key("Tab"), label(" tabs")]
             }
@@ -1078,7 +1425,7 @@ impl App {
             _ => vec![
                 key("←/→"),
                 label(" switch  "),
-                key("1-8"),
+                key("1-9"),
                 label(" jump  "),
                 key("click"),
                 label(" select  "),
@@ -1389,6 +1736,220 @@ impl App {
         }
     }
 
+    fn draw_agents(&mut self, frame: &mut Frame, area: Rect) {
+        let [columns_area, _, preview_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(6)]).areas(area);
+        let [agents_col, _, theme_col, _, shader_col] = Layout::horizontal([
+            Constraint::Length(18),
+            Constraint::Length(2),
+            Constraint::Length(26),
+            Constraint::Length(2),
+            Constraint::Fill(1),
+        ])
+        .areas(columns_area);
+
+        let mut header = |title: &'static str, section: AgentSection, rect: Rect, hits: &mut Vec<(Rect, Target)>| {
+            let active = self.agent_section == section;
+            let style = if active {
+                Style::new().fg(CYAN).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::new().fg(DIM)
+            };
+            let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(rect);
+            frame.render_widget(Paragraph::new(Line::styled(title, style)), bar);
+            hits.push((bar, Target::AgentSection(section)));
+            body
+        };
+
+        let agents_list = header("Agents", AgentSection::List, agents_col, &mut self.hits);
+        let theme_list = header("Theme", AgentSection::Theme, theme_col, &mut self.hits);
+        let shader_list = header("Shaders", AgentSection::Shaders, shader_col, &mut self.hits);
+
+        // Agents column.
+        let a_height = usize::from(agents_list.height);
+        let a_first = self.agent_picker.scroll(a_height);
+        let selected_agent = self.selected_agent().map(str::to_owned);
+        for (row, index) in (a_first..self.agents.len()).take(a_height).enumerate() {
+            let name = &self.agents[index];
+            let selected = index == self.agent_picker.selected;
+            let focused = self.agent_section == AgentSection::List;
+            let has_override =
+                self.choices.harness_themes.contains_key(name) || self.choices.harness_shaders.contains_key(name);
+            let brand = self.catalog.config.harness.color(name).map_or(DIM, |[r, g, b]| Color::Rgb(r, g, b));
+            let name_style = match (selected, self.hover == Some(Target::Agent(index))) {
+                (true, _) if focused => Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
+                (true, _) => Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+                (false, true) => Style::new().fg(TEXT).add_modifier(Modifier::UNDERLINED),
+                (false, false) => Style::new().fg(TEXT),
+            };
+            let line = Line::from(vec![
+                Span::styled(if selected { "› " } else { "  " }, Style::new().fg(CYAN)),
+                Span::styled("■ ", Style::new().fg(brand)),
+                Span::styled(name.as_str(), name_style),
+                Span::styled(if has_override { " ●" } else { "" }, Style::new().fg(MAGENTA)),
+            ]);
+            let rect = Rect::new(agents_list.x, agents_list.y + row as u16, agents_list.width, 1);
+            frame.render_widget(Paragraph::new(line), rect);
+            self.hits.push((rect, Target::Agent(index)));
+        }
+
+        // Theme column.
+        let active_theme_override =
+            selected_agent.as_deref().and_then(|name| self.choices.harness_themes.get(name)).map(String::as_str);
+        let theme_focused = self.agent_section == AgentSection::Theme;
+        let theme_search_area = if theme_focused {
+            self.draw_search(frame, theme_list, self.visible_agent_themes().len(), self.catalog.themes.len() + 1)
+        } else {
+            theme_list
+        };
+        let mut theme_items: Vec<Item<'_>> = Vec::with_capacity(self.catalog.themes.len() + 1);
+        theme_items.push(Item {
+            name: "(default)",
+            tag: self.choices.theme.clone(),
+            chosen: active_theme_override.is_none(),
+            check: false,
+        });
+        for theme in &self.catalog.themes {
+            theme_items.push(Item {
+                name: &theme.name,
+                tag: if theme.builtin { String::new() } else { "custom".into() },
+                chosen: active_theme_override == Some(theme.name.as_str()),
+                check: false,
+            });
+        }
+        let theme_visible = if theme_focused { self.visible_agent_themes() } else { (0..theme_items.len()).collect() };
+        let theme_hover = match self.hover {
+            Some(Target::AgentTheme(index)) => Some(index),
+            _ => None,
+        };
+        let t_rows = pickers::draw_filtered(
+            frame,
+            theme_search_area,
+            &theme_items,
+            &theme_visible,
+            &mut self.agent_theme_picker,
+            theme_hover,
+            theme_focused,
+        );
+        self.hits.extend(t_rows.into_iter().map(|(rect, index)| (rect, Target::AgentTheme(index))));
+
+        // Shaders column.
+        let active_shader_override = selected_agent.as_deref().and_then(|name| self.choices.harness_shaders.get(name));
+        let shader_focused = self.agent_section == AgentSection::Shaders;
+        let shader_search_area = if shader_focused {
+            self.draw_search(frame, shader_list, self.visible_agent_shaders().len(), self.catalog.shaders.len() + 1)
+        } else {
+            shader_list
+        };
+        let mut shader_items: Vec<Item<'_>> = Vec::with_capacity(self.catalog.shaders.len() + 1);
+        shader_items.push(Item {
+            name: "(default)",
+            tag: if self.choices.shaders.is_empty() {
+                "none".into()
+            } else {
+                format!("{} on", self.choices.shaders.len())
+            },
+            chosen: active_shader_override.is_none(),
+            check: false,
+        });
+        for shader in &self.catalog.shaders {
+            let pos = active_shader_override.and_then(|list| list.iter().position(|file| *file == shader.file));
+            let custom = if shader.builtin { "" } else { " custom" };
+            shader_items.push(Item {
+                name: &shader.file,
+                tag: pos.map_or_else(|| custom.trim().to_owned(), |i| format!("#{}{custom}", i + 1)),
+                chosen: pos.is_some(),
+                check: true,
+            });
+        }
+        let shader_visible =
+            if shader_focused { self.visible_agent_shaders() } else { (0..shader_items.len()).collect() };
+        let shader_hover = match self.hover {
+            Some(Target::AgentShader(index) | Target::AgentShaderToggle(index)) => Some(index),
+            _ => None,
+        };
+        let s_rows = pickers::draw_filtered(
+            frame,
+            shader_search_area,
+            &shader_items,
+            &shader_visible,
+            &mut self.agent_shader_picker,
+            shader_hover,
+            shader_focused,
+        );
+        for (rect, index) in s_rows {
+            if index > 0 {
+                let (offset, width) = pickers::CHECKBOX;
+                let checkbox = Rect { x: rect.x + offset, width: width.min(rect.width.saturating_sub(offset)), ..rect };
+                self.hits.push((checkbox, Target::AgentShaderToggle(index)));
+            }
+            self.hits.push((rect, Target::AgentShader(index)));
+        }
+
+        // Bottom live preview card for the selected agent.
+        let agent_name = selected_agent.as_deref().unwrap_or("agent");
+        let brand = self.catalog.config.harness.color(agent_name).map_or(CYAN, |[r, g, b]| Color::Rgb(r, g, b));
+        let preview_theme_name = self.agent_preview_theme();
+        let preview_shaders = self.agent_preview_shaders();
+        let theme_label = if active_theme_override.is_some() {
+            preview_theme_name.to_owned()
+        } else {
+            format!("{preview_theme_name} (default)")
+        };
+        let shaders_label = match active_shader_override {
+            None if preview_shaders.is_empty() => "none (default)".to_owned(),
+            None => format!("{} (default)", preview_shaders.join(", ")),
+            Some(list) if list.is_empty() => "none (override)".to_owned(),
+            Some(list) => list.join(", "),
+        };
+        let [meta_area, sample_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(preview_area);
+        let meta = Line::from(vec![
+            Span::styled("■ ", Style::new().fg(brand)),
+            Span::styled(agent_name, Style::new().fg(CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled("  theme ", Style::new().fg(DIM)),
+            Span::styled(theme_label, Style::new().fg(TEXT)),
+            Span::styled("  shaders ", Style::new().fg(DIM)),
+            Span::styled(shaders_label, Style::new().fg(TEXT)),
+        ]);
+        frame.render_widget(Paragraph::new(meta), meta_area);
+
+        if let Some(theme) = self.catalog.themes.iter().find(|t| t.name == preview_theme_name) {
+            let colors = &theme.colors;
+            let rgb = |c: tron_config::Rgb| Color::Rgb(c.r, c.g, c.b);
+            let [fg, bg] = [rgb(colors.foreground), rgb(colors.background)];
+            let ansi = |i: usize| Style::new().fg(rgb(colors.normal[i]));
+            let plain = Style::new().fg(fg);
+            let swatches: Vec<Span> = colors
+                .normal
+                .iter()
+                .flat_map(|&c| [Span::styled("   ", Style::new().bg(rgb(c))), Span::raw(" ")])
+                .collect();
+            let sample = vec![
+                Line::from(swatches),
+                Line::from(vec![
+                    Span::styled(" ~/projects/tron", ansi(4)),
+                    Span::styled(" (main)", ansi(5)),
+                    Span::styled("> ", plain),
+                    Span::styled(agent_name, Style::new().fg(brand).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" ● ", Style::new().fg(brand)),
+                    Span::styled("Ready to edit ", plain),
+                    Span::styled("crates/tron/src/main.rs", ansi(2)),
+                    Span::styled(" ", plain),
+                    Span::styled(" ", Style::new().bg(rgb(colors.cursor))),
+                ]),
+            ];
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(brand))
+                .title(Span::styled(" Preview ", Style::new().fg(brand)))
+                .style(Style::new().bg(bg).fg(fg));
+            frame.render_widget(Paragraph::new(sample).block(block), sample_area);
+        }
+    }
+
     fn draw_overview(&mut self, frame: &mut Frame, area: Rect) {
         let heading = Style::new().fg(CYAN).add_modifier(Modifier::BOLD);
         let label = Style::new().fg(DIM);
@@ -1554,7 +2115,7 @@ pub fn run<W: Write>(
 ) -> io::Result<()> {
     let mut app = App::new(animations, Catalog::load(), shell);
     app.tab = tab.unwrap_or(Tab::Overview);
-    if matches!(app.tab, Tab::Themes | Tab::Shaders) {
+    if matches!(app.tab, Tab::Themes | Tab::Shaders | Tab::Agents) {
         app.schedule_preview();
     }
     if app.tab == Tab::Tour {
@@ -1720,7 +2281,7 @@ mod tests {
         let overview = screen(&mut app);
         assert!(overview.contains("1 Overview") && overview.contains("Welcome to tron"), "{overview}");
         assert!(overview.contains("fish -l"), "{overview}");
-        let (area, target) = app.hits[4];
+        let (area, target) = app.hits[5];
         assert_eq!(target, Target::Tab(Tab::Keys));
         assert_eq!(app.on_click(area.x + 1, 99), Command::None);
         assert_eq!(app.on_click(area.x + 1, area.y), Command::Select(Tab::Keys));
@@ -1773,6 +2334,46 @@ mod tests {
         let text = screen(&mut app);
         assert!(text.contains("● chosen") && text.contains("cargo build"), "{text}");
         assert!(text.contains("unsaved changes"), "{text}");
+    }
+
+    #[test]
+    fn agents_tab_previews_edits_and_clears_overrides() {
+        let mut app = App::new(true, catalog(), &[]);
+        app.apply(Command::Select(Tab::Agents), Rect::default());
+        let agy_index = app.agents.iter().position(|name| name == "agy").expect("agy listed");
+        app.apply(Command::AgentPick(AgentSection::List, agy_index), Rect::default());
+        let text = screen(&mut app);
+        assert!(text.contains("Agents") && text.contains("Theme") && text.contains("Shaders"), "{text}");
+        assert!(text.contains("Preview") && text.contains("agy"), "{text}");
+
+        // Move into Theme section and pick the first theme after the default ("tron").
+        app.apply(Command::AgentFocus(AgentSection::Theme), Rect::default());
+        app.apply(Command::Move(2), Rect::default());
+        let theme_name = app.catalog.themes[1].name.clone();
+        let preview = app.take_preview(Instant::now() + PREVIEW_DELAY).expect("theme preview");
+        assert!(preview.contains(&format!("theme = \"{theme_name}\"")), "{preview}");
+        app.apply(Command::Activate, Rect::default());
+        assert_eq!(app.choices.harness_themes.get("agy").map(String::as_str), Some(theme_name.as_str()));
+
+        // Move into Shaders section; startup shader pauses so shader preview shows cleanly.
+        app.apply(Command::AgentFocus(AgentSection::Shaders), Rect::default());
+        assert!(!app.wants_startup_shader());
+        app.apply(Command::Move(1), Rect::default());
+        let first_shader = app.catalog.shaders[0].file.clone();
+        let preview = app.take_preview(Instant::now() + PREVIEW_DELAY).expect("shader preview");
+        assert!(preview.contains(&first_shader), "{preview}");
+        app.apply(Command::Activate, Rect::default());
+        assert_eq!(app.choices.harness_shaders.get("agy"), Some(&vec![first_shader.clone()]));
+        assert!(app.choices.changes(&app.saved, &app.settings).iter().any(|(label, _, _)| label == "agy shaders"));
+
+        // Undo reverts the shader toggle; clear removes remaining overrides.
+        app.apply(Command::Undo, Rect::default());
+        assert!(!app.choices.harness_shaders.contains_key("agy"));
+        app.apply(Command::AgentFocus(AgentSection::List), Rect::default());
+        assert_eq!(app.on_key(key(KeyCode::Char('x'))), Command::AgentClear);
+        app.apply(Command::AgentClear, Rect::default());
+        assert!(!app.choices.harness_themes.contains_key("agy"));
+        assert_eq!(app.choices, app.saved);
     }
 
     #[test]

@@ -346,6 +346,8 @@ pub struct Choices {
     pub theme: String,
     pub shaders: Vec<String>,
     pub settings: BTreeMap<&'static str, toml::Value>,
+    pub harness_themes: BTreeMap<String, String>,
+    pub harness_shaders: BTreeMap<String, Vec<String>>,
 }
 
 impl Choices {
@@ -354,6 +356,8 @@ impl Choices {
             theme: config.theme.clone().unwrap_or_else(|| "tron".to_owned()),
             shaders: config.shader.files.clone(),
             settings: read(config),
+            harness_themes: config.harness.themes.clone(),
+            harness_shaders: config.harness.shaders.clone(),
         }
     }
 
@@ -369,7 +373,13 @@ impl Choices {
     /// The TOML tron previews. `theme` and `shaders` replace the chosen ones.
     pub fn overlay(&self, theme: &str, shaders: &[String]) -> String {
         let mut table = toml::Table::new();
-        let preview = Choices { theme: theme.to_owned(), shaders: shaders.to_vec(), settings: self.settings.clone() };
+        let preview = Choices {
+            theme: theme.to_owned(),
+            shaders: shaders.to_vec(),
+            settings: self.settings.clone(),
+            harness_themes: BTreeMap::new(),
+            harness_shaders: BTreeMap::new(),
+        };
         for (key, value) in preview.entries() {
             // The startup keys do nothing while the screen is open.
             if let (false, Some(value)) = (key.starts_with("startup"), config_value(key, &value)) {
@@ -386,13 +396,37 @@ impl Choices {
             "shader.files" => "Shaders".to_owned(),
             key => settings.iter().find(|s| s.key == key).map_or(key.to_owned(), |s| s.label.to_owned()),
         };
-        saved
+        let mut changes: Vec<(String, String, String)> = saved
             .entries()
             .into_iter()
             .zip(self.entries())
             .filter(|((_, old), (_, new))| old != new)
             .map(|((key, old), (_, new))| (label(key), display(&old), display(&new)))
-            .collect()
+            .collect();
+        for name in all_map_keys(&saved.harness_themes, &self.harness_themes) {
+            let old = saved.harness_themes.get(&name);
+            let new = self.harness_themes.get(&name);
+            if old != new {
+                changes.push((
+                    format!("{name} theme"),
+                    old.cloned().unwrap_or_else(|| "default".to_owned()),
+                    new.cloned().unwrap_or_else(|| "default".to_owned()),
+                ));
+            }
+        }
+        for name in all_map_keys(&saved.harness_shaders, &self.harness_shaders) {
+            let old = saved.harness_shaders.get(&name);
+            let new = self.harness_shaders.get(&name);
+            if old != new {
+                let show = |list: Option<&Vec<String>>| match list {
+                    None => "default".to_owned(),
+                    Some(items) if items.is_empty() => "none".to_owned(),
+                    Some(items) => items.join(", "),
+                };
+                changes.push((format!("{name} shaders"), show(old), show(new)));
+            }
+        }
+        changes
     }
 
     /// Writes the values that differ from `saved` to `config.toml`, keeping
@@ -414,10 +448,63 @@ impl Choices {
                 .map(toml_edit::Item::Value);
             set_path(&mut document, key, item);
         }
+        for name in all_map_keys(&saved.harness_themes, &self.harness_themes) {
+            let old = saved.harness_themes.get(&name);
+            let new = self.harness_themes.get(&name);
+            if old != new {
+                let item = new.map(|theme| toml_edit::value(theme.as_str()));
+                set_nested_value(&mut document, &["harness", "themes"], &name, item);
+            }
+        }
+        for name in all_map_keys(&saved.harness_shaders, &self.harness_shaders) {
+            let old = saved.harness_shaders.get(&name);
+            let new = self.harness_shaders.get(&name);
+            if old != new {
+                let item = new.map(|list| {
+                    let value = toml::Value::Array(list.iter().map(|s| toml::Value::String(s.clone())).collect());
+                    toml_edit::Item::Value(
+                        value.to_string().parse::<toml_edit::Value>().expect("valid TOML string array"),
+                    )
+                });
+                set_nested_value(&mut document, &["harness", "shaders"], &name, item);
+            }
+        }
         std::fs::create_dir_all(&paths.config_dir)?;
         let temporary = paths.config_file.with_extension("toml.tmp");
         std::fs::write(&temporary, document.to_string())?;
         std::fs::rename(&temporary, &paths.config_file)
+    }
+}
+
+fn all_map_keys<V>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> Vec<String> {
+    let mut keys: Vec<String> = a.keys().chain(b.keys()).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Sets or removes `leaf` inside a nested table path without splitting `leaf` on dots.
+fn set_nested_value(document: &mut toml_edit::DocumentMut, tables: &[&str], leaf: &str, item: Option<toml_edit::Item>) {
+    let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+    for part in tables {
+        if !table.contains_key(part) {
+            if item.is_none() {
+                return;
+            }
+            table.insert(part, toml_edit::table());
+        }
+        table = match table.get_mut(part).and_then(toml_edit::Item::as_table_like_mut) {
+            Some(nested) => nested,
+            None => return,
+        };
+    }
+    match item {
+        Some(item) => {
+            table.insert(leaf, item);
+        }
+        None => {
+            table.remove(leaf);
+        }
     }
 }
 
@@ -700,6 +787,37 @@ mod tests {
         assert!(written.harness.fade_in);
         assert_eq!(written.harness.fade_in_ms, 200);
         assert_eq!(Choices::from_config(&written), choices);
+        let _ = std::fs::remove_dir_all(&paths.config_dir);
+    }
+
+    #[test]
+    fn harness_theme_and_shader_overrides_save_and_clear_with_comments_intact() {
+        let paths = temp_paths("harness-overrides");
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(&paths.config_file, "# keep comment\n[harness]\nnotify = true # keep notify\n").unwrap();
+        let saved = Choices::from_config(&Config::load(&paths).unwrap());
+        let mut choices = saved.clone();
+        choices.harness_themes.insert("cursor-agent".into(), "nord".into());
+        choices.harness_shaders.insert("agy".into(), vec!["crt.wgsl".into(), "bloom.wgsl".into()]);
+        choices.save(&saved, &paths).unwrap();
+
+        let text = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(text.starts_with("# keep comment\n"), "{text}");
+        assert!(text.contains("notify = true # keep notify"), "{text}");
+        let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.harness.themes.get("cursor-agent").map(String::as_str), Some("nord"));
+        assert_eq!(
+            loaded.harness.shaders.get("agy").map(Vec::as_slice),
+            Some(&["crt.wgsl".to_owned(), "bloom.wgsl".to_owned()][..])
+        );
+
+        let mut cleared = Choices::from_config(&loaded);
+        cleared.harness_themes.remove("cursor-agent");
+        cleared.harness_shaders.remove("agy");
+        cleared.save(&Choices::from_config(&loaded), &paths).unwrap();
+        let reloaded = Config::load(&paths).unwrap();
+        assert!(reloaded.harness.themes.is_empty());
+        assert!(reloaded.harness.shaders.is_empty());
         let _ = std::fs::remove_dir_all(&paths.config_dir);
     }
 }

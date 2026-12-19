@@ -784,6 +784,30 @@ impl Default for UpdatesConfig {
     }
 }
 
+/// Coding agent harnesses tron recognizes, by command name, with their brand colors.
+pub const KNOWN_HARNESSES: &[(&str, [u8; 3])] = &[
+    // Claude Code: Anthropic's Claude orange.
+    ("claude", [0xD9, 0x77, 0x57]),
+    // OpenAI Codex: the white Codex mark.
+    ("codex", [0xFA, 0xFA, 0xFA]),
+    // opencode: the primary color of its interface.
+    ("opencode", [0xFA, 0xB2, 0x83]),
+    // pi: the coral of its logo.
+    ("pi", [0xF0, 0x90, 0x82]),
+    // Gemini CLI: Gemini blue.
+    ("gemini", [0x47, 0x96, 0xE3]),
+    // Antigravity CLI: Antigravity blue.
+    ("agy", [0x53, 0x7F, 0xC4]),
+    // Amp: its orange.
+    ("amp", [0xF6, 0x83, 0x3B]),
+    // Crush: Charm's purple.
+    ("crush", [0x6B, 0x50, 0xFF]),
+    // Qwen Code: Qwen purple.
+    ("qwen", [0x61, 0x5C, 0xED]),
+    // Cursor's agent: Cursor's white.
+    ("cursor-agent", [0xF5, 0xF5, 0xF5]),
+];
+
 /// `[harness]`: effects while a coding agent harness, such as Claude Code or
 /// Codex, runs in the window.
 #[derive(Debug, Clone, Deserialize)]
@@ -817,6 +841,28 @@ impl Default for HarnessConfig {
             themes: BTreeMap::new(),
             shaders: BTreeMap::new(),
         }
+    }
+}
+
+impl HarnessConfig {
+    /// All known harness command names followed by any custom names configured
+    /// under `[harness.colors]`, `[harness.themes]`, or `[harness.shaders]`.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = KNOWN_HARNESSES.iter().map(|(name, _)| (*name).to_owned()).collect();
+        for name in self.colors.keys().chain(self.themes.keys()).chain(self.shaders.keys()) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    /// Brand or overridden color for `name`.
+    pub fn color(&self, name: &str) -> Option<[u8; 3]> {
+        self.colors
+            .get(name)
+            .map(|color| color.to_array())
+            .or_else(|| KNOWN_HARNESSES.iter().find(|(known, _)| *known == name).map(|(_, color)| *color))
     }
 }
 

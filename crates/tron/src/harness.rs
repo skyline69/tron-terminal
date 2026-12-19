@@ -19,30 +19,6 @@ const POLL: Duration = Duration::from_millis(500);
 /// or shown by switching tmux panes or windows.
 const STARTING: Duration = Duration::from_secs(5);
 
-/// Harnesses tron knows, by command name, with the color of their brand.
-const KNOWN: &[(&str, [u8; 3])] = &[
-    // Claude Code: Anthropic's Claude orange.
-    ("claude", [0xD9, 0x77, 0x57]),
-    // OpenAI Codex: the white Codex mark.
-    ("codex", [0xFA, 0xFA, 0xFA]),
-    // opencode: the primary color of its interface.
-    ("opencode", [0xFA, 0xB2, 0x83]),
-    // pi: the coral of its logo.
-    ("pi", [0xF0, 0x90, 0x82]),
-    // Gemini CLI: Gemini blue.
-    ("gemini", [0x47, 0x96, 0xE3]),
-    // Antigravity CLI: Antigravity blue.
-    ("agy", [0x53, 0x7F, 0xC4]),
-    // Amp: its orange.
-    ("amp", [0xF6, 0x83, 0x3B]),
-    // Crush: Charm's purple.
-    ("crush", [0x6B, 0x50, 0xFF]),
-    // Qwen Code: Qwen purple.
-    ("qwen", [0x61, 0x5C, 0xED]),
-    // Cursor's agent: Cursor's white.
-    ("cursor-agent", [0xF5, 0xF5, 0xF5]),
-];
-
 /// npm packages whose scripts run through node, named by the harness they are.
 const PACKAGES: &[(&str, &str)] = &[
     ("@anthropic-ai/claude-code", "claude"),
@@ -58,20 +34,14 @@ const PACKAGES: &[(&str, &str)] = &[
 /// Programs that run a script, where the script is what runs.
 const RUNNERS: &[&str] = &["node", "nodejs", "bun", "deno", "npx", "bunx", "python", "python3", "uv", "uvx"];
 
-/// Command names of the harnesses to look for: the known ones and those in `[harness.colors]`.
+/// Command names of the harnesses to look for: the known ones and those configured under `[harness]`.
 pub fn names(config: &HarnessConfig) -> Vec<String> {
-    let mut names: Vec<String> = KNOWN.iter().map(|(name, _)| (*name).to_owned()).collect();
-    names.extend(config.colors.keys().filter(|name| !names.contains(name)).cloned().collect::<Vec<_>>());
-    names
+    config.names()
 }
 
 /// The line color of the harness `name`: from `[harness.colors]`, else its brand color.
 pub fn color(name: &str, config: &HarnessConfig) -> Option<[u8; 3]> {
-    config
-        .colors
-        .get(name)
-        .map(|color| color.to_array())
-        .or_else(|| KNOWN.iter().find(|(known, _)| *known == name).map(|(_, color)| *color))
+    config.color(name)
 }
 
 /// A program name from an argument: the file name without leading dots and a
