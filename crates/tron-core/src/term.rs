@@ -600,6 +600,92 @@ impl Terminal {
         })
     }
 
+    /// All OSC 8 hyperlinks, detected URLs and `path:line[:col]` file references
+    /// whose start lies inside the current viewport, in reading order.
+    pub fn visible_links(&self) -> Vec<LinkMatch> {
+        let grid = self.grid();
+        let top = grid.viewport_line(0);
+        let bottom = top + grid.rows().saturating_sub(1) as i64;
+        let mut results = Vec::new();
+        let mut line = top;
+        while line <= bottom {
+            let Some(logical) = crate::text::LogicalLine::at(grid, line) else { break };
+            let mut occupied: Vec<(usize, usize)> = Vec::new();
+
+            // OSC 8 hyperlink runs.
+            let mut idx = 0;
+            while idx < logical.points.len() {
+                let p = logical.points[idx];
+                let link_id = grid
+                    .line(p.line)
+                    .and_then(|r| r.cells.get(p.col))
+                    .map_or(0, |c| self.extended.get(c.extended).link);
+                if let Some(target) = self.hyperlink(link_id) {
+                    let start_idx = idx;
+                    while idx + 1 < logical.points.len() {
+                        let next_p = logical.points[idx + 1];
+                        let next_id = grid
+                            .line(next_p.line)
+                            .and_then(|r| r.cells.get(next_p.col))
+                            .map_or(0, |c| self.extended.get(c.extended).link);
+                        if next_id != link_id {
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    let start = logical.points[start_idx];
+                    let end = logical.points[idx];
+                    if start.line >= top && start.line <= bottom {
+                        results.push(LinkMatch { uri: target.uri.clone(), start, end, id: Some(link_id), file: None });
+                        occupied.push((start_idx, idx));
+                    }
+                }
+                idx += 1;
+            }
+
+            let overlaps =
+                |occupied: &[(usize, usize)], a: usize, b: usize| occupied.iter().any(|&(oa, ob)| a <= ob && b >= oa);
+
+            for (first, last) in logical.all_urls() {
+                if overlaps(&occupied, first, last) {
+                    continue;
+                }
+                let start = logical.points[first];
+                if start.line >= top && start.line <= bottom {
+                    results.push(LinkMatch {
+                        uri: logical.text(first, last),
+                        start,
+                        end: logical.points[last],
+                        id: None,
+                        file: None,
+                    });
+                    occupied.push((first, last));
+                }
+            }
+
+            for (first, last, file) in logical.all_file_links() {
+                if overlaps(&occupied, first, last) {
+                    continue;
+                }
+                let start = logical.points[first];
+                if start.line >= top && start.line <= bottom {
+                    results.push(LinkMatch {
+                        uri: logical.text(first, last),
+                        start,
+                        end: logical.points[last],
+                        id: None,
+                        file: Some(file),
+                    });
+                    occupied.push((first, last));
+                }
+            }
+
+            line = logical.last + 1;
+        }
+        results.sort_by_key(|m| (m.start.line, m.start.col));
+        results
+    }
+
     /// Searches the screen and scrollback. See [`crate::text::search`].
     pub fn search(&self, query: &str, from: Option<Point>, backwards: bool) -> Option<crate::SearchMatch> {
         self.search_with(query, from, backwards, crate::SearchOptions::default()).ok().flatten()
@@ -3644,5 +3730,21 @@ mod tests {
         assert_eq!(snap.exit_marks.len(), 2);
         assert!(snap.exit_marks.iter().any(|&(_, code)| code == 0));
         assert!(snap.exit_marks.iter().any(|&(_, code)| code == 2));
+    }
+
+    #[test]
+    fn visible_links_finds_osc8_urls_and_files_in_order() {
+        let t = term(
+            80,
+            6,
+            b"\x1b]8;;https://osc8.example\x07Docs\x1b]8;;\x07 and https://plain.example/path\r\nsrc/main.rs:12:4\r\n",
+        );
+        let links = t.visible_links();
+        assert_eq!(links.len(), 3, "{links:?}");
+        assert_eq!(links[0].uri, "https://osc8.example");
+        assert!(links[0].id.is_some());
+        assert_eq!(links[1].uri, "https://plain.example/path");
+        assert_eq!(links[2].uri, "src/main.rs:12:4");
+        assert_eq!(links[2].file, Some(crate::FileLink { path: "src/main.rs".into(), line: 12, col: Some(4) }));
     }
 }

@@ -387,6 +387,13 @@ enum PreviewRequest {
 }
 
 #[derive(Default)]
+struct HintState {
+    hints: Vec<(String, LinkMatch)>,
+    prefix: String,
+    top_line: i64,
+}
+
+#[derive(Default)]
 struct SearchState {
     query: String,
     current: Option<SearchMatch>,
@@ -626,6 +633,7 @@ struct Session {
     bindings: Vec<Binding>,
     search: Option<SearchState>,
     palette: Option<panel::PaletteState>,
+    hints: Option<HintState>,
     /// Something only the `App` can do, asked for from the command palette.
     app_request: Option<AppRequest>,
     /// The newer release the update notice tells about, while it shows.
@@ -874,6 +882,7 @@ impl App {
             bindings: Vec::new(),
             search: None,
             palette: None,
+            hints: None,
             app_request: None,
             update_notice: None,
             notice_hover: None,
@@ -1488,6 +1497,13 @@ impl App {
                         match action {
                             Some(Action::CommandPalette) => session.close_palette(),
                             _ => session.palette_key(&event),
+                        }
+                        return;
+                    }
+                    if session.hints.is_some() {
+                        match action {
+                            Some(Action::LinkHints) => session.close_hints(),
+                            _ => session.hint_key(&event),
                         }
                         return;
                     }
@@ -2285,7 +2301,10 @@ impl Session {
         if changed && let Err(error) = self.pty.resize(window_size(cols, rows, self.fonts.metrics())) {
             log::warn!("failed to resize pty: {error}");
         }
-        // The Find box, command palette, update notice, debug label and secure indicator sit at the right edge.
+        // The Find box, command palette, update notice, hints, debug label and secure indicator sit at the right edge.
+        if changed && self.hints.is_some() {
+            self.close_hints();
+        }
         if changed
             && (cfg!(debug_assertions)
                 || self.password_prompt
@@ -2359,12 +2378,15 @@ impl Session {
             }
             Action::Search => {
                 self.palette = None;
+                self.hints = None;
                 self.search = Some(SearchState::default());
                 self.update_overlays();
                 self.window.request_redraw();
             }
+            Action::LinkHints => self.open_hints(),
             Action::CommandPalette => {
                 self.search = None;
+                self.hints = None;
                 self.renderer.set_search_highlights(Vec::new());
                 self.palette = Some(panel::PaletteState::default());
                 self.update_overlays();
@@ -2407,6 +2429,80 @@ impl Session {
                 self.window.request_redraw();
             }
             Action::ReloadConfig | Action::None => {}
+        }
+    }
+
+    fn open_hints(&mut self) {
+        self.palette = None;
+        self.search = None;
+        self.renderer.set_search_highlights(Vec::new());
+        let (candidates, top_line) = {
+            let term = self.shared.term.lock();
+            (term.visible_links(), term.grid().viewport_line(0))
+        };
+        let links: Vec<LinkMatch> = candidates
+            .into_iter()
+            .filter(|link| link.file.as_ref().is_none_or(|file| self.resolve_file_link(file).is_some()))
+            .collect();
+        if links.is_empty() {
+            self.hints = None;
+            self.update_overlays();
+            self.window.request_redraw();
+            return;
+        }
+        let labels = panel::hint_labels(links.len());
+        let hints = labels.into_iter().zip(links).collect();
+        self.hints = Some(HintState { hints, prefix: String::new(), top_line });
+        self.update_overlays();
+        self.window.request_redraw();
+    }
+
+    fn close_hints(&mut self) {
+        self.hints = None;
+        self.update_overlays();
+        self.window.request_redraw();
+    }
+
+    fn hint_key(&mut self, event: &KeyEvent) {
+        let Some(state) = &mut self.hints else { return };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_hints();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                state.prefix.pop();
+                self.update_overlays();
+                self.window.request_redraw();
+            }
+            Key::Character(ch) => {
+                let copy = self.modifiers.shift_key() || ch.chars().any(char::is_uppercase);
+                let lower = ch.to_lowercase();
+                if lower.chars().count() != 1 || !lower.chars().all(|c| c.is_ascii_lowercase()) {
+                    return;
+                }
+                let next = format!("{}{lower}", state.prefix);
+                if let Some((_, link)) = state.hints.iter().find(|(label, _)| label == &next).cloned() {
+                    self.hints = None;
+                    self.update_overlays();
+                    self.window.request_redraw();
+                    if copy {
+                        self.clipboard.store(false, link.uri);
+                    } else if let Some(file) = link.file {
+                        self.open_file_link(&file);
+                    } else {
+                        self.open_link(&link.uri);
+                    }
+                    return;
+                }
+                if state.hints.iter().any(|(label, _)| label.starts_with(&next)) {
+                    state.prefix = next;
+                    self.update_overlays();
+                    self.window.request_redraw();
+                } else {
+                    self.close_hints();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2690,6 +2786,9 @@ impl Session {
         if let Some(state) = &self.palette {
             overlays.extend(panel::palette_overlays(state, &self.bindings, cols, rows, &palette));
         }
+        if let Some(hints) = &self.hints {
+            overlays.extend(panel::hint_overlays(&hints.hints, &hints.prefix, cols, rows, hints.top_line, &palette));
+        }
         const SHOWN_ERRORS: usize = 4;
         for (row, error) in self.config_errors.iter().take(SHOWN_ERRORS).enumerate() {
             let first_line = error.lines().next().unwrap_or_default();
@@ -2966,8 +3065,21 @@ impl Session {
             self.clipboard_requests.push_back(ClipboardTarget::Paste);
             return;
         }
-        if let Some(text) = self.clipboard.load(primary) {
-            self.paste(&text);
+        match self.clipboard.load(primary) {
+            Some(text) if !text.is_empty() => self.paste(&text),
+            _ if !primary => self.try_paste_image(),
+            _ => {}
+        }
+    }
+
+    fn try_paste_image(&mut self) {
+        let Some(png) = self.clipboard.load_image_png() else { return };
+        match save_temp_png(&png) {
+            Ok(path) => {
+                let quoted = shell_quote(&path.to_string_lossy());
+                self.paste(&quoted);
+            }
+            Err(error) => log::warn!("failed to save pasted clipboard image: {error}"),
         }
     }
 
@@ -2998,11 +3110,10 @@ impl Session {
 
     fn finish_clipboard_read(&mut self, target: ClipboardTarget, text: Option<String>) {
         match target {
-            ClipboardTarget::Paste => {
-                if let Some(text) = text {
-                    self.paste(&text);
-                }
-            }
+            ClipboardTarget::Paste => match text {
+                Some(text) if !text.is_empty() => self.paste(&text),
+                _ => self.try_paste_image(),
+            },
             ClipboardTarget::Osc52(terminator) if self.settings.osc52 == Osc52::CopyPaste => {
                 let reply = {
                     let mut term = self.shared.term.lock();
@@ -3421,6 +3532,9 @@ impl Session {
     /// Wheel input: reports to the application, sends arrows on the alternate
     /// screen, or scrolls history.
     fn scroll(&mut self, lines: f32) {
+        if self.hints.is_some() {
+            self.close_hints();
+        }
         let over_palette = self.palette_hit().is_some_and(|hit| hit != panel::PaletteHit::Outside);
         let term = self.shared.term.lock();
         let modes = term.modes();
@@ -4282,6 +4396,18 @@ fn file_uri_path(uri: &str) -> Option<String> {
 }
 
 /// Quotes `text` for POSIX shells: single quotes, with `'` written as `'\''`.
+fn save_temp_png(bytes: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("tron-paste-{stamp}-{seq}.png"));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    file.write_all(bytes)?;
+    Ok(path)
+}
+
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -5090,6 +5216,19 @@ mod tests {
         assert_eq!(shell_quote("/tmp/a b.txt"), "'/tmp/a b.txt'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn save_temp_png_writes_private_unique_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let payload = b"\x89PNG\r\n\x1a\nfake";
+        let first = save_temp_png(payload).unwrap();
+        let second = save_temp_png(payload).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), payload);
+        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
     }
 
     #[test]

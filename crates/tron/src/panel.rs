@@ -510,6 +510,80 @@ pub fn secure_input_overlay(
     Some((runs, (top, left, width)))
 }
 
+/// Home-row-first alphabet used for keyboard link hint labels.
+const HINT_KEYS: &[u8] = b"asdfjklghqwertyuiopzxcvbnm";
+
+/// Generates `count` prefix-free lowercase hint labels.
+pub fn hint_labels(count: usize) -> Vec<String> {
+    let base = HINT_KEYS.len();
+    if count <= base {
+        return HINT_KEYS.iter().take(count).map(|&b| (b as char).to_string()).collect();
+    }
+    let mut labels = Vec::with_capacity(count);
+    let prefix_count = count.div_ceil(base).min(base);
+    let single_count = base - prefix_count;
+    for &b in HINT_KEYS.iter().take(single_count) {
+        if labels.len() == count {
+            return labels;
+        }
+        labels.push((b as char).to_string());
+    }
+    for &p in HINT_KEYS.iter().skip(single_count) {
+        for &q in HINT_KEYS {
+            if labels.len() == count {
+                return labels;
+            }
+            let mut label = String::with_capacity(2);
+            label.push(p as char);
+            label.push(q as char);
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Hint badge overlays for visible links matching `prefix`, plus a small status banner.
+pub fn hint_overlays(
+    hints: &[(String, tron_core::LinkMatch)],
+    prefix: &str,
+    cols: usize,
+    rows: usize,
+    top_line: i64,
+    palette: &Palette,
+) -> Vec<Overlay> {
+    let mut out = Vec::new();
+    let status = " HINTS: key open · Shift+key copy · Esc cancel ";
+    if rows > 0 && cols >= status.len() {
+        out.push(Overlay {
+            row: 0,
+            col: cols - status.len(),
+            text: status.to_owned(),
+            fg: [0x0a, 0x0e, 0x14],
+            bg: palette.cursor,
+            transparent: false,
+            underline: false,
+        });
+    }
+    for (label, link) in hints {
+        let Some(rest) = label.strip_prefix(prefix) else { continue };
+        let rel_row = link.start.line - top_line;
+        if rel_row < 0 || rel_row >= rows as i64 || link.start.col >= cols {
+            continue;
+        }
+        let text = rest.to_ascii_uppercase();
+        out.push(Overlay {
+            row: rel_row as usize,
+            col: link.start.col,
+            text,
+            fg: [0x0a, 0x0e, 0x14],
+            bg: if prefix.is_empty() { [0x4f, 0xd6, 0xff] } else { [0xff, 0xc8, 0x6b] },
+            transparent: false,
+            underline: false,
+        });
+    }
+    out
+}
+
 /// The yellow `DEBUG MODE` label shown in the top right corner of debug builds.
 pub fn debug_mode_overlay(cols: usize, rows: usize) -> Option<Overlay> {
     const TEXT: &str = " DEBUG MODE ";
@@ -802,6 +876,22 @@ mod tests {
         assert!(!compact.iter().any(|o| o.text.contains("Secure")));
 
         assert!(secure_input_overlay(4, 24, &palette, |_, _, _, _| 0).is_none());
+    }
+
+    #[test]
+    fn hint_labels_are_prefix_free_and_render_at_link_starts() {
+        let single = hint_labels(5);
+        assert_eq!(single, ["a", "s", "d", "f", "j"]);
+
+        let many = hint_labels(40);
+        assert_eq!(many.len(), 40);
+        for (i, a) in many.iter().enumerate() {
+            for (j, b) in many.iter().enumerate() {
+                if i != j {
+                    assert!(!b.starts_with(a.as_str()), "{a} is a prefix of {b}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -188,7 +188,7 @@ pub fn install(proxy: EventLoopProxy, bindings: &[Binding]) {
     let menu = builder.submenu(&bar, "Edit");
     builder.items(&menu, &[Item::Copy, Item::Paste, Item::PasteSelection]);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    builder.item(&menu, Item::Find);
+    builder.items(&menu, &[Item::Find, Item::LinkHints]);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     builder.items(&menu, &[Item::SelectCommandOutput, Item::CopyCommandOutput, Item::ClearScrollback]);
 

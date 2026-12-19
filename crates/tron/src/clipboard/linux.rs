@@ -58,6 +58,25 @@ impl Clipboard {
         result.map_err(|error| log::debug!("clipboard read failed: {error}")).ok()
     }
 
+    /// Reads a PNG image from the clipboard using `wl-paste` (Wayland) or `xclip` (X11).
+    pub fn load_image_png(&self) -> Option<Vec<u8>> {
+        use std::process::{Command, Stdio};
+        let mut command = match self.inner.as_ref()? {
+            Backend::Wayland(_) => {
+                let mut cmd = Command::new("wl-paste");
+                cmd.args(["--no-newline", "--type", "image/png"]);
+                cmd
+            }
+            Backend::X11(_) => {
+                let mut cmd = Command::new("xclip");
+                cmd.args(["-selection", "clipboard", "-t", "image/png", "-o"]);
+                cmd
+            }
+        };
+        let output = command.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if output.status.success() && output.stdout.starts_with(b"\x89PNG") { Some(output.stdout) } else { None }
+    }
+
     pub fn store(&self, primary: bool, text: String) {
         match &self.inner {
             Some(Backend::Wayland(clipboard)) => {

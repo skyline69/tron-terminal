@@ -61,10 +61,10 @@ impl LogicalLine {
         }
     }
 
-    /// A URL covering `point`, as (first, last) inclusive character indices.
-    pub fn url_at(&self, point: Point) -> Option<(usize, usize)> {
-        let target = self.index_of(point)?;
+    /// All URLs in this logical line, as `(first, last)` inclusive character indices.
+    pub fn all_urls(&self) -> Vec<(usize, usize)> {
         let lower: Vec<char> = self.chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let mut urls = Vec::new();
         let mut start = 0;
         while start < lower.len() {
             let Some(scheme) = URL_SCHEMES.iter().find(|s| starts_with(&lower[start..], s)) else {
@@ -78,36 +78,49 @@ impl LogicalLine {
             }
             let end = trim_url_end(&self.chars[start..end]) + start;
             if boundary && end > start + scheme.len() {
-                if (start..end).contains(&target) {
-                    return Some((start, end - 1));
-                }
+                urls.push((start, end - 1));
                 start = end;
             } else {
                 start += 1;
             }
         }
-        None
+        urls
     }
 
-    /// Finds a `path:line[:col]` file reference covering `point`, as
+    /// A URL covering `point`, as (first, last) inclusive character indices.
+    pub fn url_at(&self, point: Point) -> Option<(usize, usize)> {
+        let target = self.index_of(point)?;
+        self.all_urls().into_iter().find(|&(first, last)| (first..=last).contains(&target))
+    }
+
+    /// All `path:line[:col]` file references in this logical line, as
     /// `(first, last, link)` with inclusive character indices.
-    pub fn file_link_at(&self, point: Point) -> Option<(usize, usize, FileLink)> {
-        let idx = self.index_of(point)?;
+    pub fn all_file_links(&self) -> Vec<(usize, usize, FileLink)> {
         let is_token = |c: char| is_file_path_char(c) || c == ':';
-        if !is_token(*self.chars.get(idx)?) {
-            return None;
+        let mut links = Vec::new();
+        let mut pos = 0;
+        while pos < self.chars.len() {
+            if !is_token(self.chars[pos]) {
+                pos += 1;
+                continue;
+            }
+            let token_start = pos;
+            while pos + 1 < self.chars.len() && is_token(self.chars[pos + 1]) {
+                pos += 1;
+            }
+            let token_end = pos;
+            self.collect_file_links_in_token(token_start, token_end, &mut links);
+            pos += 1;
         }
+        links
+    }
 
-        let mut token_start = idx;
-        while token_start > 0 && is_token(self.chars[token_start - 1]) {
-            token_start -= 1;
-        }
-        let mut token_end = idx;
-        while token_end + 1 < self.chars.len() && is_token(self.chars[token_end + 1]) {
-            token_end += 1;
-        }
-
-        // Split the token on `:` into `(start, end_exclusive)` ranges in `self.chars`.
+    fn collect_file_links_in_token(
+        &self,
+        token_start: usize,
+        token_end: usize,
+        out: &mut Vec<(usize, usize, FileLink)>,
+    ) {
         let mut segments = Vec::new();
         let mut seg_start = token_start;
         for (offset, &ch) in self.chars[token_start..=token_end].iter().enumerate() {
@@ -119,40 +132,45 @@ impl LogicalLine {
         }
         segments.push((seg_start, token_end + 1));
 
-        for i in 0..segments.len().saturating_sub(1) {
+        let mut i = 0;
+        while i + 1 < segments.len() {
             let (p_start, p_end) = segments[i];
-            if p_start >= p_end {
-                continue;
-            }
-            // Skip URL authority segments such as `https://example.com:8080`.
-            if i > 0 && self.chars[p_start..p_end].starts_with(&['/', '/']) {
+            if p_start >= p_end || (i > 0 && self.chars[p_start..p_end].starts_with(&['/', '/'])) {
+                i += 1;
                 continue;
             }
             let path: String = self.chars[p_start..p_end].iter().collect();
             if !looks_like_file_path(&path) {
+                i += 1;
                 continue;
             }
             let (l_start, l_end) = segments[i + 1];
             let line_is_last = i + 1 == segments.len() - 1;
             let Some((line, line_len)) = parse_positive_u32(&self.chars[l_start..l_end], line_is_last) else {
+                i += 1;
                 continue;
             };
-            let (col, last) = if line_len == l_end - l_start && i + 2 < segments.len() {
+            let (col, last, next_i) = if line_len == l_end - l_start && i + 2 < segments.len() {
                 let (c_start, c_end) = segments[i + 2];
                 let col_is_last = i + 2 == segments.len() - 1;
                 if let Some((col_num, col_len)) = parse_positive_u32(&self.chars[c_start..c_end], col_is_last) {
-                    (Some(col_num), c_start + col_len - 1)
+                    (Some(col_num), c_start + col_len - 1, i + 3)
                 } else {
-                    (None, l_start + line_len - 1)
+                    (None, l_start + line_len - 1, i + 2)
                 }
             } else {
-                (None, l_start + line_len - 1)
+                (None, l_start + line_len - 1, i + 2)
             };
-            if (p_start..=last).contains(&idx) {
-                return Some((p_start, last, FileLink { path, line, col }));
-            }
+            out.push((p_start, last, FileLink { path, line, col }));
+            i = next_i;
         }
-        None
+    }
+
+    /// Finds a `path:line[:col]` file reference covering `point`, as
+    /// `(first, last, link)` with inclusive character indices.
+    pub fn file_link_at(&self, point: Point) -> Option<(usize, usize, FileLink)> {
+        let idx = self.index_of(point)?;
+        self.all_file_links().into_iter().find(|(first, last, _)| (*first..=*last).contains(&idx))
     }
 
     pub fn text(&self, first: usize, last: usize) -> String {

@@ -38,6 +38,7 @@ pub enum Item {
     Paste,
     PasteSelection,
     Find,
+    LinkHints,
     CommandPalette,
     SelectCommandOutput,
     CopyCommandOutput,
@@ -57,13 +58,14 @@ pub enum Item {
 
 impl Item {
     /// Every item, in declaration order, so that `ALL[i]` has the tag `i + 1`.
-    pub const ALL: [Item; 21] = [
+    pub const ALL: [Item; 22] = [
         Item::Settings,
         Item::NewWindow,
         Item::Copy,
         Item::Paste,
         Item::PasteSelection,
         Item::Find,
+        Item::LinkHints,
         Item::CommandPalette,
         Item::SelectCommandOutput,
         Item::CopyCommandOutput,
@@ -100,6 +102,7 @@ impl Item {
             Item::Paste => "Paste",
             Item::PasteSelection => "Paste Selection",
             Item::Find => "Find…",
+            Item::LinkHints => "Link Hints",
             Item::CommandPalette => "Command Palette…",
             Item::SelectCommandOutput => "Select Command Output",
             Item::CopyCommandOutput => "Copy Command Output",
@@ -128,6 +131,7 @@ impl Item {
             Item::Paste => Action::Paste,
             Item::PasteSelection => Action::PasteSelection,
             Item::Find => Action::Search,
+            Item::LinkHints => Action::LinkHints,
             Item::CommandPalette => Action::CommandPalette,
             Item::SelectCommandOutput => Action::SelectCommandOutput,
             Item::CopyCommandOutput => Action::CopyCommandOutput,

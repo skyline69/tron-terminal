@@ -31,6 +31,31 @@ impl Clipboard {
         result.map_err(|error| log::debug!("clipboard read failed: {error}")).ok()
     }
 
+    /// Reads an image from the general pasteboard as PNG bytes. Checks PNG first,
+    /// then converts TIFF (used by macOS screenshots) via `NSBitmapImageRep`.
+    pub fn load_image_png(&self) -> Option<Vec<u8>> {
+        use objc2_app_kit::{
+            NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
+        };
+        use objc2_foundation::NSDictionary;
+
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // SAFETY: accessing AppKit pasteboard constants on the main thread.
+        if let Some(data) = unsafe { pasteboard.dataForType(NSPasteboardTypePNG) } {
+            let bytes = data.to_vec();
+            if bytes.starts_with(b"\x89PNG") {
+                return Some(bytes);
+            }
+        }
+        let tiff = unsafe { pasteboard.dataForType(NSPasteboardTypeTIFF) }?;
+        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let properties = NSDictionary::new();
+        // SAFETY: empty properties dictionary is valid for PNG encoding.
+        let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) }?;
+        let bytes = png.to_vec();
+        bytes.starts_with(b"\x89PNG").then_some(bytes)
+    }
+
     pub fn store(&self, primary: bool, text: String) {
         if primary {
             *self.selection.borrow_mut() = text;

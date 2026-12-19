@@ -476,6 +476,7 @@ const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("shift+home", "scroll_to_top"),
     ("shift+end", "scroll_to_bottom"),
     ("ctrl+shift+f", "search"),
+    ("ctrl+shift+o", "link_hints"),
     ("ctrl+shift+p", "command_palette"),
     ("ctrl+shift+z", "scroll_to_previous_prompt"),
     ("ctrl+shift+x", "scroll_to_next_prompt"),
@@ -508,6 +509,7 @@ const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("super+end", "scroll_to_bottom"),
     ("super+k", "clear_scrollback"),
     ("super+f", "search"),
+    ("super+shift+o", "link_hints"),
     ("super+shift+p", "command_palette"),
     ("super+up", "scroll_to_previous_prompt"),
     ("super+down", "scroll_to_next_prompt"),
@@ -653,6 +655,7 @@ pub enum Action {
     Search,
     /// Opens the command palette, which lists every command to type and run.
     CommandPalette,
+    LinkHints,
     NewWindow,
     ReloadConfig,
     /// Opens the inspector window, or closes it when it is open.
@@ -692,6 +695,7 @@ impl Action {
             "select_command_output" => Self::SelectCommandOutput,
             "copy_command_output" => Self::CopyCommandOutput,
             "search" => Self::Search,
+            "link_hints" => Self::LinkHints,
             "command_palette" => Self::CommandPalette,
             "new_window" => Self::NewWindow,
             "reload_config" => Self::ReloadConfig,
