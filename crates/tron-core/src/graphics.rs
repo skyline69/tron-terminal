@@ -27,7 +27,7 @@ pub(crate) const BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 const MAX_TRANSFER: usize = 400 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 10_000;
-const DEFAULT_QUOTA: usize = 320 * 1024 * 1024;
+const DEFAULT_QUOTA: usize = 1024 * 1024 * 1024;
 /// Frame gap used when an application does not give one.
 const DEFAULT_GAP_MS: u32 = 40;
 /// Most frames kept from an animated GIF.
@@ -58,6 +58,8 @@ enum AnimationState {
 #[derive(Clone)]
 pub struct Image {
     pub id: u32,
+    /// Optional Kitty image number (`I=`), 0 when unset.
+    pub number: u32,
     pub width: u32,
     pub height: u32,
     /// Pixels of the frame currently shown.
@@ -147,7 +149,8 @@ pub fn placeholder_cell(
         ColorKind::Default => 0,
     };
     let low = color_id(cell.fg);
-    let continues = previous.filter(|p| p.image_id & 0x00ff_ffff == low);
+    let placement_id = color_id(underline_color);
+    let continues = previous.filter(|p| p.image_id & 0x00ff_ffff == low && p.placement_id == placement_id);
     let image_id = match (msb, continues) {
         (Some(msb), _) => low | msb << 24,
         (None, Some(p)) => p.image_id,
@@ -160,7 +163,7 @@ pub fn placeholder_cell(
         (Some(r), None, _) => (r, 0),
         (None, _, _) => (0, 0),
     };
-    Some(PlaceholderCell { image_id, placement_id: color_id(underline_color), row, col })
+    Some(PlaceholderCell { image_id, placement_id, row, col })
 }
 
 /// Terminal state the protocol needs.
@@ -201,6 +204,7 @@ struct Control {
     size: usize,
     offset: usize,
     id: u32,
+    image_number: u32,
     placement: u32,
     compressed: bool,
     more: bool,
@@ -232,6 +236,7 @@ impl Default for Control {
             size: 0,
             offset: 0,
             id: 0,
+            image_number: 0,
             placement: 0,
             compressed: false,
             more: false,
@@ -275,6 +280,7 @@ impl Control {
                 b'S' => control.size = unsigned() as usize,
                 b'O' => control.offset = unsigned() as usize,
                 b'i' => control.id = unsigned(),
+                b'I' => control.image_number = unsigned(),
                 b'p' => control.placement = unsigned(),
                 b'm' => control.more = unsigned() == 1,
                 b'q' => control.quiet = unsigned(),
@@ -360,12 +366,17 @@ impl Graphics {
         };
         let control = Control::parse(keys);
 
-        // Continuation chunks carry only `m` and `q`. Anything else starts a new
-        // command and abandons an unfinished transfer.
-        let continuation = keys
+        // Continuation chunks carry `m`/`q` (and some clients repeat `i`/`I`/metadata).
+        let minimal_cont = keys
             .split(|&b| b == b',')
             .all(|pair| pair.is_empty() || pair.starts_with(b"m=") || pair.starts_with(b"q="));
-        if !continuation {
+        let repeated_cont = self.pending.as_ref().is_some_and(|(first, _)| {
+            control.action == first.action
+                && (control.id == 0 || control.id == first.id)
+                && (control.image_number == 0 || control.image_number == first.image_number)
+                && keys.split(|&b| b == b',').any(|p| p.starts_with(b"m="))
+        });
+        if !minimal_cont && !repeated_cont {
             self.pending = None;
         }
         if let Some((first, mut buffer)) = self.pending.take() {
@@ -388,7 +399,7 @@ impl Graphics {
         self.complete(control, data, ctx)
     }
 
-    fn complete(&mut self, control: Control, data: &[u8], ctx: &Context) -> Outcome {
+    fn complete(&mut self, mut control: Control, data: &[u8], ctx: &Context) -> Outcome {
         match control.action {
             b't' | b'T' | b'q' => {
                 let decoded = match self.load(&control, data) {
@@ -398,9 +409,20 @@ impl Graphics {
                 if control.action == b'q' {
                     return respond(&control, Ok(()));
                 }
-                let anonymous = control.id == 0;
-                let id = if anonymous { self.internal_id() } else { control.id };
-                self.store(id, decoded, anonymous);
+                if control.id != 0 && control.image_number != 0 {
+                    return respond(&control, Err("EINVAL:cannot specify both i and I".into()));
+                }
+                let anonymous = control.id == 0 && control.image_number == 0;
+                let id = if control.id != 0 {
+                    control.id
+                } else if control.image_number != 0 {
+                    let assigned = self.internal_id();
+                    control.id = assigned;
+                    assigned
+                } else {
+                    self.internal_id()
+                };
+                self.store(id, control.image_number, decoded, anonymous);
                 if control.action != b'T' {
                     return respond(&control, Ok(()));
                 }
@@ -409,10 +431,25 @@ impl Graphics {
                     Err(error) => respond(&control, Err(error)),
                 }
             }
-            b'p' => match self.place(control.id, &control, ctx) {
-                Ok(advance) => Outcome { cursor_advance: advance, ..respond(&control, Ok(())) },
-                Err(error) => respond(&control, Err(error)),
-            },
+            b'p' => {
+                let id = if control.id != 0 {
+                    control.id
+                } else if control.image_number != 0 {
+                    match self.latest_image_by_number(control.image_number) {
+                        Some(id) => {
+                            control.id = id;
+                            id
+                        }
+                        None => return respond(&control, Err("ENOENT:no such image".into())),
+                    }
+                } else {
+                    0
+                };
+                match self.place(id, &control, ctx) {
+                    Ok(advance) => Outcome { cursor_advance: advance, ..respond(&control, Ok(())) },
+                    Err(error) => respond(&control, Err(error)),
+                }
+            }
             b'c' => {
                 let result = self.compose(&control);
                 respond(&control, result)
@@ -494,11 +531,16 @@ impl Graphics {
         }
     }
 
-    fn store(&mut self, id: u32, decoded: Decoded, anonymous: bool) {
+    fn latest_image_by_number(&self, number: u32) -> Option<u32> {
+        self.images.values().filter(|i| i.number == number).max_by_key(|i| i.generation).map(|i| i.id)
+    }
+
+    fn store(&mut self, id: u32, number: u32, decoded: Decoded, anonymous: bool) {
         let generation = self.next_image_generation();
         let rgba: Arc<[u8]> = decoded.rgba.into();
         let image = Image {
             id,
+            number,
             width: decoded.width,
             height: decoded.height,
             rgba: rgba.clone(),
@@ -514,6 +556,10 @@ impl Graphics {
         self.memory += image.memory();
         if let Some(old) = self.images.insert(id, image) {
             self.memory -= old.memory();
+            // Per Kitty spec and tmux `image-kitty.c:1218`, re-uploading an
+            // existing image ID clears its previous placements.
+            self.placements.retain(|p| p.image_id != id);
+            self.remove_orphans();
         }
         self.enforce_quota(Some(id));
         self.generation += 1;
@@ -522,7 +568,7 @@ impl Graphics {
     /// Adds a decoded image (Sixel) at the cursor. Returns the cursor advance.
     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>, ctx: &Context) -> (u32, u32) {
         let id = self.internal_id();
-        self.store(id, Decoded { width, height, rgba, opaque: false }, true);
+        self.store(id, 0, Decoded { width, height, rgba, opaque: false }, true);
         let advance = self.place(id, &Control::default(), ctx).ok().flatten();
         if let Some(placement) = self.placements.last_mut().filter(|p| p.image_id == id) {
             placement.cell_bound = true;
@@ -565,7 +611,7 @@ impl Graphics {
         let id = self.internal_id();
         let mut frames = file.frames.into_iter();
         let (first, first_gap) = frames.next().ok_or("EINVAL:image has no frames")?;
-        self.store(id, Decoded { width: file.width, height: file.height, rgba: first, opaque: file.opaque }, true);
+        self.store(id, 0, Decoded { width: file.width, height: file.height, rgba: first, opaque: file.opaque }, true);
         if let Some(image) = self.images.get_mut(&id) {
             image.frames[0].gap_ms = first_gap;
             for (rgba, gap_ms) in frames {
@@ -622,8 +668,34 @@ impl Graphics {
         let height = if control.source[3] == 0 { image.height - y } else { control.source[3].min(image.height - y) };
         let cell_w = ctx.cell_width.max(1);
         let cell_h = ctx.cell_height.max(1);
-        let cols = if control.cols > 0 { control.cols } else { (width + control.offset_x).div_ceil(cell_w).max(1) };
-        let rows = if control.rows > 0 { control.rows } else { (height + control.offset_y).div_ceil(cell_h).max(1) };
+        let (cols, rows) = match (control.cols, control.rows) {
+            (c, r) if c > 0 && r > 0 => (c, r),
+            (c, 0) if c > 0 => {
+                // Single-axis `c=` scaling preserves aspect ratio (Kitty spec / tmux image-kitty.c:1444).
+                let scaled_w = u64::from(c) * u64::from(cell_w);
+                let scaled_h = if width > 0 {
+                    (u64::from(height) * scaled_w).div_ceil(u64::from(width))
+                } else {
+                    u64::from(height)
+                };
+                let r = (scaled_h + u64::from(control.offset_y)).div_ceil(u64::from(cell_h)).max(1) as u32;
+                (c, r)
+            }
+            (0, r) if r > 0 => {
+                let scaled_h = u64::from(r) * u64::from(cell_h);
+                let scaled_w = if height > 0 {
+                    (u64::from(width) * scaled_h).div_ceil(u64::from(height))
+                } else {
+                    u64::from(width)
+                };
+                let c = (scaled_w + u64::from(control.offset_x)).div_ceil(u64::from(cell_w)).max(1) as u32;
+                (c, r)
+            }
+            _ => (
+                (width + control.offset_x).div_ceil(cell_w).max(1),
+                (height + control.offset_y).div_ceil(cell_h).max(1),
+            ),
+        };
 
         let key = (id, control.placement);
         let parent = (control.parent_image != 0).then_some((control.parent_image, control.parent_placement));
@@ -950,16 +1022,64 @@ impl Graphics {
                 && (p.line..p.line + i64::from(p.rows)).contains(&line)
                 && (p.col..p.col + p.cols as usize).contains(&col)
         };
+        if control.delete.eq_ignore_ascii_case(&b'f') {
+            // `d=f`/`F`: delete extra animation frames from matching image.
+            let target_id = if control.id != 0 {
+                Some(control.id)
+            } else if control.image_number != 0 {
+                self.latest_image_by_number(control.image_number)
+            } else {
+                None
+            };
+            if let Some(id) = target_id
+                && let Some(image) = self.images.get_mut(&id)
+                && image.frames.len() > 1
+            {
+                let before = image.memory();
+                image.frames.truncate(1);
+                image.current = 0;
+                image.state = AnimationState::Stopped;
+                image.rgba = image.frames[0].rgba.clone();
+                self.image_generation += 1;
+                image.generation = self.image_generation;
+                self.memory = self.memory + image.memory() - before;
+                self.generation += 1;
+            }
+            return;
+        }
         let target: Box<dyn Fn(&Placement) -> bool> = match control.delete.to_ascii_lowercase() {
             b'a' => Box::new(on_screen),
             b'i' => Box::new(|p: &Placement| {
                 p.image_id == control.id && (control.placement == 0 || p.placement_id == control.placement)
             }),
+            b'n' => {
+                let matching_ids: Vec<u32> = self
+                    .images
+                    .values()
+                    .filter(|img| img.number == control.image_number && control.image_number != 0)
+                    .map(|img| img.id)
+                    .collect();
+                Box::new(move |p: &Placement| {
+                    matching_ids.contains(&p.image_id)
+                        && (control.placement == 0 || p.placement_id == control.placement)
+                })
+            }
+            b'r' => {
+                let min_id = control.source[0];
+                let max_id = control.source[1];
+                Box::new(move |p: &Placement| (min_id..=max_id).contains(&p.image_id))
+            }
             b'c' => Box::new(move |p: &Placement| covers(p, ctx.cursor_line, ctx.cursor_col)),
             b'p' => {
                 let line = ctx.screen_top + i64::from(control.source[1].saturating_sub(1));
                 let col = control.source[0].saturating_sub(1) as usize;
                 Box::new(move |p: &Placement| covers(p, line, col))
+            }
+            b'q' => {
+                let line = ctx.screen_top + i64::from(control.source[1].saturating_sub(1));
+                let col = control.source[0].saturating_sub(1) as usize;
+                let z = control.z;
+                Box::new(move |p: &Placement| covers(p, line, col) && p.z == z)
             }
             b'x' => {
                 let col = control.source[0].saturating_sub(1) as usize;
@@ -985,6 +1105,11 @@ impl Graphics {
         if free {
             if control.delete.eq_ignore_ascii_case(&b'i') {
                 affected.push(control.id);
+            } else if control.delete.eq_ignore_ascii_case(&b'n') && control.image_number != 0 {
+                affected.extend(self.images.values().filter(|i| i.number == control.image_number).map(|i| i.id));
+            } else if control.delete.eq_ignore_ascii_case(&b'r') {
+                let (lo, hi) = (control.source[0], control.source[1]);
+                affected.extend(self.images.keys().copied().filter(|id| (lo..=hi).contains(id)));
             }
             for id in affected {
                 if !self.placements.iter().any(|p| p.image_id == id) {
@@ -1032,10 +1157,83 @@ impl Graphics {
         }
     }
 
-    /// Removes cell bound placements that overlap the given lines and columns,
-    /// freeing their images.
-    pub fn erase_cells(&mut self, lines: std::ops::Range<i64>, cols: std::ops::Range<usize>, alt_screen: bool) {
-        let mut erased = Vec::new();
+    /// Moves and clips images inside a scroll region (`Iscrl` / `imagescroll`).
+    /// `delta` is negative for scroll-up and positive for scroll-down.
+    pub fn scroll_region(
+        &mut self,
+        top: i64,
+        bottom: i64,
+        cols: std::ops::Range<usize>,
+        delta: i64,
+        alt_screen: bool,
+    ) {
+        if self.placements.is_empty() || delta == 0 || top > bottom {
+            return;
+        }
+        let mut changed = false;
+        let mut removed_ids = Vec::new();
+        self.placements.retain_mut(|p| {
+            if p.virtual_placement || p.alt_screen != alt_screen {
+                return true;
+            }
+            let p_end = p.line + i64::from(p.rows);
+            let col_overlap = p.col < cols.end && p.col + p.cols as usize > cols.start;
+            // Only move placements anchored inside the scroll region.
+            if !col_overlap || p.line < top || p_end > bottom + 1 {
+                return true;
+            }
+            changed = true;
+            let new_top = p.line + delta;
+            let new_end = new_top + i64::from(p.rows);
+            let clip_top = top.max(new_top);
+            let clip_end = (bottom + 1).min(new_end);
+            if clip_top >= clip_end {
+                removed_ids.push(p.image_id);
+                return false;
+            }
+            let orig_rows = u64::from(p.rows.max(1));
+            let trimmed_top = (clip_top - new_top) as u64;
+            let kept_rows = (clip_end - clip_top) as u64;
+            if trimmed_top > 0 || kept_rows < orig_rows {
+                let src_y = u64::from(p.source[1]);
+                let src_h = u64::from(p.source[3]);
+                let new_sy = src_y + (src_h * trimmed_top) / orig_rows;
+                let new_sh = ((src_h * kept_rows) / orig_rows).max(1).min(src_y + src_h - new_sy);
+                p.source[1] = new_sy as u32;
+                p.source[3] = new_sh as u32;
+                if let Some([pw, ph]) = p.pixel_size {
+                    let new_ph = ((u64::from(ph) * kept_rows) / orig_rows).max(1) as u32;
+                    p.pixel_size = Some([pw, new_ph]);
+                }
+            }
+            p.line = clip_top;
+            p.rows = kept_rows as u32;
+            true
+        });
+        if changed {
+            for id in removed_ids {
+                if !self.placements.iter().any(|p| p.image_id == id) {
+                    self.remove_image(id);
+                }
+            }
+            self.remove_orphans();
+            self.generation += 1;
+        }
+    }
+
+    /// Erases cell-bound placements (Sixel / iTerm2) overlapping `lines` x `cols`.
+    /// Full overlap removes the placement and frees its image; partial overlap
+    /// masks out only the overwritten pixel rectangle so untouched Sixel pixels stay visible.
+    pub fn erase_cells(
+        &mut self,
+        lines: std::ops::Range<i64>,
+        cols: std::ops::Range<usize>,
+        alt_screen: bool,
+        cell_pixels: (u32, u32),
+    ) {
+        let mut fully_erased = Vec::new();
+        let mut partial_masks: Vec<(u32, [u32; 4])> = Vec::new();
+        let (cell_w, cell_h) = (cell_pixels.0.max(1), cell_pixels.1.max(1));
         self.placements.retain(|p| {
             let hit = p.cell_bound
                 && p.alt_screen == alt_screen
@@ -1043,15 +1241,64 @@ impl Graphics {
                 && p.line + i64::from(p.rows) > lines.start
                 && p.col < cols.end
                 && p.col + p.cols as usize > cols.start;
-            if hit {
-                erased.push(p.image_id);
+            if !hit {
+                return true;
             }
-            !hit
+            let full_cover = lines.start <= p.line
+                && lines.end >= p.line + i64::from(p.rows)
+                && cols.start <= p.col
+                && cols.end >= p.col + p.cols as usize;
+            if full_cover || p.pixel_size.is_some() {
+                fully_erased.push(p.image_id);
+                return false;
+            }
+            // Partial erase on a Sixel placement: compute pixel rectangle to clear.
+            let x0 = ((cols.start.saturating_sub(p.col)) as u32).saturating_mul(cell_w);
+            let x1 = ((cols.end.saturating_sub(p.col)).min(p.cols as usize) as u32).saturating_mul(cell_w);
+            let y0 = ((lines.start - p.line).max(0) as u32).saturating_mul(cell_h);
+            let y1 = (((lines.end - p.line).max(0) as u32).min(p.rows)).saturating_mul(cell_h);
+            partial_masks.push((p.image_id, [p.source[0] + x0, p.source[1] + y0, p.source[0] + x1, p.source[1] + y1]));
+            true
         });
-        if erased.is_empty() {
+        for (id, [rx0, ry0, rx1, ry1]) in partial_masks {
+            let mut now_empty = false;
+            if let Some(image) = self.images.get_mut(&id) {
+                let w = image.width;
+                let h = image.height;
+                let x0 = rx0.min(w);
+                let x1 = rx1.min(w);
+                let y0 = ry0.min(h);
+                let y1 = ry1.min(h);
+                if x0 < x1 && y0 < y1 {
+                    let mut rgba = image.rgba.to_vec();
+                    for y in y0..y1 {
+                        let start = ((y * w + x0) * 4) as usize;
+                        let end = ((y * w + x1) * 4) as usize;
+                        rgba[start..end].fill(0);
+                    }
+                    now_empty = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+                    if !now_empty {
+                        let arc: Arc<[u8]> = rgba.into();
+                        image.rgba = arc.clone();
+                        if let Some(frame) = image.frames.get_mut(image.current) {
+                            frame.rgba = arc;
+                        }
+                        image.opaque = false;
+                        self.image_generation += 1;
+                        image.generation = self.image_generation;
+                        self.generation += 1;
+                    }
+                }
+            }
+            if now_empty {
+                fully_erased.push(id);
+                self.placements.retain(|p| p.image_id != id);
+            }
+        }
+        if fully_erased.is_empty() {
             return;
         }
-        for id in erased {
+        for id in fully_erased {
             if !self.placements.iter().any(|p| p.image_id == id) {
                 self.remove_image(id);
             }
@@ -1291,10 +1538,13 @@ fn respond(control: &Control, result: Result<(), String>) -> Outcome {
         Ok(()) => "OK",
         Err(error) => error.as_str(),
     };
-    if control.id == 0 {
+    if control.id == 0 && control.image_number == 0 && control.action != b'q' {
         return Outcome::default();
     }
     let mut response = format!("\x1b_Gi={}", control.id);
+    if control.image_number != 0 {
+        response.push_str(&format!(",I={}", control.image_number));
+    }
     if control.placement != 0 {
         response.push_str(&format!(",p={}", control.placement));
     }

@@ -348,12 +348,23 @@ pub struct FontConfig {
     pub thicken: f32,
     /// Reorder rows with right-to-left text (Arabic, Hebrew) for display.
     pub bidi: bool,
+    /// Display width (`1` or `2`) for East Asian ambiguous-width characters (matches tmux `ambiguous-width`).
+    #[serde(deserialize_with = "deserialize_ambiguous_width")]
+    pub ambiguous_width: u8,
     /// Multiplier for cell width (0.5 to 2.0). `1.0` uses the font's natural advance.
     #[serde(deserialize_with = "deserialize_cell_width")]
     pub adjust_cell_width: f32,
     /// Multiplier for cell height (0.5 to 3.0). `1.0` uses the font's natural line height.
     #[serde(deserialize_with = "deserialize_cell_height")]
     pub adjust_cell_height: f32,
+}
+
+fn deserialize_ambiguous_width<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let value = u8::deserialize(deserializer)?;
+    if value != 1 && value != 2 {
+        return Err(serde::de::Error::custom("font.ambiguous_width must be 1 or 2"));
+    }
+    Ok(value)
 }
 
 fn deserialize_cell_width<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
@@ -406,6 +417,7 @@ impl Default for FontConfig {
             hinting: Hinting::Auto,
             thicken: 0.0,
             bidi: true,
+            ambiguous_width: 1,
             adjust_cell_width: 1.0,
             adjust_cell_height: 1.0,
         }
@@ -1130,7 +1142,7 @@ pub struct ImageConfig {
 
 impl Default for ImageConfig {
     fn default() -> Self {
-        Self { memory_limit: 320, file_transfer: true }
+        Self { memory_limit: 1024, file_transfer: true }
     }
 }
 

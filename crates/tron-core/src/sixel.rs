@@ -2,8 +2,10 @@
 
 use crate::parser::Params;
 
-/// Largest accepted image side in pixels.
-const MAX_SIZE: usize = 4096;
+/// Largest accepted image side in pixels (matches tmux `SIXEL_WIDTH_LIMIT`).
+const MAX_SIZE: usize = 10_000;
+/// Number of color registers (matches tmux `SIXEL_COLOUR_REGISTERS`).
+const COLOR_REGISTERS: usize = 1024;
 
 /// VT340 default palette, in percent.
 const VT340: [[u8; 3]; 16] = [
@@ -26,7 +28,7 @@ const VT340: [[u8; 3]; 16] = [
 ];
 
 pub struct SixelDecoder {
-    palette: [[u8; 3]; 256],
+    palette: Vec<[u8; 3]>,
     color: usize,
     x: usize,
     y: usize,
@@ -35,6 +37,7 @@ pub struct SixelDecoder {
     buffer: Vec<u8>,
     buffer_size: (usize, usize),
     transparent: bool,
+    last_was_newline: bool,
     command: Option<u8>,
     params: [u32; 5],
     param_count: usize,
@@ -44,9 +47,18 @@ pub struct SixelDecoder {
 
 impl SixelDecoder {
     pub fn new(params: &Params) -> Self {
-        let mut palette = [[0u8; 3]; 256];
-        for (slot, color) in palette.iter_mut().zip(VT340) {
-            *slot = color.map(percent);
+        Self::new_with_palette(params, None)
+    }
+
+    pub fn new_with_palette(params: &Params, shared_palette: Option<&[[u8; 3]]>) -> Self {
+        let mut palette = vec![[0u8; 3]; COLOR_REGISTERS];
+        if let Some(shared) = shared_palette {
+            let count = shared.len().min(COLOR_REGISTERS);
+            palette[..count].copy_from_slice(&shared[..count]);
+        } else {
+            for (slot, color) in palette.iter_mut().zip(VT340) {
+                *slot = color.map(percent);
+            }
         }
         Self {
             palette,
@@ -58,12 +70,23 @@ impl SixelDecoder {
             buffer: Vec::new(),
             buffer_size: (0, 0),
             transparent: params.raw(1) == Some(1),
+            last_was_newline: false,
             command: None,
             params: [0; 5],
             param_count: 0,
             number: None,
             repeat: 1,
         }
+    }
+
+    /// Current Sixel color registers, for sharing across images when mode 1070 is off.
+    pub fn palette(&self) -> &[[u8; 3]] {
+        &self.palette
+    }
+
+    /// True if the Sixel stream ended with a trailing `-` graphics newline.
+    pub fn ended_with_newline(&self) -> bool {
+        self.last_was_newline
     }
 
     pub fn put(&mut self, byte: u8) {
@@ -85,8 +108,12 @@ impl SixelDecoder {
                     b'-' => {
                         self.x = 0;
                         self.y += 6;
+                        self.last_was_newline = true;
                     }
-                    0x3f..=0x7e => self.paint(byte - 0x3f),
+                    0x3f..=0x7e => {
+                        self.last_was_newline = false;
+                        self.paint(byte - 0x3f);
+                    }
                     _ => {}
                 }
             }
@@ -114,7 +141,7 @@ impl SixelDecoder {
                 self.reserve(self.raster.0, self.raster.1);
             }
             b'#' if count >= 1 => {
-                let register = (p[0] % 256) as usize;
+                let register = (p[0] as usize) % COLOR_REGISTERS;
                 if count >= 5 {
                     self.palette[register] = match p[1] {
                         1 => hls_to_rgb(p[2], p[3], p[4]),
@@ -130,24 +157,30 @@ impl SixelDecoder {
 
     fn paint(&mut self, bits: u8) {
         let count = std::mem::replace(&mut self.repeat, 1);
-        if bits != 0 && self.x < MAX_SIZE && self.y < MAX_SIZE {
+        if self.x < MAX_SIZE && self.y < MAX_SIZE {
             let end_x = (self.x + count).min(MAX_SIZE);
             let end_y = (self.y + 6).min(MAX_SIZE);
-            self.reserve(end_x, end_y);
-            let [r, g, b] = self.palette[self.color];
-            let width = self.buffer_size.0;
-            for band in 0..6 {
-                if bits & (1 << band) == 0 || self.y + band >= MAX_SIZE {
-                    continue;
+            if bits != 0 {
+                self.reserve(end_x, end_y);
+                let [r, g, b] = self.palette[self.color];
+                let width = self.buffer_size.0;
+                for band in 0..6 {
+                    if bits & (1 << band) == 0 || self.y + band >= MAX_SIZE {
+                        continue;
+                    }
+                    let row = (self.y + band) * width;
+                    for x in self.x..end_x {
+                        let i = (row + x) * 4;
+                        self.buffer[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                    }
+                    self.painted.1 = self.painted.1.max(self.y + band + 1);
                 }
-                let row = (self.y + band) * width;
-                for x in self.x..end_x {
-                    let i = (row + x) * 4;
-                    self.buffer[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-                }
-                self.painted.1 = self.painted.1.max(self.y + band + 1);
+                self.painted.0 = self.painted.0.max(end_x);
+            } else if !self.transparent {
+                // Opaque Sixels without raster attributes still span empty `?` columns/bands.
+                self.painted.0 = self.painted.0.max(end_x);
+                self.painted.1 = self.painted.1.max(end_y);
             }
-            self.painted.0 = self.painted.0.max(end_x);
         }
         self.x += count;
     }
@@ -198,7 +231,7 @@ impl SixelDecoder {
 }
 
 fn percent(value: u8) -> u8 {
-    (u16::from(value.min(100)) * 255 / 100) as u8
+    ((u16::from(value.min(100)) * 255 + 50) / 100) as u8
 }
 
 /// DEC HLS: hue 0 is blue, 120 red, 240 green. Lightness and saturation in percent.
@@ -265,5 +298,17 @@ mod tests {
         assert_eq!(hls_to_rgb(120, 50, 100), [255, 0, 0]);
         assert_eq!(hls_to_rgb(0, 50, 100), [0, 0, 255]);
         assert_eq!(hls_to_rgb(240, 50, 100), [0, 255, 0]);
+    }
+
+    #[test]
+    fn supports_1024_registers_rounding_and_trailing_newline_flag() {
+        let mut decoder = SixelDecoder::new(&Params::default());
+        for &b in b"#300;2;50;0;0#300~-" {
+            decoder.put(b);
+        }
+        assert!(decoder.ended_with_newline());
+        let (w, h, rgba) = decoder.finish([0, 0, 0]).unwrap();
+        assert_eq!((w, h), (1, 6));
+        assert_eq!(&rgba[..4], &[128, 0, 0, 255]);
     }
 }

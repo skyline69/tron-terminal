@@ -3,6 +3,7 @@
 
 use foldhash::HashMap;
 use std::mem::size_of;
+use std::time::Instant;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -224,39 +225,64 @@ impl RowLayout {
     }
 }
 
+/// Box-drawing vertical separators that divide tmux split panes so BiDi
+/// reordering stays isolated inside each pane.
+#[inline]
+fn is_pane_separator(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '║' | '┆' | '┇' | '┊' | '┋' | '╎' | '╏' | '▏' | '▕')
+}
+
 /// Screen order of a row with right-to-left characters, by the Unicode
 /// bidirectional algorithm with a left-to-right paragraph: the screen column and
 /// direction of each column. `None` when the row has no right-to-left text.
+/// Segments separated by vertical box-drawing borders (such as tmux split
+/// panes) are reordered independently so RTL text never crosses pane borders.
 fn bidi_order(row: &Row, cols: usize) -> Option<(Vec<usize>, Vec<bool>)> {
     let cells = &row.cells[..cols];
     if !cells.iter().any(|cell| is_rtl_char(cell.ch)) {
         return None;
     }
-    let mut text = String::with_capacity(cols);
-    let mut units = Vec::with_capacity(cols);
-    for (x, cell) in cells.iter().enumerate() {
-        if cell.flags.contains(Flags::WIDE_SPACER) && x > 0 && cells[x - 1].flags.contains(Flags::WIDE) {
+    let mut visual: Vec<usize> = (0..cols).collect();
+    let mut rtl = vec![false; cols];
+    let mut seg_start = 0;
+    while seg_start < cols {
+        if is_pane_separator(cells[seg_start].ch) {
+            seg_start += 1;
             continue;
         }
-        text.push(if cell.ch == '\0' || cell.ch.is_control() { ' ' } else { cell.ch });
-        units.push((x, if cell.flags.contains(Flags::WIDE) { 2 } else { 1 }));
-    }
-    let info = unicode_bidi::BidiInfo::new(&text, Some(unicode_bidi::Level::ltr()));
-    let paragraph = info.paragraphs.first()?;
-    let levels = info.reordered_levels_per_char(paragraph, paragraph.range.clone());
-    if levels.len() != units.len() {
-        return None;
-    }
-    let mut visual = vec![0; cols];
-    let mut rtl = vec![false; cols];
-    let mut column = 0;
-    for index in unicode_bidi::BidiInfo::reorder_visual(&levels) {
-        let (x, width) = units[index];
-        for offset in 0..width.min(cols - x) {
-            visual[x + offset] = column + offset;
-            rtl[x + offset] = levels[index].is_rtl();
+        let mut seg_end = seg_start;
+        while seg_end < cols && !is_pane_separator(cells[seg_end].ch) {
+            seg_end += 1;
         }
-        column += width;
+        let seg = &cells[seg_start..seg_end];
+        if seg.iter().any(|cell| is_rtl_char(cell.ch)) {
+            let mut text = String::with_capacity(seg.len());
+            let mut units = Vec::with_capacity(seg.len());
+            for (rel_x, cell) in seg.iter().enumerate() {
+                let x = seg_start + rel_x;
+                if cell.flags.contains(Flags::WIDE_SPACER) && rel_x > 0 && seg[rel_x - 1].flags.contains(Flags::WIDE) {
+                    continue;
+                }
+                text.push(if cell.ch == '\0' || cell.ch.is_control() { ' ' } else { cell.ch });
+                units.push((x, if cell.flags.contains(Flags::WIDE) { 2 } else { 1 }));
+            }
+            let info = unicode_bidi::BidiInfo::new(&text, Some(unicode_bidi::Level::ltr()));
+            if let Some(paragraph) = info.paragraphs.first() {
+                let levels = info.reordered_levels_per_char(paragraph, paragraph.range.clone());
+                if levels.len() == units.len() {
+                    let mut column = seg_start;
+                    for index in unicode_bidi::BidiInfo::reorder_visual(&levels) {
+                        let (x, width) = units[index];
+                        for offset in 0..width.min(seg_end - x) {
+                            visual[x + offset] = column + offset;
+                            rtl[x + offset] = levels[index].is_rtl();
+                        }
+                        column += width;
+                    }
+                }
+            }
+        }
+        seg_start = seg_end;
     }
     Some((visual, rtl))
 }
@@ -347,6 +373,7 @@ struct ColorContext<'a> {
     theme: &'a Theme,
     reverse: bool,
     srgb: bool,
+    blink_off: bool,
     selection: Option<SelectionRange>,
     extended: &'a [Extended],
 }
@@ -390,7 +417,11 @@ impl ColorContext<'_> {
         if self.theme.minimum_contrast > 1.0 && !cell.flags.contains(Flags::HIDDEN) {
             fg = ensure_contrast(fg, bg, self.theme.minimum_contrast);
         }
-        (self.rgba(fg), show_background.then(|| self.rgba(bg)))
+        let mut fg_rgba = self.rgba(fg);
+        if cell.flags.contains(Flags::BLINK) && self.blink_off {
+            fg_rgba[3] *= 0.2;
+        }
+        (fg_rgba, show_background.then(|| self.rgba(bg)))
     }
 }
 
@@ -519,6 +550,11 @@ pub struct CellPipeline {
     selection: Option<SelectionRange>,
     palette_generation: u64,
     reverse: bool,
+    blink_epoch: Instant,
+    text_blink_off: bool,
+    has_blinking_cells: bool,
+    /// Per-row cache of whether any cell in that row carries `Flags::BLINK`.
+    row_blinks: Vec<bool>,
     cursor_rect: [f32; 4],
     cursor_hidden: bool,
     cursor_alpha: f32,
@@ -693,6 +729,10 @@ impl CellPipeline {
             selection: None,
             palette_generation: u64::MAX,
             reverse: false,
+            blink_epoch: Instant::now(),
+            text_blink_off: false,
+            has_blinking_cells: false,
+            row_blinks: Vec::new(),
             cursor_rect: [0.0; 4],
             cursor_hidden: false,
             cursor_alpha: 1.0,
@@ -812,6 +852,16 @@ impl CellPipeline {
 
     pub fn is_animating(&self) -> bool {
         self.cursor_anim.is_some() || self.jump_pulse.is_some()
+    }
+
+    /// Next instant SGR blink (`5`/`6`) toggles visibility, if any visible cell blinks.
+    pub fn next_blink_wake(&self, now: Instant) -> Option<Instant> {
+        if !self.has_blinking_cells {
+            return None;
+        }
+        const BLINK_MS: u128 = 530;
+        let phase = now.saturating_duration_since(self.blink_epoch).as_millis() / BLINK_MS;
+        Some(self.blink_epoch + std::time::Duration::from_millis(((phase + 1) * BLINK_MS) as u64))
     }
 
     pub fn set_link_highlight(&mut self, highlight: Option<LinkHighlight>) {
@@ -940,17 +990,66 @@ impl CellPipeline {
     }
 
     /// Moves row instances up with rows the snapshot says scrolled, so only the
-    /// rows that changed are built again.
+    /// rows that changed are built again. Handles both full-screen scrolls and
+    /// partial vertical `DECSTBM` scroll regions (such as tmux above its status bar).
     fn follow_shift(&mut self, snapshot: &Snapshot) {
-        let shift = snapshot.shift;
-        if shift == 0 || self.rows.len() != snapshot.rows() || self.full_rebuild {
+        if self.rows.len() != snapshot.rows() || self.full_rebuild {
             return;
         }
-        self.rows.rotate_left(shift);
-        self.ring = (self.ring + shift) % self.rows.len();
-        // The row the cursor was drawn in moved too, or left the screen.
-        self.last_cursor = self.last_cursor.and_then(|(row, col)| Some((row.checked_sub(shift)?, col)));
-        self.cursor_snap_scroll = true;
+        let shift = snapshot.shift;
+        if shift > 0 {
+            self.rows.rotate_left(shift);
+            if self.row_blinks.len() == self.rows.len() {
+                self.row_blinks.rotate_left(shift);
+            }
+            self.ring = (self.ring + shift) % self.rows.len();
+            // The row the cursor was drawn in moved too, or left the screen.
+            self.last_cursor = self.last_cursor.and_then(|(row, col)| Some((row.checked_sub(shift)?, col)));
+            self.cursor_snap_scroll = true;
+            return;
+        }
+        if let Some((top, bottom, delta)) = snapshot.region_shift
+            && delta != 0
+            && top < bottom
+            && bottom < self.rows.len()
+        {
+            let rshift = delta.unsigned_abs();
+            if rshift >= bottom + 1 - top {
+                return;
+            }
+            if delta > 0 {
+                self.rows[top..=bottom].rotate_left(rshift);
+                if self.row_blinks.len() == self.rows.len() {
+                    self.row_blinks[top..=bottom].rotate_left(rshift);
+                }
+            } else {
+                self.rows[top..=bottom].rotate_right(rshift);
+                if self.row_blinks.len() == self.rows.len() {
+                    self.row_blinks[top..=bottom].rotate_right(rshift);
+                }
+            }
+            // Existing row instances moved to new screen rows without re-shaping;
+            // mark their GPU slots dirty so they upload at their new positions.
+            let dirty_len = self.dirty.len();
+            for y in top..=bottom {
+                let slot = self.slot(y);
+                if slot < dirty_len {
+                    self.dirty[slot] = true;
+                }
+            }
+            self.last_cursor = self.last_cursor.and_then(|(row, col)| {
+                if (top..=bottom).contains(&row) {
+                    if delta > 0 {
+                        row.checked_sub(rshift).filter(|&r| r >= top).map(|r| (r, col))
+                    } else {
+                        row.checked_add(rshift).filter(|&r| r <= bottom).map(|r| (r, col))
+                    }
+                } else {
+                    Some((row, col))
+                }
+            });
+            self.cursor_snap_scroll = true;
+        }
     }
 
     fn grow_atlas(&mut self, device: &wgpu::Device, format: GlyphFormat) {
@@ -982,8 +1081,12 @@ impl CellPipeline {
         let rows = snapshot.rows();
         if self.rows.len() != rows {
             self.rows.resize_with(rows, RowInstances::default);
+            self.row_blinks.resize(rows, false);
             self.ring = 0;
             self.full_rebuild = true;
+        }
+        if self.row_blinks.len() != rows {
+            self.row_blinks.resize(rows, false);
         }
         self.dirty.resize(rows + 1, false);
         if snapshot.palette_generation != self.palette_generation {
@@ -1006,15 +1109,21 @@ impl CellPipeline {
         let moved = cursor_cell != self.last_cursor;
         let (old_row, new_row) = (self.last_cursor.map(|c| c.0), cursor_cell.map(|c| c.0));
 
+        let blink_off = (self.blink_epoch.elapsed().as_millis() / 530) % 2 == 1;
+        let blink_toggled = blink_off != self.text_blink_off;
+        self.text_blink_off = blink_off;
+        let mut any_blink = false;
+
         let colors = ColorContext {
             palette: &snapshot.palette,
             theme,
             reverse,
             srgb,
+            blink_off,
             selection: snapshot.selection,
             extended: &snapshot.extended,
         };
-        if self.clear_row_cache || self.row_cache.len() > rows * 4 + 64 {
+        if self.clear_row_cache || self.row_cache.len() > rows * 16 + 256 {
             self.row_cache.clear();
             self.clear_row_cache = false;
         }
@@ -1027,18 +1136,28 @@ impl CellPipeline {
             && !scrolled_back
             && !self.was_scrolled_back
             && damaged * 2 <= rows
-            && snapshot.shift * 2 < rows;
+            && snapshot.shift * 2 < rows
+            && snapshot.region_shift.is_none_or(|(_, _, d)| d.unsigned_abs() * 2 < rows);
         self.was_scrolled_back = scrolled_back;
         for y in 0..rows {
+            let row = &snapshot.rows[y];
+            let row_blinks = if self.full_rebuild || snapshot.damaged[y] {
+                let blinks = row.cells.iter().any(|c| c.flags.contains(Flags::BLINK));
+                self.row_blinks[y] = blinks;
+                blinks
+            } else {
+                self.row_blinks[y]
+            };
+            any_blink |= row_blinks;
             let cursor_row = moved && (Some(y) == old_row || Some(y) == new_row);
-            if !(self.full_rebuild || snapshot.damaged[y] || cursor_row) {
+            if !(self.full_rebuild || snapshot.damaged[y] || cursor_row || (row_blinks && blink_toggled)) {
                 continue;
             }
-            let row = &snapshot.rows[y];
             let line = snapshot.line(y);
             let cursor_col = cursor_cell.filter(|c| c.0 == y).map(|c| c.1);
-            // Rows touched by a selection or link highlight depend on more than their cells.
-            let highlighted = snapshot.selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line))
+            // Rows touched by a selection, link highlight, or SGR blink depend on more than their cells.
+            let highlighted = row_blinks
+                || snapshot.selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line))
                 || self
                     .link_highlight
                     .as_ref()
@@ -1072,6 +1191,7 @@ impl CellPipeline {
             }
             self.spare = instances;
         }
+        self.has_blinking_cells = any_blink;
         self.full_rebuild = false;
         self.last_cursor = cursor_cell;
 
@@ -1838,12 +1958,13 @@ impl CellPipeline {
             self.cursor_snap,
             self.cursor_smooth_ms,
             self.cursor_snap_scroll,
-            self.cursor_was_hidden,
+            self.cursor_was_hidden || snapshot.cursor_hidden_in_frame,
             snapshot.prompt_drawing,
             self.last_prompt_line != snapshot.prompt_line,
             self.last_cursor_shape.is_some_and(|shape| shape != cursor.shape),
             damaged_rows,
             row_damaged,
+            snapshot.scroll_left,
             self.cursor_last_cell,
             (cursor.row, col),
         );
@@ -2160,6 +2281,7 @@ fn should_snap_cursor(
     shape_changed: bool,
     damaged_rows: usize,
     row_damaged: bool,
+    scroll_left: usize,
     prev_cell: Option<(usize, usize)>,
     cell: (usize, usize),
 ) -> bool {
@@ -2175,7 +2297,14 @@ fn should_snap_cursor(
         return true;
     }
     prev_cell.is_some_and(|(prev_row, prev_col)| {
-        (prev_row != cell.0 && cell.1 == 0) || (row_damaged && cell.1.abs_diff(prev_col) > 2)
+        let row_changed = prev_row != cell.0;
+        let col_delta = cell.1.abs_diff(prev_col);
+        let at_line_start = cell.1 == 0 || (scroll_left > 0 && cell.1 == scroll_left);
+        // Line wrap/newline to col 0 or left margin (`scroll_left` in right-hand tmux splits),
+        // diagonal pane-switch jump (row and col both jump), or burst rewrite on the cursor row.
+        (row_changed && at_line_start)
+            || (row_changed && col_delta > 2)
+            || (row_damaged && col_delta > 2)
     })
 }
 
@@ -2312,18 +2441,43 @@ mod tests {
     }
 
     #[test]
+    fn bidi_isolates_tmux_split_panes() {
+        // RTL in the left pane must not reorder across the vertical `│` divider.
+        let (visual, rtl) = bidi_order(&row("\u{5D0}\u{5D1}\u{5D2}\u{2502}abc"), 7).unwrap();
+        assert_eq!(visual, [2, 1, 0, 3, 4, 5, 6]);
+        assert_eq!(rtl, [true, true, true, false, false, false, false]);
+    }
+
+    #[test]
     fn cursor_snaps_on_tmux_scrolls_and_prompt_redraws() {
-        let glide = |damaged_rows, row_damaged, prev, next| {
-            should_snap_cursor(false, 70, false, false, false, false, false, damaged_rows, row_damaged, prev, next)
+        let glide = |damaged_rows, row_damaged, scroll_left, prev, next| {
+            should_snap_cursor(
+                false,
+                70,
+                false,
+                false,
+                false,
+                false,
+                false,
+                damaged_rows,
+                row_damaged,
+                scroll_left,
+                prev,
+                next,
+            )
         };
         // Normal typing (1 col) and pure cursor motion (no row damage) keep gliding.
-        assert!(!glide(1, true, Some((10, 5)), (10, 6)));
-        assert!(!glide(0, false, Some((10, 27)), (10, 0)));
-        assert!(!glide(0, false, Some((10, 5)), (11, 5)));
+        assert!(!glide(1, true, 0, Some((10, 5)), (10, 6)));
+        assert!(!glide(0, false, 0, Some((10, 27)), (10, 0)));
+        assert!(!glide(0, false, 0, Some((10, 5)), (11, 5)));
         // tmux DECSTBM scroll region (shift == 0, >= 3 damaged rows) snaps.
-        assert!(glide(3, true, Some((20, 27)), (20, 27)));
-        // Row change to col 0 or burst rewrite on the cursor row snaps.
-        assert!(glide(1, false, Some((10, 27)), (11, 0)));
-        assert!(glide(1, true, Some((10, 0)), (10, 27)));
+        assert!(glide(3, true, 0, Some((20, 27)), (20, 27)));
+        // Row change to col 0 or right-hand split left margin snaps.
+        assert!(glide(1, false, 0, Some((10, 27)), (11, 0)));
+        assert!(glide(1, false, 40, Some((10, 42)), (11, 40)));
+        // Diagonal tmux pane-switch jump snaps even with minimal row damage.
+        assert!(glide(1, false, 0, Some((10, 5)), (4, 50)));
+        // Burst rewrite on the cursor row snaps.
+        assert!(glide(1, true, 0, Some((10, 0)), (10, 27)));
     }
 }

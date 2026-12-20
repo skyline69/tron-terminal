@@ -22,6 +22,14 @@ pub struct Snapshot {
     /// Rows the viewport moved up by since the previous snapshot: what was row
     /// `y + shift` then is row `y` now. Rows that only moved are not damaged.
     pub shift: usize,
+    /// Partial full-width scroll region `(top, bottom, delta)` since the
+    /// previous snapshot (e.g. tmux's `DECSTBM` above its status bar).
+    /// Positive `delta` scrolls up; negative `delta` scrolls down.
+    pub region_shift: Option<(usize, usize, isize)>,
+    /// True if the cursor was hidden (`CSI ?25l`) at any point since the previous snapshot.
+    pub cursor_hidden_in_frame: bool,
+    /// Active left scroll margin (0 unless `DECSLRM` is set), for split-pane cursor snapping.
+    pub scroll_left: usize,
     pub cols: usize,
     /// Absolute line number of the top viewport row.
     pub top_line: i64,

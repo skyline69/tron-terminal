@@ -13,6 +13,7 @@ mod menu;
 mod mouse;
 mod panel;
 mod terminfo;
+mod tmux_control;
 mod update;
 
 use std::collections::{HashMap, VecDeque};
@@ -31,7 +32,9 @@ use winit::application::ApplicationHandler;
 use winit::cursor::CursorIcon;
 use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event::{
+    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{
@@ -59,6 +62,10 @@ use helpers::*;
 
 /// Delay before re-checking a frame held back by synchronized output.
 const SYNC_POLL: Duration = Duration::from_millis(8);
+/// Brief wait on a vsync frame for an in-flight `?2026h ... ?2026l` block to close.
+const SYNC_WAIT: Duration = Duration::from_millis(3);
+/// Maximum time the parser waits at a `?2026l` boundary for the UI to snapshot.
+const SYNC_HANDOFF_CAP: Duration = Duration::from_millis(4);
 /// Window to coalesce multi-chunk shell/tmux/ssh redraws without delaying 1-2 byte key echo.
 const PTY_COALESCE: Duration = Duration::from_millis(3);
 const PTY_COALESCE_CAP: Duration = Duration::from_millis(8);
@@ -210,6 +217,56 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// State shared between the UI thread and the pty reader and parser threads.
+/// Coordinates a tear-free snapshot boundary when the UI needs a frame while
+/// the PTY parser is inside a continuous `?2026h ... ?2026l` stream (such as
+/// rapid tmux copy-mode scrolling).
+#[derive(Default)]
+struct SyncHandoff {
+    want_boundary: AtomicBool,
+    state: Mutex<SyncHandoffState>,
+    boundary_ready: Condvar,
+    snapshot_done: Condvar,
+}
+
+#[derive(Default)]
+struct SyncHandoffState {
+    paused: bool,
+    ui_waiting: bool,
+}
+
+impl SyncHandoff {
+    fn begin_wait(&self) {
+        let mut state = self.state.lock();
+        state.ui_waiting = true;
+        self.want_boundary.store(true, Ordering::Release);
+    }
+
+    fn wait_for_boundary(&self, timeout: Duration) {
+        let mut state = self.state.lock();
+        if !state.paused {
+            let _ = self.boundary_ready.wait_for(&mut state, timeout);
+        }
+    }
+
+    fn finish_wait(&self) {
+        let mut state = self.state.lock();
+        state.ui_waiting = false;
+        state.paused = false;
+        self.want_boundary.store(false, Ordering::Release);
+        self.snapshot_done.notify_one();
+    }
+
+    fn yield_at_boundary(&self, timeout: Duration) {
+        let mut state = self.state.lock();
+        if state.ui_waiting {
+            state.paused = true;
+            self.boundary_ready.notify_one();
+            let _ = self.snapshot_done.wait_for(&mut state, timeout);
+            state.paused = false;
+        }
+    }
+}
+
 struct Shared {
     term: Mutex<Terminal>,
     /// Set by the reader when it woke the event loop and the wake is unhandled.
@@ -218,6 +275,7 @@ struct Shared {
     /// Bytes read from and written to the shell, for the inspector.
     read_bytes: AtomicU64,
     written_bytes: AtomicU64,
+    sync: SyncHandoff,
 }
 
 /// What a new window runs.
@@ -428,8 +486,8 @@ impl SearchState {
 #[derive(Default)]
 struct MouseState {
     position: (f64, f64),
-    /// Buttons held while reporting to the application, as a bit mask.
-    buttons: u8,
+    /// Button codes currently held while reporting to the application.
+    buttons: Vec<u8>,
     last_cell: Option<(usize, usize)>,
     /// Last position reported in SGR-Pixels mode.
     last_pixel: Option<(u32, u32)>,
@@ -588,10 +646,10 @@ fn sweep_head(elapsed: Duration, half: f32, tail: f32) -> Option<f32> {
     (t < 1.0).then(|| (1.0 - (1.0 - t).powi(2)) * (half + tail))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ClipboardTarget {
     Paste,
-    Osc52 { primary: bool, terminator: &'static str },
+    Osc52 { target: String, terminator: &'static str },
 }
 
 struct Session {
@@ -687,6 +745,10 @@ struct Session {
     harness_notify_at: Option<Instant>,
     /// Whether the last harness-watch poll saw a remote command (`ssh`, `mosh`, `docker`, ...).
     harness_remote: bool,
+    /// Structured program status reported via `OSC 7501` (tmux 3.9+ `programstatus`).
+    program_status: Option<tron_core::ProgramStatus>,
+    /// Active native `tmux -CC` control-mode controller (`DCS 1000 p`).
+    tmux_control: Option<tmux_control::TmuxControl>,
     /// Whether the terminal is waiting for hidden line input (password prompt).
     password_prompt: bool,
     /// Animated expansion (0.0..=1.0) of the secure input glow bar.
@@ -727,6 +789,9 @@ struct Session {
     /// Debug aid: `TRON_SCREENSHOT=path` saves a frame after `TRON_SCREENSHOT_DELAY_MS` and exits.
     screenshot: Option<(std::path::PathBuf, Instant)>,
     scroll_accumulator: f32,
+    scroll_x_accumulator: f32,
+    /// Last `(cols, rows, cell_width, cell_height)` sent via `TIOCSWINSZ`.
+    last_pty_size: (usize, usize, u32, u32),
     smooth: SmoothScroll,
     edge_fade: EdgeFade,
     /// The inspector window following this one, while it is open.
@@ -807,6 +872,7 @@ impl App {
             exited: AtomicBool::new(false),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
+            sync: SyncHandoff::default(),
         });
         let input = spawn_writer(pty.writer()?, shared.clone())?;
         spawn_reader(pty.reader()?, shared.clone(), self.proxy.clone(), input.clone())?;
@@ -937,6 +1003,8 @@ impl App {
             harness_read_bytes: 0,
             harness_notify_at: None,
             harness_remote: false,
+            program_status: None,
+            tmux_control: None,
             password_prompt: false,
             secure_line_span: 0.0,
             secure_line_anim: None,
@@ -965,6 +1033,8 @@ impl App {
             scale_factor,
             font_size: config.font.size,
             scroll_accumulator: 0.0,
+            scroll_x_accumulator: 0.0,
+            last_pty_size: (cols, rows, metrics.width, metrics.height),
             smooth: SmoothScroll::default(),
             edge_fade: EdgeFade::default(),
             inspector: None,
@@ -1206,27 +1276,28 @@ impl ApplicationHandler for App {
     }
 
     fn new_events(&mut self, _event_loop: &dyn ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause {
-            let now = Instant::now();
-            for session in self.sessions.values_mut() {
-                if session.wake_at.is_some_and(|at| at <= now) {
-                    session.wake_at = None;
-                    session.window.request_redraw();
-                }
-                if session.inspector_wake.is_some_and(|at| at <= now)
-                    && let Some(inspector) = &session.inspector
+        if matches!(cause, StartCause::Init) {
+            return;
+        }
+        let now = Instant::now();
+        for session in self.sessions.values_mut() {
+            if session.wake_at.is_some_and(|at| at <= now) {
+                session.wake_at = None;
+                session.window.request_redraw();
+            }
+            if session.inspector_wake.is_some_and(|at| at <= now)
+                && let Some(inspector) = &session.inspector
+            {
+                session.inspector_wake = None;
+                inspector.window().request_redraw();
+            }
+            if session.harness_notify_at.is_some_and(|at| at <= now) {
+                session.harness_notify_at = None;
+                if let Some(name) = session.harness_turn.poll_idle(now)
+                    && session.harness_config.idle_notify
+                    && session.harness_config.should_notify(&name)
                 {
-                    session.inspector_wake = None;
-                    inspector.window().request_redraw();
-                }
-                if session.harness_notify_at.is_some_and(|at| at <= now) {
-                    session.harness_notify_at = None;
-                    if let Some(name) = session.harness_turn.poll_idle(now)
-                        && session.harness_config.idle_notify
-                        && session.harness_config.should_notify(&name)
-                    {
-                        session.notify(&format!("{name} finished"), "Ready for input.", None);
-                    }
+                    session.notify(&format!("{name} finished"), "Ready for input.", None);
                 }
             }
         }
@@ -1359,7 +1430,12 @@ impl App {
 
     /// Closes a window, and quits after the last one.
     fn close_window(&mut self, event_loop: &dyn ActiveEventLoop, id: WindowId) {
-        self.sessions.remove(&id);
+        if let Some(mut session) = self.sessions.remove(&id)
+            && let Some(ctrl) = &mut session.tmux_control
+        {
+            let cmd = ctrl.detach_command();
+            session.send(cmd);
+        }
         if self.active == Some(id) {
             self.active = self.sessions.keys().next().copied();
         }
@@ -1540,15 +1616,18 @@ impl App {
             WindowEvent::Focused(focused) => {
                 // Screenshots show the window as it looks focused, even when the compositor gives no focus.
                 let focused = focused || session.screenshot.is_some();
+                let changed = focused != session.focused;
                 session.focused = focused;
                 if focused {
                     self.active = Some(id);
                     session.blink_epoch = Instant::now();
+                } else {
+                    session.mouse.buttons.clear();
                 }
                 if let Some(accessibility) = &mut session.accessibility {
                     accessibility.set_focused(focused);
                 }
-                if session.shared.term.lock().modes().contains(Modes::FOCUS_EVENTS) {
+                if changed && session.shared.term.lock().modes().contains(Modes::FOCUS_EVENTS) {
                     session.send(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
                 }
                 session.window.request_redraw();
@@ -1609,15 +1688,17 @@ impl App {
                     if pressed {
                         session.prepare_input();
                         session.note_key(&event, None, Some(&bytes));
-                        let is_submit =
-                            matches!(event.logical_key, Key::Named(NamedKey::Enter)) && !mods.shift && !mods.alt;
+                        let is_submit = matches!(event.logical_key, Key::Named(NamedKey::Enter))
+                            && !mods.shift
+                            && !mods.alt
+                            && !session.harness_watch.in_copy_mode();
                         if is_cursor_reset_key(&event.logical_key, &bytes) {
                             session.cursor_snap_until = Some(session.blink_epoch + CURSOR_SNAP_AFTER_SUBMIT);
                         }
                         session.harness_turn.on_key(session.blink_epoch, is_submit);
                         session.harness_notify_at = session.harness_turn.next_wake();
                     }
-                    session.send(bytes);
+                    session.send_terminal_input(bytes);
                 }
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
@@ -1636,16 +1717,30 @@ impl App {
                     session.prepare_input();
                     session.harness_turn.on_key(Instant::now(), text.contains(['\r', '\n']));
                     session.harness_notify_at = session.harness_turn.next_wake();
-                    session.send(text.into_bytes());
+                    session.send_terminal_input(text.into_bytes());
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * session.settings.scroll_multiplier,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32 / session.fonts.metrics().height as f32,
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                if phase == TouchPhase::Started {
+                    session.scroll_accumulator = 0.0;
+                    session.scroll_x_accumulator = 0.0;
+                }
+                let (dx, dy, precise) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y, false),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        let metrics = session.fonts.metrics();
+                        (position.x as f32 / metrics.width as f32, position.y as f32 / metrics.height as f32, true)
+                    }
                     _ => return,
                 };
-                session.scroll(lines);
+                let (dx, dy) = dominant_scroll_axis(dx, dy);
+                if dy != 0.0 {
+                    session.scroll_x_accumulator = 0.0;
+                    session.scroll(dy, precise);
+                } else if dx != 0.0 {
+                    session.scroll_accumulator = 0.0;
+                    session.scroll_horizontal(dx, precise);
+                }
             }
             WindowEvent::PointerMoved { position, .. } => session.pointer_moved(position.x, position.y),
             WindowEvent::DragEntered { id, .. } | WindowEvent::DragPosition { id, .. } => {
@@ -1666,6 +1761,12 @@ impl App {
                 session.mouse.position = (position.x, position.y);
                 session.pointer_button(state == ElementState::Pressed, button);
             }
+            WindowEvent::PointerButton { state, position, button: ButtonSource::Unknown(code), .. } => {
+                session.mouse.position = (position.x, position.y);
+                if let Some(sgr_code) = mouse::extra_button_code(code) {
+                    session.pointer_extra_button(state == ElementState::Pressed, sgr_code);
+                }
+            }
             _ => {}
         }
     }
@@ -1676,12 +1777,34 @@ impl Session {
         let _ = self.input.send(bytes);
     }
 
+    /// Sends terminal input bytes to the PTY directly, or via `send-keys -H`
+    /// when `tmux -CC` control mode is active.
+    fn send_terminal_input(&mut self, bytes: Vec<u8>) {
+        if let Some(ctrl) = &mut self.tmux_control {
+            for cmd in ctrl.encode_input(&bytes) {
+                self.send(cmd);
+            }
+        } else {
+            self.send(bytes);
+        }
+    }
+
     /// The terminal modes that change how keys are encoded.
     fn key_modes(&self) -> input::KeyModes {
+        if let Some(pane_term) = self.tmux_control.as_ref().and_then(|c| c.active_pane_term()) {
+            return input::KeyModes {
+                app_cursor: pane_term.modes().contains(Modes::APP_CURSOR),
+                app_keypad: pane_term.modes().contains(Modes::APP_KEYPAD),
+                app_escape: pane_term.modes().contains(Modes::APP_ESCAPE),
+                kitty_flags: pane_term.keyboard_flags(),
+                modify_other_keys: pane_term.modify_other_keys(),
+            };
+        }
         let term = self.shared.term.lock();
         input::KeyModes {
             app_cursor: term.modes().contains(Modes::APP_CURSOR),
             app_keypad: term.modes().contains(Modes::APP_KEYPAD),
+            app_escape: term.modes().contains(Modes::APP_ESCAPE),
             kitty_flags: term.keyboard_flags(),
             modify_other_keys: term.modify_other_keys(),
         }
@@ -1793,6 +1916,8 @@ impl Session {
                 tron_config::CursorShape::Beam => CursorShape::Beam,
                 tron_config::CursorShape::Underline => CursorShape::Underline,
             });
+            term.set_default_cursor_blink(config.cursor.blinking == tron_config::Blinking::Always);
+            term.set_ambiguous_width(config.font.ambiguous_width);
             let limit = config.images.memory_limit as usize * 1024 * 1024;
             term.graphics_mut().set_limits(limit, config.images.file_transfer);
             term.grid_mut().damage_all();
@@ -2136,16 +2261,27 @@ impl Session {
                         self.clipboard.store(primary, text);
                     }
                 }
-                TermEvent::ClipboardLoad { primary, terminator } => {
+                TermEvent::ClipboardLoad { primary, target, terminator } => {
                     if self.settings.osc52 == Osc52::CopyPaste {
                         if self.clipboard.needs_event_loop(primary) {
-                            self.clipboard_requests.push_back(ClipboardTarget::Osc52 { primary, terminator });
+                            self.clipboard_requests.push_back(ClipboardTarget::Osc52 { target, terminator });
                             continue;
                         }
                         let text = self.clipboard.load(primary).unwrap_or_default();
                         let reply = {
                             let mut term = self.shared.term.lock();
-                            term.clipboard_reply(primary, &text, terminator);
+                            term.clipboard_reply(&target, &text, terminator);
+                            term.take_responses()
+                        };
+                        if let Some(reply) = reply {
+                            self.send(reply);
+                        }
+                    } else {
+                        // Reply empty so tmux cancels its 5s clipboard query timeout
+                        // immediately without exposing clipboard contents.
+                        let reply = {
+                            let mut term = self.shared.term.lock();
+                            term.clipboard_reply(&target, "", terminator);
                             term.take_responses()
                         };
                         if let Some(reply) = reply {
@@ -2170,6 +2306,44 @@ impl Session {
                         self.harness_notify_at = None;
                         self.notify(&format!("{name} finished"), "Ready for input.", None);
                     }
+                }
+                TermEvent::FocusEventsEnabled => {
+                    self.send(if self.focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+                }
+                TermEvent::ProgramStatus(status) => self.handle_program_status(status),
+                TermEvent::TmuxControlEnter => {
+                    let (cols, rows) = self.renderer.grid_size();
+                    let (ctrl, commands) = tmux_control::TmuxControl::enter(cols, rows);
+                    self.tmux_control = Some(ctrl);
+                    for cmd in commands {
+                        self.send(cmd);
+                    }
+                }
+                TermEvent::TmuxControlLine(line) => {
+                    let action = self.tmux_control.as_mut().map(|ctrl| ctrl.handle_line(&line));
+                    if let Some(action) = action {
+                        for cmd in action.commands {
+                            self.send(cmd);
+                        }
+                        if let Some(title) = action.title {
+                            self.program_title = Some(title.clone());
+                            self.window.set_title(&title);
+                        }
+                        if action.exited {
+                            self.tmux_control = None;
+                        } else if action.dirty
+                            && let Some(ctrl) = &self.tmux_control
+                        {
+                            let mut term = self.shared.term.lock();
+                            ctrl.composite_into(&mut term);
+                            drop(term);
+                            self.window.request_redraw();
+                        }
+                    }
+                }
+                TermEvent::TmuxControlExit => {
+                    self.tmux_control = None;
+                    self.window.request_redraw();
                 }
                 TermEvent::StartupScreen { token, payload } => self.startup_command(&token, &payload),
                 TermEvent::PointerShape(name) => self.app_pointer = pointer_icon(&name),
@@ -2228,10 +2402,25 @@ impl Session {
         let scroll_wake = self.step_smooth_scroll(now);
         let alt_screen;
         {
+            let mut waited_sync = false;
             let mut term = self.shared.term.lock();
             if term.sync_blocked() {
-                self.wake_at = Some(Instant::now() + SYNC_POLL);
-                return;
+                drop(term);
+                waited_sync = true;
+                self.shared.sync.begin_wait();
+                let mut retry = self.shared.term.lock();
+                if retry.sync_blocked() {
+                    drop(retry);
+                    self.shared.sync.wait_for_boundary(SYNC_WAIT);
+                    retry = self.shared.term.lock();
+                    if retry.sync_blocked() {
+                        drop(retry);
+                        self.shared.sync.finish_wait();
+                        self.wake_at = Some(Instant::now() + SYNC_POLL);
+                        return;
+                    }
+                }
+                term = retry;
             }
             if let Some(title) = term.take_title() {
                 self.program_title = (!title.is_empty()).then_some(title);
@@ -2262,6 +2451,10 @@ impl Session {
                 self.startup_shader = None;
                 self.renderer.set_startup_shader(false);
                 self.preview_request = Some(PreviewRequest::Restore);
+            }
+            drop(term);
+            if waited_sync {
+                self.shared.sync.finish_wait();
             }
         }
         let mut next_wake: Option<Instant> = None;
@@ -2347,6 +2540,9 @@ impl Session {
 
         // Built without the lock, so the reader keeps parsing meanwhile.
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
+        if let Some(due) = self.renderer.next_blink_wake(now) {
+            wake_at(due);
+        }
         let capture_now = self.screenshot.as_ref().is_some_and(|(_, due)| now >= *due);
         if capture_now && let Some((path, _)) = self.screenshot.take() {
             self.renderer.capture_next_frame(path);
@@ -2373,10 +2569,14 @@ impl Session {
         self.last_frame = drawn;
         // The next frame is due one interval after this one was, so timer slop does
         // not add up to a lower frame rate. Early or late frames restart the cadence.
-        self.next_frame = match now.checked_duration_since(self.next_frame) {
-            Some(late) if late < self.frame_interval => self.next_frame + self.frame_interval,
-            _ => now + self.frame_interval,
-        };
+        // When a frame was skipped (`!presented`), keep `next_frame` as-is so the
+        // `GPU_BUSY_POLL` retry is not immediately rejected as `too_early`.
+        if presented {
+            self.next_frame = match now.checked_duration_since(self.next_frame) {
+                Some(late) if late < self.frame_interval => self.next_frame + self.frame_interval,
+                _ => now + self.frame_interval,
+            };
+        }
         if let Some(pressed) = self.pending_key
             && presented
             && self.snapshot.damaged.iter().any(|&damaged| damaged)
@@ -2455,14 +2655,26 @@ impl Session {
 
     fn resize_grid(&mut self) {
         let (cols, rows) = self.renderer.grid_size();
+        let metrics = self.fonts.metrics();
         let changed = {
             let mut term = self.shared.term.lock();
             let changed = term.cols() != cols || term.rows() != rows;
             term.resize(cols, rows);
             changed
         };
-        if changed && let Err(error) = self.pty.resize(window_size(cols, rows, self.fonts.metrics())) {
-            log::warn!("failed to resize pty: {error}");
+        let pty_size = (cols, rows, metrics.width, metrics.height);
+        if pty_size != self.last_pty_size {
+            self.last_pty_size = pty_size;
+            if let Err(error) = self.pty.resize(window_size(cols, rows, metrics)) {
+                log::warn!("failed to resize pty: {error}");
+            }
+        }
+        if let Some(ctrl) = &mut self.tmux_control {
+            if let Some(cmd) = ctrl.resize(cols, rows) {
+                let _ = self.input.send(cmd);
+            }
+            let mut term = self.shared.term.lock();
+            ctrl.composite_into(&mut term);
         }
         // The Find box, command palette, update notice, hints, debug label and secure indicator sit at the right edge.
         if changed && self.hints.is_some() {
@@ -3041,6 +3253,7 @@ impl Session {
             exited: AtomicBool::new(false),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
+            sync: SyncHandoff::default(),
         });
         let input = spawn_writer(pty.writer()?, shared.clone())?;
         spawn_reader(pty.reader()?, shared.clone(), proxy.clone(), input.clone())?;
@@ -3297,11 +3510,11 @@ impl Session {
     }
 
     fn clipboard_data(&mut self, serial: AsyncRequestSerial, value: &dyn TypedData) -> bool {
-        let Some((pending, target)) = self.clipboard_pending else { return false };
+        let Some((pending, _)) = self.clipboard_pending else { return false };
         if serial != pending {
             return false;
         }
-        self.clipboard_pending = None;
+        let (_, target) = self.clipboard_pending.take().unwrap();
         let text = value.try_as_string().map_err(|error| log::debug!("clipboard read failed: {error}")).ok();
         self.finish_clipboard_read(target, text);
         true
@@ -3313,36 +3526,43 @@ impl Session {
                 Some(text) if !text.is_empty() => self.paste(&text),
                 _ => self.try_paste_image(),
             },
-            ClipboardTarget::Osc52 { primary, terminator } if self.settings.osc52 == Osc52::CopyPaste => {
+            ClipboardTarget::Osc52 { target, terminator } => {
+                let payload = if self.settings.osc52 == Osc52::CopyPaste {
+                    text.as_deref().unwrap_or_default()
+                } else {
+                    ""
+                };
                 let reply = {
                     let mut term = self.shared.term.lock();
-                    term.clipboard_reply(primary, text.as_deref().unwrap_or_default(), terminator);
+                    term.clipboard_reply(&target, payload, terminator);
                     term.take_responses()
                 };
                 if let Some(reply) = reply {
                     self.send(reply);
                 }
             }
-            ClipboardTarget::Osc52 { .. } => {}
         }
     }
 
     fn paste(&mut self, text: &str) {
         let bracketed = self.shared.term.lock().modes().contains(Modes::BRACKETED_PASTE);
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
         let bytes = if bracketed {
-            let mut bytes = b"\x1b[200~".to_vec();
-            bytes.extend_from_slice(text.replace("\x1b[201~", "").as_bytes());
+            let safe = sanitize_bracketed_paste(&normalized);
+            let mut bytes = Vec::with_capacity(safe.len() + 12);
+            bytes.extend_from_slice(b"\x1b[200~");
+            bytes.extend_from_slice(safe.as_bytes());
             bytes.extend_from_slice(b"\x1b[201~");
             bytes
         } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+            normalized.into_bytes()
         };
         if !bracketed && text.contains(['\r', '\n']) {
             self.harness_turn.on_key(Instant::now(), true);
             self.harness_notify_at = self.harness_turn.next_wake();
         }
         self.prepare_input();
-        self.send(bytes);
+        self.send_terminal_input(bytes);
     }
 
     /// Accepts a drag over the window and asks for its data early: Wayland
@@ -3407,7 +3627,7 @@ impl Session {
     /// mouse-reporting app).
     fn update_pointer_icon(&mut self, modes: Modes) {
         if !modes.intersects(Modes::MOUSE_TRACKING) {
-            self.app_pointer = None;
+            self.mouse.buttons.clear();
         }
         // A hand over the commands and buttons of tron's own boxes, an arrow over the rest of them.
         let palette = self.palette_hit().filter(|&hit| hit != panel::PaletteHit::Outside);
@@ -3431,7 +3651,7 @@ impl Session {
         } else if self.mouse_reporting(modes) {
             self.app_pointer.unwrap_or(CursorIcon::Default)
         } else {
-            CursorIcon::Text
+            self.app_pointer.unwrap_or(CursorIcon::Text)
         };
         if icon != self.pointer_icon {
             self.pointer_icon = icon;
@@ -3449,6 +3669,13 @@ impl Session {
         row: usize,
         col: usize,
     ) -> Option<Vec<u8>> {
+        // X10 mode (DECSET 9): press only, no modifiers, no motion, no wheel.
+        if modes.contains(Modes::MOUSE_X10) && !modes.intersects(Modes::MOUSE_NORMAL | Modes::MOUSE_BUTTON | Modes::MOUSE_ANY) {
+            if !pressed || motion || code >= 3 {
+                return None;
+            }
+            return mouse::encode(code, true, false, row, col, ModifiersState::empty(), false);
+        }
         if modes.contains(Modes::MOUSE_SGR_PIXELS) {
             let (x, y) = self.grid_pixel(self.mouse.position.0, self.mouse.position.1);
             return mouse::encode_pixels(code, pressed, motion, x, y, self.modifiers);
@@ -3554,18 +3781,48 @@ impl Session {
         }
         let (x, y) = self.mouse.position;
         let (row, col) = self.renderer.cell_at(x, y);
+        // In native `tmux -CC` control mode, left-clicking another split pane focuses it.
+        if pressed
+            && button == MouseButton::Left
+            && let Some(ctrl) = &mut self.tmux_control
+            && let Some((pane_id, _, _)) = ctrl.pane_at(row, col)
+            && ctrl.active_pane_id() != Some(pane_id)
+        {
+            let cmd = ctrl.select_pane(pane_id);
+            let mut term = self.shared.term.lock();
+            ctrl.composite_into(&mut term);
+            drop(term);
+            self.send(cmd);
+            self.window.request_redraw();
+            return;
+        }
         let modes = self.shared.term.lock().modes();
+        // If a button was pressed while mouse reporting was active, always
+        // deliver its release and clear held state even if Shift was pressed mid-drag.
+        if !pressed
+            && let Some(code) = mouse::button_code(button)
+            && let Some(pos) = self.mouse.buttons.iter().position(|&b| b == code)
+        {
+            self.mouse.buttons.remove(pos);
+            if modes.intersects(Modes::MOUSE_TRACKING)
+                && let Some(bytes) = self.mouse_report(modes, code, false, false, row, col)
+            {
+                self.send(bytes);
+            }
+            self.mouse.last_cell = Some((row, col));
+            self.mouse.last_pixel = Some(self.grid_pixel(x, y));
+            return;
+        }
         if self.mouse_reporting(modes) {
             let Some(code) = mouse::button_code(button) else { return };
-            if pressed {
-                self.mouse.buttons |= 1 << code;
-            } else {
-                self.mouse.buttons &= !(1 << code);
+            if pressed && !self.mouse.buttons.contains(&code) {
+                self.mouse.buttons.push(code);
             }
             if let Some(bytes) = self.mouse_report(modes, code, pressed, false, row, col) {
                 self.send(bytes);
             }
             self.mouse.last_cell = Some((row, col));
+            self.mouse.last_pixel = Some(self.grid_pixel(x, y));
             return;
         }
 
@@ -3639,6 +3896,33 @@ impl Session {
         }
     }
 
+    fn pointer_extra_button(&mut self, pressed: bool, code: u8) {
+        let (x, y) = self.mouse.position;
+        let (row, col) = self.renderer.cell_at(x, y);
+        let modes = self.shared.term.lock().modes();
+        if !pressed {
+            if let Some(pos) = self.mouse.buttons.iter().position(|&b| b == code) {
+                self.mouse.buttons.remove(pos);
+                if modes.intersects(Modes::MOUSE_TRACKING)
+                    && let Some(bytes) = self.mouse_report(modes, code, false, false, row, col)
+                {
+                    self.send(bytes);
+                }
+            }
+            return;
+        }
+        if self.mouse_reporting(modes) {
+            if !self.mouse.buttons.contains(&code) {
+                self.mouse.buttons.push(code);
+            }
+            if let Some(bytes) = self.mouse_report(modes, code, true, false, row, col) {
+                self.send(bytes);
+            }
+            self.mouse.last_cell = Some((row, col));
+            self.mouse.last_pixel = Some(self.grid_pixel(x, y));
+        }
+    }
+
     fn pointer_moved(&mut self, x: f64, y: f64) {
         self.mouse.position = (x, y);
         if self.scrollbar.grab.is_some() {
@@ -3706,14 +3990,14 @@ impl Session {
             }
         }
         if self.mouse_reporting(modes) {
-            let report =
-                modes.contains(Modes::MOUSE_ANY) || (modes.contains(Modes::MOUSE_BUTTON) && self.mouse.buttons != 0);
+            let report = modes.contains(Modes::MOUSE_ANY)
+                || (modes.contains(Modes::MOUSE_BUTTON) && !self.mouse.buttons.is_empty());
             let pixels = modes.contains(Modes::MOUSE_SGR_PIXELS);
             let pixel = self.grid_pixel(x, y);
             let moved =
                 if pixels { self.mouse.last_pixel != Some(pixel) } else { self.mouse.last_cell != Some((row, col)) };
             if report && moved {
-                let code = (0..3).find(|b| self.mouse.buttons & (1 << b) != 0).unwrap_or(mouse::NO_BUTTON);
+                let code = self.mouse.buttons.first().copied().unwrap_or(mouse::NO_BUTTON);
                 if let Some(bytes) = self.mouse_report(modes, code, true, true, row, col) {
                     self.send(bytes);
                 }
@@ -3744,7 +4028,7 @@ impl Session {
 
     /// Wheel input: reports to the application, sends arrows on the alternate
     /// screen, or scrolls history.
-    fn scroll(&mut self, lines: f32) {
+    fn scroll(&mut self, delta: f32, precise: bool) {
         if self.hints.is_some() {
             self.close_hints();
         }
@@ -3755,9 +4039,23 @@ impl Session {
         drop(term);
         let reporting = self.mouse_reporting(modes);
 
+        if reporting && !over_palette {
+            let Some((dir, count)) = accumulate_mouse_wheel(&mut self.scroll_accumulator, delta, precise) else {
+                return;
+            };
+            let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
+            let code = if dir > 0 { mouse::WHEEL_UP } else { mouse::WHEEL_DOWN };
+            if let Some(bytes) = self.mouse_report(modes, code, true, false, row, col) {
+                self.send(bytes.repeat(count));
+            }
+            return;
+        }
+
+        let lines = if precise { delta } else { delta * self.settings.scroll_multiplier };
+
         // History scrolls by pixels when smooth scrolling is on; the list of the
-        // command palette, wheel reports and the alternate screen step by lines.
-        if self.settings.smooth_scroll && !over_palette && !reporting && !alt_screen {
+        // command palette and the alternate screen step by lines.
+        if self.settings.smooth_scroll && !over_palette && !alt_screen {
             self.scroll_accumulator = 0.0;
             self.show_scrollbar();
             self.scroll_smooth(lines);
@@ -3782,13 +4080,7 @@ impl Session {
         }
         let count = whole.abs() as usize;
 
-        if reporting {
-            let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
-            let code = if whole > 0.0 { mouse::WHEEL_UP } else { mouse::WHEEL_DOWN };
-            if let Some(bytes) = self.mouse_report(modes, code, true, false, row, col) {
-                self.send(bytes.repeat(count));
-            }
-        } else if alt_screen {
+        if alt_screen {
             if modes.contains(Modes::ALTERNATE_SCROLL) {
                 let key: &[u8] = match (whole > 0.0, modes.contains(Modes::APP_CURSOR)) {
                     (true, true) => b"\x1bOA",
@@ -3801,6 +4093,23 @@ impl Session {
         } else {
             self.show_scrollbar();
             self.scroll_history(whole);
+        }
+    }
+
+    /// Horizontal wheel input: reports SGR buttons 6/7 (codes 66/67) to mouse-tracking apps.
+    fn scroll_horizontal(&mut self, delta: f32, precise: bool) {
+        let modes = self.shared.term.lock().modes();
+        if !self.mouse_reporting(modes) {
+            self.scroll_x_accumulator = 0.0;
+            return;
+        }
+        let Some((dir, count)) = accumulate_mouse_wheel(&mut self.scroll_x_accumulator, delta, precise) else {
+            return;
+        };
+        let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
+        let code = if dir > 0 { mouse::WHEEL_LEFT } else { mouse::WHEEL_RIGHT };
+        if let Some(bytes) = self.mouse_report(modes, code, true, false, row, col) {
+            self.send(bytes.repeat(count));
         }
     }
 
@@ -3894,11 +4203,81 @@ impl Session {
         moving
     }
 
+    /// Handles structured program status (`OSC 7501`, tmux 3.9+ `programstatus`),
+    /// providing native agent state across local, popup, and SSH tmux sessions.
+    fn handle_program_status(&mut self, status: tron_core::ProgramStatus) {
+        use tron_core::ProgramState;
+
+        if status.state == ProgramState::Clear {
+            self.program_status = None;
+            return;
+        }
+        let name = status
+            .app
+            .clone()
+            .or_else(|| self.harness_line.harness.as_ref().map(|h| h.name.clone()))
+            .unwrap_or_else(|| "Agent".to_owned());
+        let state = status.state;
+        let kind = status.kind.clone();
+        let msg = status.msg.clone();
+        self.program_status = Some(status);
+        match state {
+            ProgramState::Working => {
+                self.harness_turn.on_key(Instant::now(), true);
+                self.harness_notify_at = None;
+            }
+            ProgramState::Idle => {
+                self.harness_turn.on_explicit_notification();
+                self.harness_notify_at = None;
+            }
+            ProgramState::Done => {
+                let already = self.harness_turn.was_notified();
+                self.harness_turn.on_explicit_notification();
+                self.harness_notify_at = None;
+                if !already && self.harness_config.should_notify(&name) {
+                    let body = msg.as_deref().unwrap_or("Ready for input.");
+                    self.notify(&format!("{name} finished"), body, None);
+                }
+            }
+            ProgramState::Blocked => {
+                self.harness_turn.on_explicit_notification();
+                self.harness_notify_at = None;
+                if self.harness_config.should_notify(&name) {
+                    let title = match kind.as_deref() {
+                        Some(k) => format!("{name} needs {k}"),
+                        None => format!("{name} needs input"),
+                    };
+                    let body = msg.as_deref().unwrap_or("Waiting in the terminal.");
+                    self.notify(&title, body, None);
+                }
+            }
+            ProgramState::Error => {
+                self.harness_turn.on_explicit_notification();
+                self.harness_notify_at = None;
+                if self.harness_config.should_notify(&name) {
+                    let body = msg.as_deref().unwrap_or("Reported an error.");
+                    self.notify(&format!("{name} error"), body, None);
+                }
+            }
+            ProgramState::Clear => {}
+        }
+    }
+
+    /// Synthesizes a harness identity from `OSC 7501` `programstatus` when local
+    /// process inspection cannot see inside remote SSH tmux or `display-popup`.
+    fn program_status_harness(&self) -> Option<harness::Harness> {
+        let status = self.program_status.as_ref()?;
+        let app = status.app.as_deref()?;
+        let names = harness::names(&self.harness_config);
+        let matched = harness::identify(&[app.to_owned()], &names).unwrap_or_else(|| app.to_owned());
+        Some(harness::Harness { name: matched, group: 0, starting: true })
+    }
+
     /// Starts the harness line's sweep when a coding agent harness starts, notifies
     /// when its process exits while unfocused (ignoring pane switches and detaches),
     /// and returns whether the active harness name changed.
     fn update_harness(&mut self) -> bool {
-        let found = self.harness_watch.found();
+        let found = self.harness_watch.found().or_else(|| self.program_status_harness());
         if found == self.harness_line.harness {
             return false;
         }
@@ -4004,10 +4383,14 @@ impl Session {
             }
             bar.last = self.progress;
         }
-        let fraction = |value: Option<u8>| value.map_or(1.0, |v| f32::from(v) / 100.0);
+        let fraction = |value: Option<u8>, allow_zero_full: bool| match value {
+            None => 1.0,
+            Some(0) if allow_zero_full => 1.0,
+            Some(v) => f32::from(v) / 100.0,
+        };
         let target = match bar.last {
-            Progress::Normal(value) => fraction(Some(value)),
-            Progress::Error(value) | Progress::Paused(value) => fraction(value),
+            Progress::Normal(value) => fraction(Some(value), false),
+            Progress::Error(value) | Progress::Paused(value) => fraction(value, true),
             Progress::Hidden | Progress::Indeterminate => bar.shown,
         };
         let alpha = if shown { 1.0 } else { 0.0 };
@@ -4475,18 +4858,59 @@ fn spawn_reader(
             let should_coalesce = should_coalesce_pty(&batch);
             let deadline = Instant::now() + PTY_COALESCE_CAP;
             loop {
-                for slice in batch.chunks(PARSE_SLICE) {
-                    let reply = {
-                        let mut term = shared.term.lock();
-                        parser.advance(&mut *term, slice);
-                        term.take_responses()
-                    };
-                    if let Some(reply) = reply {
-                        let _ = responses.send(reply);
+                let mut saw_sync_end = false;
+                let mut in_sync = false;
+                for mut slice in batch.chunks(PARSE_SLICE) {
+                    while !slice.is_empty() {
+                        let mut pause_for_ui = false;
+                        let reply = {
+                            let mut term = shared.term.lock();
+                            let was_sync = term.sync_blocked();
+                            if shared.sync.want_boundary.load(Ordering::Acquire) {
+                                if !was_sync {
+                                    // Already at a clean boundary; let the UI snapshot before
+                                    // parsing any following `?2026h` in this chunk.
+                                    pause_for_ui = true;
+                                } else {
+                                    // Stop right at the closing `?2026l` so the UI snapshots
+                                    // a complete frame before any following `?2026h` starts.
+                                    let mut off = 0;
+                                    while off < slice.len() {
+                                        let end = match slice[off..].iter().position(|&b| b == b'l') {
+                                            Some(pos) => off + pos + 1,
+                                            None => slice.len(),
+                                        };
+                                        parser.advance(&mut *term, &slice[off..end]);
+                                        off = end;
+                                        if !term.sync_blocked() {
+                                            pause_for_ui = true;
+                                            break;
+                                        }
+                                    }
+                                    slice = &slice[off..];
+                                }
+                            } else {
+                                parser.advance(&mut *term, slice);
+                                slice = &[];
+                            }
+                            in_sync = term.sync_blocked();
+                            if term.take_sync_ended() || (was_sync && !in_sync) {
+                                saw_sync_end = true;
+                            }
+                            term.take_responses()
+                        };
+                        if let Some(reply) = reply {
+                            let _ = responses.send(reply);
+                        }
+                        if pause_for_ui {
+                            shared.sync.yield_at_boundary(SYNC_HANDOFF_CAP);
+                        }
                     }
                 }
                 batch.clear();
-                if !should_coalesce {
+                // Wake the UI immediately after a synchronized frame finishes instead of
+                // sleeping and potentially swallowing the start of the next `?2026h`.
+                if !should_coalesce || (saw_sync_end && !in_sync) {
                     break;
                 }
                 let now = Instant::now();
@@ -4540,6 +4964,25 @@ fn spawn_reader(
         pipe.filled.notify_one();
     })?;
     Ok(())
+}
+
+/// Strips bracketed-paste delimiters (`CSI 200~` / `CSI 201~` in 7-bit and 8-bit
+/// C1 forms) iteratively so nested sequences like `\x1b[20\x1b[201~1~` cannot
+/// recombine into an end-of-paste breakout sequence.
+fn sanitize_bracketed_paste(text: &str) -> String {
+    const FORBIDDEN: &[&str] = &["\x1b[200~", "\x1b[201~", "\u{009b}200~", "\u{009b}201~"];
+    let mut out = text.to_owned();
+    loop {
+        let before = out.len();
+        for seq in FORBIDDEN {
+            if out.contains(seq) {
+                out = out.replace(seq, "");
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
 }
 
 #[cfg(test)]

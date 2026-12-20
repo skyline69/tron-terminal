@@ -316,7 +316,7 @@ impl ImagePipeline {
             .filter(|p| !p.virtual_placement && p.alt_screen == snapshot.alt_screen)
             .filter(|p| p.line + i64::from(p.rows) > top && p.line < top + rows)
             .collect();
-        placements.sort_by_key(|p| p.z);
+        placements.sort_by_key(|p| (p.z, p.image_id, p.placement_id));
         for placement in placements {
             let Some(image) = images.get(&placement.image_id) else { continue };
             self.ensure_texture(device, queue, image, srgb);
@@ -368,11 +368,21 @@ impl ImagePipeline {
                 };
                 previous = Some(tile);
                 let Some(image) = images.get(&tile.image_id) else { continue };
-                let Some(placement) = snapshot.placements.iter().find(|p| {
-                    p.virtual_placement
-                        && p.image_id == tile.image_id
-                        && (tile.placement_id == 0 || p.placement_id == tile.placement_id)
-                }) else {
+                let Some(placement) = snapshot
+                    .placements
+                    .iter()
+                    .find(|p| p.virtual_placement && p.image_id == tile.image_id && p.placement_id == tile.placement_id)
+                    .or_else(|| {
+                        (tile.placement_id == 0)
+                            .then(|| {
+                                snapshot
+                                    .placements
+                                    .iter()
+                                    .find(|p| p.virtual_placement && p.image_id == tile.image_id)
+                            })
+                            .flatten()
+                    })
+                else {
                     continue;
                 };
                 // Fit the image into the placement's cell box, centered, keeping its aspect ratio.

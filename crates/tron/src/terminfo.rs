@@ -46,8 +46,8 @@ pub fn path_with(dir: &Path) -> OsString {
     value
 }
 
-/// Returns `true` if `xterm-tron` is already found in the default terminfo
-/// search paths without needing `TERMINFO_DIRS`.
+/// Returns `true` if an up-to-date `xterm-tron` entry is already found in the
+/// default terminfo search paths without needing `TERMINFO_DIRS`.
 ///
 /// Cached for the lifetime of the process so opening new windows or tabs does
 /// not invoke `infocmp` repeatedly. Always returns `false` inside a Flatpak,
@@ -58,14 +58,23 @@ pub fn is_system_installed() -> bool {
     }
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
-        Command::new("infocmp")
-            .arg("xterm-tron")
+        let Ok(output) = Command::new("infocmp")
+            .args(["-x", "xterm-tron"])
             .env_remove("TERMINFO")
             .env_remove("TERMINFO_DIRS")
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        // Require the modern capabilities bundled with this version so a stale
+        // system-wide entry does not shadow an updated bundled entry.
+        const REQUIRED: &[&str] = &["Esgr", "Spt=", "Iscrl", "Swd=", "Enesc=", "Nobr=", "id=%p1%s"];
+        REQUIRED.iter().all(|cap| text.contains(cap))
     })
 }
 
@@ -304,10 +313,14 @@ esac
         assert_eq!(calls.last().unwrap(), "TERM=xterm-256color user@host -p 22 ls -l");
         assert_eq!(calls.len(), 2, "{calls:?}");
 
-        // Unknown host with -t and a remote command (e.g. ssh -t host tmux): installs.
+        // Unknown host with -t and a remote command (e.g. ssh -t host tmux): installs
+        // without passing `-t` or `tmux` to the probe connection.
         let calls = fixture.run(&["-t", "user@host", "tmux"], true);
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(calls[1].contains("-o RequestTTY=no"), "{calls:?}");
+        assert!(calls[1].contains("-o ClearAllForwardings=yes"), "{calls:?}");
+        assert!(!calls[1].contains(" -t "), "probe must strip -t: {calls:?}");
+        assert!(!calls[1].contains(" tmux "), "probe must strip remote command: {calls:?}");
         assert!(calls[2].ends_with(" -t user@host tmux"), "{calls:?}");
 
         // Remote stale entry is overwritten when the host is not cached.
@@ -355,13 +368,17 @@ esac
         assert!(control.len() - 2 + 40 + 17 <= 103, "ControlPath too long: {control}");
         std::fs::remove_dir_all(&long_fixture.root).unwrap();
 
-        // Forwarding flags (-L/-R/-D) are stripped from the probe, kept on the real session.
+        // Forwarding flags (-L/-R/-D, including bundled) are stripped from the probe, kept on the real session.
         let fwd_fixture = Fixture::new("forwards", true);
-        let calls =
-            fwd_fixture.run(&["-L", "8080:localhost:8080", "-R9090:localhost:9090", "-D", "1080", "user@host"], true);
+        let calls = fwd_fixture.run(
+            &["-4L", "8080:localhost:8080", "-R9090:localhost:9090", "-D", "1080", "user@host"],
+            true,
+        );
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(!calls[1].contains("8080") && !calls[1].contains("9090") && !calls[1].contains("1080"), "{calls:?}");
-        assert!(calls[2].contains("-L 8080:localhost:8080") && calls[2].contains("-R9090:localhost:9090"), "{calls:?}");
+        assert!(calls[1].contains(" -4 "), "bundled non-forwarding flag preserved: {calls:?}");
+        assert!(calls[1].contains("-o ClearAllForwardings=yes"), "{calls:?}");
+        assert!(calls[2].contains("-4L 8080:localhost:8080") && calls[2].contains("-R9090:localhost:9090"), "{calls:?}");
         assert!(calls[2].contains("-D 1080"), "{calls:?}");
         std::fs::remove_dir_all(&fwd_fixture.root).unwrap();
 
@@ -417,7 +434,7 @@ esac
         let fake = fake_dir.join("tmux");
         std::fs::write(
             &fake,
-            "#!/bin/sh\nif [ \"$1\" = -V ]; then\n    if [ -n \"$FAKE_LOG_V\" ]; then printf '%s|' \"$@\" >>\"$FAKE_LOG\"; echo >>\"$FAKE_LOG\"; fi\n    printf '%s\\n' \"${FAKE_TMUX_VERSION:-tmux 3.8a}\"\n    exit 0\nfi\nprintf '%s|' \"$@\" >>\"$FAKE_LOG\"\necho >>\"$FAKE_LOG\"\n",
+            "#!/bin/sh\nif [ \"$1\" = -V ]; then\n    if [ -n \"$FAKE_LOG_V\" ]; then printf '%s|' \"$@\" >>\"$FAKE_LOG\"; echo >>\"$FAKE_LOG\"; fi\n    printf '%s\\n' \"${FAKE_TMUX_VERSION:-tmux 3.7c}\"\n    exit 0\nfi\nif [ -n \"$FAKE_LOG_KITTY\" ]; then printf 'KITTY=%s|' \"${KITTY_WINDOW_ID:-}\" >>\"$FAKE_LOG\"; fi\nprintf '%s|' \"$@\" >>\"$FAKE_LOG\"\necho >>\"$FAKE_LOG\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -441,21 +458,64 @@ esac
             std::fs::remove_file(&log).unwrap();
             call.trim_end().to_owned()
         };
-        let run = |term: &str, args: &[&str]| run_ver(term, "tmux 3.8a", args);
+        let run = |term: &str, args: &[&str]| run_ver(term, "tmux 3.7c", args);
         let set_override = r"set-option|-s|terminal-overrides[9173]|xterm-tron:Se=\E[0 q|;|";
-        let set_features = "set-option|-s|terminal-features[9173]|xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:margins:osc7:overline:progressbar:rectfill:sixel:strikethrough:sync:title:usstyle|;|";
-        let set = format!("{set_override}{set_features}");
-        assert_eq!(run("xterm-tron", &[]), format!("{set}new-session|"));
-        assert_eq!(run("xterm-tron", &["-L", "work", "a", "-t", "main"]), format!("-L|work|{set}a|-t|main|"));
-        assert_eq!(run("xterm-tron", &["-2u", "-Lwork", "new", "-s", "x"]), format!("-2u|-Lwork|{set}new|-s|x|"));
-        assert_eq!(run("xterm-tron", &["--", "attach-session"]), format!("--|{set}attach-session|"));
-        // tmux 3.2+ next builds get terminal-features; older tmux gets only terminal-overrides.
-        assert_eq!(run_ver("xterm-tron", "tmux next-3.5", &["attach"]), format!("{set}attach|"));
+        let f32 = "xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:margins:overline:rectfill:strikethrough:sync:title:usstyle";
+        let f32a = format!("{f32}:mouse");
+        let f33 = format!("{f32a}:osc7");
+        let f34 = format!("{f33}:hyperlinks:sixel");
+        let f37 = format!("{f34}:progressbar");
+        let with_feat = |f: &str| format!("{set_override}set-option|-s|terminal-features[9173]|{f}|;|");
+
+        // tmux 3.7c gets all features through progressbar.
+        let set37 = with_feat(&f37);
+        assert_eq!(run("xterm-tron", &[]), format!("{set37}new-session|"));
+        assert_eq!(run("xterm-tron", &["-L", "work", "a", "-t", "main"]), format!("-L|work|{set37}a|-t|main|"));
+        assert_eq!(run("xterm-tron", &["-2u", "-Lwork", "new", "-s", "x"]), format!("-2u|-Lwork|{set37}new|-s|x|"));
+        assert_eq!(run("xterm-tron", &["--", "attach-session"]), format!("--|{set37}attach-session|"));
+
+        // Version-gated features never send an unknown feature that would abort tty_parse_features.
+        assert_eq!(run_ver("xterm-tron", "tmux 3.6b", &["attach"]), format!("{}attach|", with_feat(&f34)));
+        assert_eq!(run_ver("xterm-tron", "tmux next-3.5", &["attach"]), format!("{}attach|", with_feat(&f34)));
+        assert_eq!(run_ver("xterm-tron", "tmux 3.4", &["attach"]), format!("{}attach|", with_feat(&f34)));
+        assert_eq!(run_ver("xterm-tron", "tmux 3.3a", &["attach"]), format!("{}attach|", with_feat(&f33)));
+        assert_eq!(run_ver("xterm-tron", "tmux 3.2a", &["attach"]), format!("{}attach|", with_feat(&f32a)));
+        assert_eq!(run_ver("xterm-tron", "tmux 3.2", &["attach"]), format!("{}attach|", with_feat(f32)));
         assert_eq!(run_ver("xterm-tron", "tmux 3.1c", &["attach"]), format!("{set_override}attach|"));
         assert_eq!(run_ver("xterm-tron", "tmux 2.9a", &["attach"]), format!("{set_override}attach|"));
-        // Commands that attach nothing, and other terminals, run as they are.
+
+        // tmux 3.8+ preserves terminfo Se and reads all capabilities natively, without set-option injection.
+        assert_eq!(run_ver("xterm-tron", "tmux 3.8a", &[]), "|");
+        assert_eq!(run_ver("xterm-tron", "tmux 3.8a", &["attach"]), "attach|");
+        assert_eq!(run_ver("xterm-tron", "tmux 3.9", &["new", "-s", "x"]), "new|-s|x|");
+
+        // Control mode (-C/-CC), foreground server (-D), help (-h), detached new (-d),
+        // read-only attach (-r), non-attaching commands, and other terminals pass through untouched.
+        assert_eq!(run("xterm-tron", &["-CC", "attach"]), "-CC|attach|");
+        assert_eq!(run("xterm-tron", &["-C", "new"]), "-C|new|");
+        assert_eq!(run("xterm-tron", &["-D"]), "-D|");
+        assert_eq!(run("xterm-tron", &["-h"]), "-h|");
+        assert_eq!(run("xterm-tron", &["new", "-d", "-s", "bg"]), "new|-d|-s|bg|");
+        assert_eq!(run("xterm-tron", &["attach", "-r", "-t", "main"]), "attach|-r|-t|main|");
         assert_eq!(run("xterm-tron", &["ls"]), "ls|");
         assert_eq!(run("xterm-tron", &["new-window"]), "new-window|");
+        assert_eq!(run("xterm-tron", &["-c", "echo attach"]), "-c|echo attach|");
+        assert_eq!(run("tmux-256color", &["attach"]), "attach|");
+
+        // KITTY_WINDOW_ID is stripped so panes do not inherit it into tmux.
+        let status = Command::new(wrapper_dir.join("tmux"))
+            .args(["ls"])
+            .env("TERM", "xterm-tron")
+            .env("KITTY_WINDOW_ID", "1")
+            .env("FAKE_LOG_KITTY", "1")
+            .env("PATH", &path)
+            .env("FAKE_LOG", &log)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim_end(), "KITTY=|ls|");
+        std::fs::remove_file(&log).unwrap();
+
         // `-V` is passed straight through without injecting options.
         let status = Command::new(wrapper_dir.join("tmux"))
             .arg("-V")
@@ -469,8 +529,6 @@ esac
         assert!(status.success());
         assert_eq!(std::fs::read_to_string(&log).unwrap().trim_end(), "-V|");
         std::fs::remove_file(&log).unwrap();
-        assert_eq!(run("xterm-tron", &["-c", "echo attach"]), "-c|echo attach|");
-        assert_eq!(run("tmux-256color", &["attach"]), "attach|");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

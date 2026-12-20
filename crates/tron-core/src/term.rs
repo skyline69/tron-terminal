@@ -19,9 +19,11 @@ mod caps;
 use caps::{capability, decode_hex, decode_osc52, parse_number};
 
 /// How long synchronized output (mode 2026) may hold back rendering.
-const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+const SYNC_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Most shell prompts remembered for jumping between them.
 const MAX_COMMAND_MARKS: usize = 4096;
+/// Most OSC 8 hyperlinks kept before evicting oldest entries.
+const MAX_HYPERLINKS: usize = 8192;
 /// Longest notification title or body kept, in bytes.
 const MAX_NOTIFICATION_TEXT: usize = 4096;
 /// Largest iTerm2 multipart image, base64 encoded.
@@ -31,35 +33,45 @@ bitflags! {
     /// Terminal modes set through SM/RM and DECSET/DECRST.
     #[derive(Copy, Clone, PartialEq, Eq, Debug)]
     pub struct Modes: u32 {
-        const AUTOWRAP         = 1 << 0;
-        const ORIGIN           = 1 << 1;
-        const INSERT           = 1 << 2;
-        const LINEFEED_NEWLINE = 1 << 3;
-        const CURSOR_VISIBLE   = 1 << 4;
-        const APP_CURSOR       = 1 << 5;
-        const APP_KEYPAD       = 1 << 6;
-        const BRACKETED_PASTE  = 1 << 7;
-        const FOCUS_EVENTS     = 1 << 8;
-        const MOUSE_X10        = 1 << 9;
-        const MOUSE_NORMAL     = 1 << 10;
-        const MOUSE_BUTTON     = 1 << 11;
-        const MOUSE_ANY        = 1 << 12;
-        const MOUSE_SGR        = 1 << 13;
-        const ALT_SCREEN       = 1 << 14;
-        const SYNC_OUTPUT      = 1 << 15;
-        const REVERSE_VIDEO    = 1 << 16;
-        const CURSOR_BLINK     = 1 << 17;
-        const ALTERNATE_SCROLL = 1 << 18;
+        const AUTOWRAP              = 1 << 0;
+        const ORIGIN                = 1 << 1;
+        const INSERT                = 1 << 2;
+        const LINEFEED_NEWLINE      = 1 << 3;
+        const CURSOR_VISIBLE        = 1 << 4;
+        const APP_CURSOR            = 1 << 5;
+        const APP_KEYPAD            = 1 << 6;
+        const BRACKETED_PASTE       = 1 << 7;
+        const FOCUS_EVENTS          = 1 << 8;
+        const MOUSE_X10             = 1 << 9;
+        const MOUSE_NORMAL          = 1 << 10;
+        const MOUSE_BUTTON          = 1 << 11;
+        const MOUSE_ANY             = 1 << 12;
+        const MOUSE_SGR             = 1 << 13;
+        const ALT_SCREEN            = 1 << 14;
+        const SYNC_OUTPUT           = 1 << 15;
+        const REVERSE_VIDEO         = 1 << 16;
+        const CURSOR_BLINK          = 1 << 17;
+        const ALTERNATE_SCROLL      = 1 << 18;
         /// Report dark/light color scheme changes (mode 2031).
-        const COLOR_SCHEME_UPDATES = 1 << 19;
+        const COLOR_SCHEME_UPDATES  = 1 << 19;
         /// SGR mouse reports carry pixel positions instead of cells (mode 1016).
-        const MOUSE_SGR_PIXELS = 1 << 20;
+        const MOUSE_SGR_PIXELS      = 1 << 20;
         /// Width is measured per grapheme cluster instead of per code point (mode 2027).
-        const GRAPHEME_CLUSTERS = 1 << 21;
+        const GRAPHEME_CLUSTERS     = 1 << 21;
         /// DECCOLM (mode 3) may switch between 80 and 132 columns (mode 40).
-        const ALLOW_COLUMN_SWITCH = 1 << 22;
+        const ALLOW_COLUMN_SWITCH   = 1 << 22;
         /// Left and right scroll margins may be set with DECSLRM (mode 69).
-        const DECLRMM          = 1 << 23;
+        const DECLRMM               = 1 << 23;
+        /// Application escape key mode (mintty/tmux mode 7727: Escape sends `ESC O [`).
+        const APP_ESCAPE            = 1 << 24;
+        /// Sixel display mode (DECSDM, mode 80): disables Sixel scrolling.
+        const SIXEL_DISPLAY         = 1 << 25;
+        /// Sixel private color registers (mode 1070): each Sixel gets its own palette.
+        const SIXEL_PRIVATE_PALETTE = 1 << 26;
+        /// Sixel leaves the cursor to the right of the image (mode 8452).
+        const SIXEL_CURSOR_RIGHT    = 1 << 27;
+        /// DECCARA/DECRARA operate on a rectangle instead of a stream (DECSACE).
+        const RECT_ATTR_SCOPE       = 1 << 28;
 
         const MOUSE_TRACKING = Self::MOUSE_X10.bits()
             | Self::MOUSE_NORMAL.bits()
@@ -110,6 +122,28 @@ enum DcsRequest {
     Decrqss(Vec<u8>),
     Xtgettcap(Vec<u8>),
     Sixel(Box<crate::sixel::SixelDecoder>),
+    /// tmux control mode (`DCS 1000 p` .. `ST`), line-buffered.
+    TmuxControl(Vec<u8>),
+}
+
+/// Program status state reported via `OSC 7501` (tmux 3.9+ `programstatus`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProgramState {
+    Clear,
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+/// Structured program status reported via `OSC 7501`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub state: ProgramState,
+    pub kind: Option<String>,
+    pub app: Option<String>,
+    pub msg: Option<String>,
 }
 
 /// Something the application embedding the terminal must act on.
@@ -124,6 +158,7 @@ pub enum TermEvent {
     /// OSC 52 read. Reply with [`Terminal::clipboard_reply`].
     ClipboardLoad {
         primary: bool,
+        target: String,
         terminator: &'static str,
     },
     /// A desktop notification (OSC 9, OSC 777 or OSC 99).
@@ -140,6 +175,16 @@ pub enum TermEvent {
     /// The application asked for a mouse pointer shape (`OSC 22`), by CSS or X
     /// cursor name. Empty for the default.
     PointerShape(String),
+    /// Structured program status (`OSC 7501`, tmux 3.9+ `programstatus`).
+    ProgramStatus(ProgramStatus),
+    /// Focus reporting (`DECSET 1004`) was just enabled: send an initial focus report.
+    FocusEventsEnabled,
+    /// tmux entered control mode (`DCS 1000 p`).
+    TmuxControlEnter,
+    /// One line received inside tmux control mode.
+    TmuxControlLine(Vec<u8>),
+    /// tmux exited control mode (`ST`).
+    TmuxControlExit,
     /// A command from tron's startup screen (`OSC 7777 ; token ; payload`).
     /// The application must check the token.
     StartupScreen {
@@ -220,6 +265,7 @@ struct PendingNotification {
 enum Charset {
     #[default]
     Ascii,
+    Uk,
     DecSpecial,
 }
 
@@ -242,7 +288,7 @@ struct Cursor {
 struct SavedCursor {
     cursor: Cursor,
     origin: bool,
-    charsets: [Charset; 2],
+    charsets: [Charset; 4],
     active_charset: usize,
 }
 
@@ -279,19 +325,37 @@ pub struct Terminal {
     scroll_right: usize,
     modes: Modes,
     tabs: Vec<bool>,
-    charsets: [Charset; 2],
+    charsets: [Charset; 4],
     active_charset: usize,
+    /// Single-shift charset override (`SS2`/`SS3`), consumed by the next printed char.
+    single_shift: Option<usize>,
     default_cursor_shape: CursorShape,
+    default_cursor_blink: bool,
     cursor_shape: CursorShape,
+    /// True if `CSI ?25l` hid the cursor since the previous snapshot.
+    cursor_hidden_in_frame: bool,
     title: String,
     title_dirty: bool,
     responses: Vec<u8>,
     events: Vec<TermEvent>,
+    /// Last printed grapheme cluster base char for `REP` (`CSI Ps b`), cleared by controls/escapes.
     last_char: Option<char>,
+    /// Combining/joined tail of `last_char` (reused allocation, empty in the ASCII/BMP fast path).
+    last_grapheme_extra: String,
     /// Cell that combining characters attach to.
     last_cluster: Option<(usize, usize)>,
     last_was_zwj: bool,
+    /// True when the last character in `last_cluster` was an Indic virama (GB9c).
+    last_was_virama: bool,
     sync_started: Option<Instant>,
+    /// Set when `SYNC_TIMEOUT` expires without clearing `Modes::SYNC_OUTPUT`.
+    sync_timed_out: bool,
+    /// Set whenever `CSI ?2026l` ends a synchronized output block.
+    sync_ended: bool,
+    /// East Asian ambiguous-width character width (`1` or `2`).
+    ambiguous_width: u8,
+    /// Shared Sixel color palette when `SIXEL_PRIVATE_PALETTE` (`?1070`) is off.
+    sixel_shared_palette: Option<Vec<[u8; 3]>>,
     max_scrollback: usize,
     default_palette: Palette,
     palette: Palette,
@@ -317,6 +381,8 @@ pub struct Terminal {
     progress_shown: bool,
     /// A mouse pointer shape (`OSC 22`) is set: leaving the alternate screen or a reset clears it.
     pointer_shape_set: bool,
+    /// OSC 22 pointer shape stack (`>name` pushes, `<` pops).
+    pointer_stack: Vec<String>,
     /// iTerm2 image arriving with `MultipartFile`, still base64 encoded.
     multipart_image: Option<(InlineImageArgs, Vec<u8>)>,
     /// Scaled text (OSC 66) was written, so writes must check for it.
@@ -326,8 +392,12 @@ pub struct Terminal {
     /// xterm `modifyOtherKeys` level (`CSI > 4 ; level m`), 0 when off.
     modify_other_keys: u8,
     dcs: Option<DcsRequest>,
-    links: Vec<Hyperlink>,
-    link_ids: std::collections::HashMap<(Option<String>, String), u16>,
+    /// Hyperlink table indexed by `id - 1` (slot `None` = freed for reuse).
+    links: Vec<Option<Hyperlink>>,
+    /// Order in which hyperlink slots were allocated, for FIFO eviction at `MAX_HYPERLINKS`.
+    link_order: VecDeque<u16>,
+    /// Deduplication map for explicit `id=` hyperlinks only (anonymous links are never merged).
+    link_ids: std::collections::HashMap<(String, String), u16>,
     title_stack: Vec<String>,
     extended: ExtendedTable,
     stats: Stats,
@@ -348,20 +418,33 @@ impl Terminal {
             scroll_bottom: rows - 1,
             scroll_left: 0,
             scroll_right: cols - 1,
-            modes: Modes::AUTOWRAP | Modes::CURSOR_VISIBLE | Modes::ALTERNATE_SCROLL | Modes::GRAPHEME_CLUSTERS,
+            modes: Modes::AUTOWRAP
+                | Modes::CURSOR_VISIBLE
+                | Modes::ALTERNATE_SCROLL
+                | Modes::GRAPHEME_CLUSTERS
+                | Modes::SIXEL_PRIVATE_PALETTE,
             tabs: default_tabs(cols),
-            charsets: [Charset::Ascii; 2],
+            charsets: [Charset::Ascii; 4],
             active_charset: 0,
+            single_shift: None,
             default_cursor_shape: CursorShape::Block,
+            default_cursor_blink: false,
             cursor_shape: CursorShape::Block,
+            cursor_hidden_in_frame: false,
             title: String::new(),
             title_dirty: false,
             responses: Vec::new(),
             events: Vec::new(),
             last_char: None,
+            last_grapheme_extra: String::new(),
             last_cluster: None,
             last_was_zwj: false,
+            last_was_virama: false,
             sync_started: None,
+            sync_timed_out: false,
+            sync_ended: false,
+            ambiguous_width: 1,
+            sixel_shared_palette: None,
             max_scrollback,
             default_palette: Palette::default(),
             palette: Palette::default(),
@@ -379,12 +462,14 @@ impl Terminal {
             notification: None,
             progress_shown: false,
             pointer_shape_set: false,
+            pointer_stack: Vec::new(),
             multipart_image: None,
             multicell: false,
             keyboard: [Vec::new(), Vec::new()],
             modify_other_keys: 0,
             dcs: None,
             links: Vec::new(),
+            link_order: VecDeque::new(),
             link_ids: std::collections::HashMap::new(),
             title_stack: Vec::new(),
             extended: ExtendedTable::new(),
@@ -435,6 +520,16 @@ impl Terminal {
             self.cursor_shape = shape;
         }
         self.default_cursor_shape = shape;
+    }
+
+    /// Sets the default blinking state restored by `DECSCUSR 0` (`CSI 0 q`).
+    pub fn set_default_cursor_blink(&mut self, blinking: bool) {
+        self.default_cursor_blink = blinking;
+    }
+
+    /// Sets the cell width (`1` or `2`) for East Asian ambiguous-width characters.
+    pub fn set_ambiguous_width(&mut self, width: u8) {
+        self.ambiguous_width = if width == 2 { 2 } else { 1 };
     }
 
     pub fn title(&self) -> &str {
@@ -504,9 +599,32 @@ impl Terminal {
             && grid.display_offset() == 0
             && grid.viewport_line(0) - snapshot.top_line == scrolled as i64;
         let full = resized || (scrolled > 0 && !follows);
+        let region_shift = if !full
+            && !follows
+            && snapshot.alt_screen == (self.active == ALTERNATE)
+            && snapshot.display_offset == 0
+            && grid.display_offset() == 0
+        {
+            grid.region_scrolled().filter(|&(top, bottom, shift)| {
+                top < bottom && bottom < rows && shift != 0 && shift.unsigned_abs() < bottom + 1 - top
+            })
+        } else {
+            None
+        };
         snapshot.shift = if follows { scrolled } else { 0 };
+        snapshot.region_shift = region_shift;
+        snapshot.cursor_hidden_in_frame = std::mem::take(&mut self.cursor_hidden_in_frame);
+        snapshot.scroll_left = self.scroll_left;
         snapshot.rows.resize_with(rows, || crate::grid::Row::new(0));
         snapshot.rows.rotate_left(snapshot.shift);
+        if let Some((top, bottom, delta)) = region_shift {
+            let n = delta.unsigned_abs();
+            if delta > 0 {
+                snapshot.rows[top..=bottom].rotate_left(n);
+            } else {
+                snapshot.rows[top..=bottom].rotate_right(n);
+            }
+        }
         snapshot.damaged.resize(rows, false);
         for y in 0..rows {
             let damaged = full || grid.is_damaged(y);
@@ -585,7 +703,7 @@ impl Terminal {
 
     /// Target of hyperlink `id` from [`Extended::link`].
     pub fn hyperlink(&self, id: u16) -> Option<&Hyperlink> {
-        id.checked_sub(1).and_then(|i| self.links.get(usize::from(i)))
+        id.checked_sub(1).and_then(|i| self.links.get(usize::from(i))?.as_ref())
     }
 
     /// The link at an absolute cell position: OSC 8 hyperlinks first, then URLs,
@@ -779,33 +897,58 @@ impl Terminal {
     }
 
     fn intern_link(&mut self, id: Option<String>, uri: String) -> u16 {
-        let key = (id, uri);
-        if let Some(&link) = self.link_ids.get(&key) {
-            return link;
+        // Explicit `id=` links deduplicate on `(id, uri)`; anonymous links
+        // (`id == None`) always get a distinct id per OSC 8 and tmux `hyperlinks.c`.
+        if let Some(ref explicit_id) = id {
+            let key = (explicit_id.clone(), uri.clone());
+            if let Some(&link) = self.link_ids.get(&key) {
+                return link;
+            }
         }
-        if self.links.len() >= usize::from(u16::MAX - 1) {
+        let slot = if self.links.len() < MAX_HYPERLINKS {
+            self.links.push(None);
+            self.links.len() as u16
+        } else if let Some(oldest) = self.link_order.pop_front() {
+            if let Some(Some(prev)) = self.links.get_mut(usize::from(oldest - 1))
+                && let Some(prev_id) = prev.id.take()
+            {
+                self.link_ids.remove(&(prev_id, std::mem::take(&mut prev.uri)));
+            }
+            oldest
+        } else {
             return 0;
+        };
+        if let Some(ref explicit_id) = id {
+            self.link_ids.insert((explicit_id.clone(), uri.clone()), slot);
         }
-        self.links.push(Hyperlink { id: key.0.clone(), uri: key.1.clone() });
-        let link = self.links.len() as u16;
-        self.link_ids.insert(key, link);
-        link
+        self.links[usize::from(slot - 1)] = Some(Hyperlink { id, uri });
+        self.link_order.push_back(slot);
+        slot
     }
 
-    /// Shell integration marks (OSC 133): A prompt start, B prompt end, C command start, D command end.
+    /// Shell integration marks (OSC 133): A/N/P prompt start, B/I prompt end, C command start, D command end.
     fn shell_mark(&mut self, kind: Option<u8>, rest: &[&[u8]]) {
         if self.active != PRIMARY {
             return;
         }
         let line = self.grids[PRIMARY].screen_line(self.cursor.row);
+        let param_value = |key: &[u8]| -> Option<&[u8]> {
+            rest.iter().find_map(|part| {
+                part.split(|&b| b == b':')
+                    .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix(b"=")))
+            })
+        };
         match kind {
-            Some(b'A') => {
+            Some(b'A' | b'N' | b'P') => {
+                // Secondary/continuation prompts (`k=s` / `k=c`) do not start a new command mark.
+                if matches!(param_value(b"k"), Some(b"s" | b"c")) {
+                    return;
+                }
                 // The shell is back: whatever reported progress has ended, maybe without saying so.
                 self.set_progress(Progress::Hidden);
                 self.prompt_line = Some(line);
                 self.prompt_end = None;
-                self.prompt_click =
-                    rest.iter().any(|part| part.split(|&b| b == b':').any(|kv| kv == b"click_events=1"));
+                self.prompt_click = param_value(b"click_events") == Some(b"1");
                 // A prompt redrawn in place, or after the screen was cleared, replaces later marks.
                 while self.marks.back().is_some_and(|m| m.prompt >= line) {
                     self.marks.pop_back();
@@ -820,10 +963,11 @@ impl Terminal {
                     exit_code: None,
                 });
             }
-            Some(b'B') => {
+            Some(b'B' | b'I') => {
                 self.prompt_end = Some((line, self.cursor.col));
             }
             Some(b'C') => {
+                let _ = param_value(b"cmdline_url");
                 self.prompt_line = None;
                 self.prompt_end = None;
                 self.prompt_click = false;
@@ -1083,16 +1227,21 @@ impl Terminal {
                     (Flags::DIM, "2"),
                     (Flags::ITALIC, "3"),
                     (Flags::UNDERLINE, "4"),
+                    (Flags::DOUBLE_UNDERLINE, "4:2"),
+                    (Flags::CURLY_UNDERLINE, "4:3"),
+                    (Flags::DOTTED_UNDERLINE, "4:4"),
+                    (Flags::DASHED_UNDERLINE, "4:5"),
                     (Flags::BLINK, "5"),
                     (Flags::INVERSE, "7"),
                     (Flags::HIDDEN, "8"),
                     (Flags::STRIKETHROUGH, "9"),
+                    (Flags::OVERLINE, "53"),
                 ] {
                     if pen.flags.contains(flag) {
                         attrs.push(code.into());
                     }
                 }
-                for (color, base) in [(pen.fg, 38), (pen.bg, 48)] {
+                for (color, base) in [(pen.fg, 38), (pen.bg, 48), (self.cursor.underline_color, 58)] {
                     match color.kind() {
                         crate::ColorKind::Indexed(i) => attrs.push(format!("{base}:5:{i}")),
                         crate::ColorKind::Rgb(r, g, b) => attrs.push(format!("{base}:2::{r}:{g}:{b}")),
@@ -1129,9 +1278,8 @@ impl Terminal {
         std::mem::take(&mut self.events)
     }
 
-    /// Answers an OSC 52 clipboard read.
-    pub fn clipboard_reply(&mut self, primary: bool, text: &str, terminator: &str) {
-        let target = if primary { 'p' } else { 'c' };
+    /// Answers an OSC 52 clipboard read, echoing the requested target.
+    pub fn clipboard_reply(&mut self, target: &str, text: &str, terminator: &str) {
         let encoded = base64::engine::general_purpose::STANDARD.encode(text);
         self.respond(format!("\x1b]52;{target};{encoded}{terminator}").as_bytes());
     }
@@ -1235,17 +1383,25 @@ impl Terminal {
         (!text.is_empty()).then_some(text)
     }
 
-    /// True while synchronized output holds back rendering. Expires on its own.
+    /// True while synchronized output holds back rendering. Expires on its own
+    /// without clearing `Modes::SYNC_OUTPUT` so `DECRQM ?2026$p` stays accurate.
     pub fn sync_blocked(&mut self) -> bool {
+        if self.sync_timed_out {
+            return false;
+        }
         match self.sync_started {
             Some(start) if start.elapsed() < SYNC_TIMEOUT => true,
             Some(_) => {
-                self.sync_started = None;
-                self.modes.remove(Modes::SYNC_OUTPUT);
+                self.sync_timed_out = true;
                 false
             }
             None => false,
         }
+    }
+
+    /// Returns whether a synchronized output block (`CSI ?2026l`) ended since the last call.
+    pub fn take_sync_ended(&mut self) -> bool {
+        std::mem::take(&mut self.sync_ended)
     }
 
     /// Scrolls the viewport through history. Positive `delta` goes back in time.
@@ -1422,18 +1578,24 @@ impl Terminal {
     }
 
     fn tab_forward(&mut self, n: usize) {
-        let cols = self.line_cols(self.cursor.row);
+        let line_cols = self.line_cols(self.cursor.row);
+        let limit = if self.has_h_margins() && self.cursor.col <= self.scroll_right {
+            (self.scroll_right + 1).min(line_cols)
+        } else {
+            line_cols
+        };
         for _ in 0..n {
-            let next = (self.cursor.col + 1..cols).find(|&c| self.tabs[c]);
-            self.cursor.col = next.unwrap_or(cols - 1);
+            let next = (self.cursor.col + 1..limit).find(|&c| self.tabs[c]);
+            self.cursor.col = next.unwrap_or(limit - 1);
         }
         self.cursor.pending_wrap = false;
     }
 
     fn tab_back(&mut self, n: usize) {
+        let left = if self.has_h_margins() && self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
         for _ in 0..n {
-            let prev = (0..self.cursor.col).rev().find(|&c| self.tabs[c]);
-            self.cursor.col = prev.unwrap_or(0);
+            let prev = (left..self.cursor.col).rev().find(|&c| self.tabs[c]);
+            self.cursor.col = prev.unwrap_or(left);
         }
         self.cursor.pending_wrap = false;
     }
@@ -1488,19 +1650,24 @@ impl Terminal {
     fn erase_images_slow(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) {
         let top = self.grids[self.active].screen_line(0);
         let lines = top + rows.start as i64..top + rows.end as i64;
-        self.graphics.erase_cells(lines, cols, self.active == ALTERNATE);
-    }
-
-    /// Scrolling part of the screen moves text past images, which stay put.
-    fn erase_images_in_scroll_region(&mut self) {
-        if self.scroll_top > 0 || self.scroll_bottom + 1 < self.rows() || self.has_h_margins() {
-            self.erase_images(self.scroll_top..self.scroll_bottom + 1, self.scroll_left..self.scroll_right + 1);
-        }
+        self.graphics.erase_cells(lines, cols, self.active == ALTERNATE, self.cell_pixels);
     }
 
     fn scroll_up(&mut self, n: usize) {
-        self.erase_images_in_scroll_region();
         let blank = self.blank();
+        let full_screen = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows() && !self.has_h_margins();
+        if !full_screen {
+            let top = self.grids[self.active].screen_line(self.scroll_top);
+            let bottom = self.grids[self.active].screen_line(self.scroll_bottom);
+            let clamped = n.min(self.scroll_bottom + 1 - self.scroll_top);
+            self.graphics.scroll_region(
+                top,
+                bottom,
+                self.scroll_left..self.scroll_right + 1,
+                -(clamped as i64),
+                self.active == ALTERNATE,
+            );
+        }
         if self.has_h_margins() {
             self.grids[self.active].scroll_up_region(
                 self.scroll_top,
@@ -1525,8 +1692,17 @@ impl Terminal {
     }
 
     fn scroll_down(&mut self, n: usize) {
-        self.erase_images_in_scroll_region();
         let blank = self.blank();
+        let top = self.grids[self.active].screen_line(self.scroll_top);
+        let bottom = self.grids[self.active].screen_line(self.scroll_bottom);
+        let clamped = n.min(self.scroll_bottom + 1 - self.scroll_top);
+        self.graphics.scroll_region(
+            top,
+            bottom,
+            self.scroll_left..self.scroll_right + 1,
+            clamped as i64,
+            self.active == ALTERNATE,
+        );
         if self.has_h_margins() {
             self.grids[self.active].scroll_down_region(
                 self.scroll_top,
@@ -1548,52 +1724,87 @@ impl Terminal {
         repair_wide(self.grids[self.active].row_mut(row), col, width);
     }
 
-    fn translate(&self, c: char) -> char {
-        if self.charsets[self.active_charset] != Charset::DecSpecial {
-            return c;
-        }
-        match c {
-            '`' => '◆',
-            'a' => '▒',
-            'b' => '␉',
-            'c' => '␌',
-            'd' => '␍',
-            'e' => '␊',
-            'f' => '°',
-            'g' => '±',
-            'h' => '␤',
-            'i' => '␋',
-            'j' => '┘',
-            'k' => '┐',
-            'l' => '┌',
-            'm' => '└',
-            'n' => '┼',
-            'o' => '⎺',
-            'p' => '⎻',
-            'q' => '─',
-            'r' => '⎼',
-            's' => '⎽',
-            't' => '├',
-            'u' => '┤',
-            'v' => '┴',
-            'w' => '┬',
-            'x' => '│',
-            'y' => '≤',
-            'z' => '≥',
-            '{' => 'π',
-            '|' => '≠',
-            '}' => '£',
-            '~' => '·',
-            _ => c,
+    fn translate(&mut self, c: char) -> char {
+        let slot = self.single_shift.take().unwrap_or(self.active_charset);
+        match self.charsets[slot] {
+            Charset::Ascii => c,
+            Charset::Uk => {
+                if c == '#' {
+                    '£'
+                } else {
+                    c
+                }
+            }
+            Charset::DecSpecial => match c {
+                '_' => ' ',
+                '`' => '◆',
+                'a' => '▒',
+                'b' => '␉',
+                'c' => '␌',
+                'd' => '␍',
+                'e' => '␊',
+                'f' => '°',
+                'g' => '±',
+                'h' => '␤',
+                'i' => '␋',
+                'j' => '┘',
+                'k' => '┐',
+                'l' => '┌',
+                'm' => '└',
+                'n' => '┼',
+                'o' => '⎺',
+                'p' => '⎻',
+                'q' => '─',
+                'r' => '⎼',
+                's' => '⎽',
+                't' => '├',
+                'u' => '┤',
+                'v' => '┴',
+                'w' => '┬',
+                'x' => '│',
+                'y' => '≤',
+                'z' => '≥',
+                '{' => 'π',
+                '|' => '≠',
+                '}' => '£',
+                '~' => '·',
+                _ => c,
+            },
         }
     }
 
-    /// Whether a printable character continues the previous cluster: after a
-    /// zero width joiner, or as the second regional indicator of a flag.
+    /// Whether a printable character continues the previous cluster: after ZWJ,
+    /// as the second regional indicator of a flag, as a skin-tone modifier on an
+    /// emoji base, as Hangul Jamo composition, or as an Indic GB9c conjunct.
     fn joins_cluster(&self, c: char) -> bool {
-        self.modes.contains(Modes::GRAPHEME_CLUSTERS)
-            && self.last_cluster.is_some()
-            && ((self.last_was_zwj && !c.is_ascii()) || (is_regional_indicator(c) && self.pending_regional_indicator()))
+        if !self.modes.contains(Modes::GRAPHEME_CLUSTERS) {
+            return false;
+        }
+        let Some((row, col)) = self.last_cluster else { return false };
+        if self.last_was_zwj && !c.is_ascii() {
+            return true;
+        }
+        if is_regional_indicator(c) && self.pending_regional_indicator() {
+            return true;
+        }
+        if is_skin_tone_modifier(c) && self.last_cluster_base(row, col).is_some_and(is_emoji_modifier_base) {
+            return true;
+        }
+        if is_hangul_jamo_extend(c) && self.last_cluster_base(row, col).is_some_and(is_hangul_jamo_base) {
+            return true;
+        }
+        if self.last_was_virama && is_indic_consonant(c) {
+            return true;
+        }
+        false
+    }
+
+    fn last_cluster_base(&self, row: usize, col: usize) -> Option<char> {
+        let grid = &self.grids[self.active];
+        if row >= grid.rows() || col >= grid.cols() {
+            return None;
+        }
+        Some(grid.row(row).cells[col].ch)
     }
 
     /// Whether the last written cell holds a lone regional indicator (first half of a flag).
@@ -1611,17 +1822,87 @@ impl Terminal {
     fn append_to_cluster(&mut self, c: char) {
         let Some((row, col)) = self.last_cluster else {
             self.last_was_zwj = false;
+            self.last_was_virama = false;
             return;
         };
-        let cols = self.cols();
+        let line_cols = self.line_cols(row);
+        let cols = if self.has_h_margins() && col <= self.scroll_right {
+            (self.scroll_right + 1).min(line_cols)
+        } else {
+            line_cols
+        };
         if row >= self.rows() || col >= cols {
             return;
         }
+        if self.last_char.is_some() {
+            self.last_grapheme_extra.push(c);
+        }
+        let base_ch = self.grids[self.active].row(row).cells[col].ch;
+        let is_wide = self.grids[self.active].row(row).cells[col].flags.contains(Flags::WIDE);
+
+        // VS15 (`U+FE0E`) requests text (narrow) presentation for an emoji-wide cell.
+        if c == '\u{FE0E}' && self.modes.contains(Modes::GRAPHEME_CLUSTERS) && is_wide && is_vs16_emoji_base(base_ch) {
+            let line = self.grids[self.active].row_mut(row);
+            line.push_combining(col, c);
+            line.cells[col].flags.remove(Flags::WIDE);
+            if col + 1 < cols && line.cells[col + 1].flags.contains(Flags::WIDE_SPACER) {
+                line.cells[col + 1] = Cell { ch: '\0', flags: Flags::empty(), ..line.cells[col + 1] };
+            }
+            if self.cursor.row == row
+                && (self.cursor.col == col + 2
+                    || (self.cursor.col == cols - 1 && self.cursor.pending_wrap && col + 2 == cols))
+            {
+                self.cursor.col = col + 1;
+                self.cursor.pending_wrap = false;
+            }
+            self.last_was_zwj = false;
+            self.last_was_virama = false;
+            return;
+        }
+
+        let want_widen = self.modes.contains(Modes::GRAPHEME_CLUSTERS)
+            && !is_wide
+            && ((c == '\u{FE0F}' && is_vs16_emoji_base(base_ch))
+                || is_regional_indicator(c)
+                || is_skin_tone_modifier(c));
+
+        // Widening at the last column with autowrap moves the 2-cell cluster
+        // to the start of the next line (matching tmux `screen-write.c:3398`).
+        if want_widen && col + 1 >= cols && self.modes.contains(Modes::AUTOWRAP) && cols >= 2 {
+            let saved_cell = self.grids[self.active].row(row).cells[col];
+            let mut extra = self.grids[self.active].row(row).combining(col).map(str::to_owned).unwrap_or_default();
+            extra.push(c);
+            let blank = self.blank();
+            self.grids[self.active].erase(row, col..cols, blank);
+            self.cursor.row = row;
+            self.cursor.col = cols - 1;
+            self.wrap();
+            let (new_row, new_col) = (self.cursor.row, self.cursor.col);
+            self.erase_images(new_row..new_row + 1, new_col..new_col + 2);
+            let line = self.grids[self.active].row_mut(new_row);
+            repair_wide(line, new_col, 2);
+            line.touch(new_col, new_col + 2);
+            line.cells[new_col] = Cell { flags: saved_cell.flags | Flags::WIDE | Flags::GRAPHEME, ..saved_cell };
+            for ch in extra.chars() {
+                line.push_combining(new_col, ch);
+            }
+            line.cells[new_col + 1] =
+                Cell { ch: '\0', flags: (saved_cell.flags - Flags::CONTENT_MASK) | Flags::WIDE_SPACER, ..saved_cell };
+            self.last_cluster = Some((new_row, new_col));
+            if new_col + 2 >= cols {
+                self.cursor.col = cols - 1;
+                self.cursor.pending_wrap = true;
+            } else {
+                self.cursor.col = new_col + 2;
+                self.cursor.pending_wrap = false;
+            }
+            self.last_was_zwj = c == '\u{200D}';
+            self.last_was_virama = is_indic_virama(c);
+            return;
+        }
+
         let line = self.grids[self.active].row_mut(row);
-        let widen = (c == '\u{FE0F}' || is_regional_indicator(c))
-            && self.modes.contains(Modes::GRAPHEME_CLUSTERS)
-            && !line.cells[col].flags.contains(Flags::WIDE)
-            && col + 1 < cols;
+        let widen = want_widen && col + 1 < cols;
         line.push_combining(col, c);
         if widen {
             if col + 2 < cols && line.cells[col + 1].flags.contains(Flags::WIDE) {
@@ -1643,6 +1924,7 @@ impl Terminal {
             }
         }
         self.last_was_zwj = c == '\u{200D}';
+        self.last_was_virama = is_indic_virama(c);
     }
 
     fn write_char(&mut self, c: char, width: usize) {
@@ -1768,7 +2050,7 @@ impl Terminal {
         let mut clusters: Vec<(String, u8)> = Vec::new();
         let mut after_joiner = false;
         for c in text.chars() {
-            let width = char_width(c).unwrap_or(0) as u8;
+            let width = char_width(c, self.ambiguous_width).unwrap_or(0) as u8;
             let flag_pair = is_regional_indicator(c)
                 && clusters.last().is_some_and(|(s, _)| s.chars().count() == 1 && s.starts_with(is_regional_indicator));
             match clusters.last_mut() {
@@ -1838,6 +2120,7 @@ impl Terminal {
         }
         self.last_cluster = None;
         self.last_char = None;
+        self.last_grapheme_extra.clear();
         if col + block_cols >= cols {
             self.cursor.col = cols - 1;
             self.cursor.pending_wrap = true;
@@ -1966,34 +2249,43 @@ impl Terminal {
         self.cursor.pending_wrap = false;
     }
 
-    /// Fill rectangular area (DECFRA, `CSI Pc ; Pt ; Pl ; Pb ; Pr $ x`).
-    fn fill_rect(&mut self, params: &Params) {
-        let code = params.raw(0).unwrap_or(0);
-        let ch = match code {
-            0 => ' ',
-            0x20..=0x7e => char::from(code as u8),
-            _ => return,
-        };
+    /// Resolves `(top, left, bottom, right)` rectangle coordinates for VT420 rect ops.
+    fn rect_bounds(&self, params: &Params, offset: usize) -> Option<(usize, usize, usize, usize)> {
         let (rows, cols) = (self.rows(), self.cols());
         let (row_off, col_off, max_row, max_col) = if self.modes.contains(Modes::ORIGIN) {
             (self.scroll_top, self.scroll_left, self.scroll_bottom, self.scroll_right)
         } else {
             (0, 0, rows - 1, cols - 1)
         };
-        let top = (row_off + params.get_or(1, 1) as usize - 1).min(max_row);
-        let left = (col_off + params.get_or(2, 1) as usize - 1).min(max_col);
-        let bottom = (row_off + params.get_or(3, (max_row - row_off + 1) as u16) as usize - 1).min(max_row);
-        let right = (col_off + params.get_or(4, (max_col - col_off + 1) as u16) as usize - 1).min(max_col);
-        if top > bottom || left > right {
-            return;
-        }
+        let top = (row_off + params.get_or(offset, 1) as usize - 1).min(max_row);
+        let left = (col_off + params.get_or(offset + 1, 1) as usize - 1).min(max_col);
+        let bottom =
+            (row_off + params.get_or(offset + 2, (max_row - row_off + 1) as u16) as usize - 1).min(max_row);
+        let right = (col_off + params.get_or(offset + 3, (max_col - col_off + 1) as u16) as usize - 1).min(max_col);
+        (top <= bottom && left <= right).then_some((top, left, bottom, right))
+    }
+
+    /// Fill rectangular area (DECFRA, `CSI Pc ; Pt ; Pl ; Pb ; Pr $ x`).
+    fn fill_rect(&mut self, params: &Params) {
+        let code = params.raw(0).unwrap_or(0);
+        let ch = match code {
+            0 => ' ',
+            0x20..=0x7e | 0xa0..=0xff => char::from(code as u8),
+            _ => return,
+        };
+        let Some((top, left, bottom, right)) = self.rect_bounds(params, 1) else { return };
+        let cols = self.cols();
         self.erase_images(top..bottom + 1, left..right + 1);
         if self.multicell {
             for r in top..=bottom {
                 self.clear_multicells(r, left, right + 1 - left);
             }
         }
-        let fill = Cell { ch, ..self.cursor.pen };
+        let fill = if ch == ' ' && self.cursor.pen == Cell::BLANK {
+            Cell::BLANK
+        } else {
+            Cell { ch, ..self.cursor.pen }
+        };
         let grid = &mut self.grids[self.active];
         for r in top..=bottom {
             let line = grid.row_mut(r);
@@ -2004,7 +2296,118 @@ impl Terminal {
                 line.wrapped = false;
             }
         }
-        grid.damage_all();
+    }
+
+    /// Erase rectangular area (DECERA `$ z` / DECSERA `$ {`).
+    fn erase_rect(&mut self, params: &Params) {
+        let Some((top, left, bottom, right)) = self.rect_bounds(params, 0) else { return };
+        self.erase_images(top..bottom + 1, left..right + 1);
+        if self.multicell {
+            for r in top..=bottom {
+                self.clear_multicells(r, left, right + 1 - left);
+            }
+        }
+        let blank = self.blank();
+        for r in top..=bottom {
+            self.grids[self.active].erase(r, left..right + 1, blank);
+        }
+    }
+
+    /// Copy rectangular area (DECCRA, `CSI Pts;Pls;Pbs;Prs;Pps;Ptd;Pld;Ppd $ v`).
+    fn copy_rect(&mut self, params: &Params) {
+        let Some((src_top, src_left, src_bottom, src_right)) = self.rect_bounds(params, 0) else { return };
+        let (rows, cols) = (self.rows(), self.cols());
+        let (row_off, col_off, max_row, max_col) = if self.modes.contains(Modes::ORIGIN) {
+            (self.scroll_top, self.scroll_left, self.scroll_bottom, self.scroll_right)
+        } else {
+            (0, 0, rows - 1, cols - 1)
+        };
+        let dst_top = (row_off + params.get_or(5, 1) as usize - 1).min(max_row);
+        let dst_left = (col_off + params.get_or(6, 1) as usize - 1).min(max_col);
+        let height = (src_bottom - src_top + 1).min(max_row - dst_top + 1);
+        let width = (src_right - src_left + 1).min(max_col - dst_left + 1);
+        if height == 0 || width == 0 {
+            return;
+        }
+        let captured: Vec<Vec<Cell>> = (src_top..src_top + height)
+            .map(|r| self.grids[self.active].row(r).cells[src_left..src_left + width].to_vec())
+            .collect();
+        self.erase_images(dst_top..dst_top + height, dst_left..dst_left + width);
+        let grid = &mut self.grids[self.active];
+        for (dy, mut cells) in captured.into_iter().enumerate() {
+            if let Some(first) = cells.first_mut()
+                && first.flags.contains(Flags::WIDE_SPACER)
+            {
+                *first = Cell::BLANK;
+            }
+            if let Some(last) = cells.last_mut()
+                && last.flags.contains(Flags::WIDE)
+            {
+                *last = Cell::BLANK;
+            }
+            let line = grid.row_mut(dst_top + dy);
+            repair_wide(line, dst_left, width);
+            line.touch(dst_left, dst_left + width);
+            line.cells[dst_left..dst_left + width].copy_from_slice(&cells);
+        }
+    }
+
+    /// Change/Reverse attributes in rectangular area (DECCARA `$ r` / DECRARA `$ t`).
+    fn modify_rect_attrs(&mut self, params: &Params, reverse: bool) {
+        let Some((top, left, bottom, right)) = self.rect_bounds(params, 0) else { return };
+        let attrs: Vec<u16> = params.groups().skip(4).map(|g| g[0]).collect();
+        let rect_mode = self.modes.contains(Modes::RECT_ATTR_SCOPE);
+        let cols = self.cols();
+        let grid = &mut self.grids[self.active];
+        for r in top..=bottom {
+            let start = if rect_mode || r == top { left } else { 0 };
+            let end = if rect_mode || r == bottom { right } else { cols - 1 };
+            let line = grid.row_mut(r);
+            for cell in &mut line.cells[start..=end] {
+                for &attr in &attrs {
+                    if reverse {
+                        match attr {
+                            0 => cell.flags.toggle(Flags::BOLD | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE),
+                            1 => cell.flags.toggle(Flags::BOLD),
+                            4 => cell.flags.toggle(Flags::UNDERLINE),
+                            5 => cell.flags.toggle(Flags::BLINK),
+                            7 => cell.flags.toggle(Flags::INVERSE),
+                            _ => {}
+                        }
+                    } else {
+                        match attr {
+                            0 => cell.flags.remove(Flags::BOLD | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE),
+                            1 => cell.flags.insert(Flags::BOLD),
+                            4 => cell.flags.insert(Flags::UNDERLINE),
+                            5 => cell.flags.insert(Flags::BLINK),
+                            7 => cell.flags.insert(Flags::INVERSE),
+                            22 => cell.flags.remove(Flags::BOLD),
+                            24 => cell.flags.remove(Flags::ANY_UNDERLINE),
+                            25 => cell.flags.remove(Flags::BLINK),
+                            27 => cell.flags.remove(Flags::INVERSE),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Request checksum of rectangular area (DECRQCRA, `CSI Pid;Pp;Pt;Pl;Pb;Pr * y`).
+    fn rect_checksum(&mut self, params: &Params) {
+        let pid = params.raw(0).unwrap_or(0);
+        let mut sum: u16 = 0;
+        if let Some((top, left, bottom, right)) = self.rect_bounds(params, 2) {
+            let grid = &self.grids[self.active];
+            for r in top..=bottom {
+                let row = grid.row(r);
+                for cell in &row.cells[left..=right] {
+                    let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                    sum = sum.wrapping_add(u32::from(ch) as u16);
+                }
+            }
+        }
+        self.respond(format!("\x1bP{pid}!~{sum:04X}\x1b\\").as_bytes());
     }
 
     // ----- state save / restore -----------------------------------------------
@@ -2040,11 +2443,16 @@ impl Terminal {
         if target != self.active {
             self.active = target;
             self.modes.set(Modes::ALT_SCREEN, alternate);
+            self.scroll_top = 0;
+            self.scroll_bottom = self.rows() - 1;
+            self.scroll_left = 0;
+            self.scroll_right = self.cols() - 1;
             self.grids[target].damage_all();
             self.selection = None;
             if !alternate {
                 self.graphics.clear_alt_screen();
                 self.keyboard[ALTERNATE].clear();
+                self.pointer_stack.clear();
                 if self.pointer_shape_set {
                     self.pointer_shape_set = false;
                     self.events.push(TermEvent::PointerShape(String::new()));
@@ -2061,37 +2469,47 @@ impl Terminal {
     }
 
     /// Soft terminal reset (DECSTR, `CSI ! p`): resets modes, margins,
-    /// charsets, pen and saved cursor without clearing the screen or history.
+    /// charsets, pen, keyboard protocol stack, and saved cursor without
+    /// clearing the screen or history.
     fn soft_reset(&mut self) {
-        self.modes.insert(Modes::AUTOWRAP | Modes::CURSOR_VISIBLE);
+        self.modes.insert(Modes::AUTOWRAP | Modes::CURSOR_VISIBLE | Modes::SIXEL_PRIVATE_PALETTE);
         self.modes.remove(
             Modes::ORIGIN
                 | Modes::INSERT
                 | Modes::APP_CURSOR
                 | Modes::APP_KEYPAD
+                | Modes::APP_ESCAPE
                 | Modes::LINEFEED_NEWLINE
                 | Modes::CURSOR_BLINK
-                | Modes::DECLRMM,
+                | Modes::DECLRMM
+                | Modes::SIXEL_DISPLAY
+                | Modes::SIXEL_CURSOR_RIGHT
+                | Modes::RECT_ATTR_SCOPE,
         );
         self.scroll_top = 0;
         self.scroll_bottom = self.rows() - 1;
         self.scroll_left = 0;
         self.scroll_right = self.cols() - 1;
-        self.charsets = [Charset::Ascii; 2];
+        self.charsets = [Charset::Ascii; 4];
         self.active_charset = 0;
+        self.single_shift = None;
         self.cursor.pen = Cell::BLANK;
         self.cursor.underline_color = Color::DEFAULT;
         self.cursor.link = 0;
         self.cursor.link_extended = 0;
         self.cursor.pending_wrap = false;
         self.cursor_shape = self.default_cursor_shape;
+        self.modes.set(Modes::CURSOR_BLINK, self.default_cursor_blink);
         self.saved[self.active] = None;
+        self.keyboard[self.active].clear();
         self.modify_other_keys = 0;
     }
 
     fn reset(&mut self) {
         let title = std::mem::take(&mut self.title);
         let shape = self.default_cursor_shape;
+        let blink = self.default_cursor_blink;
+        let ambiguous_width = self.ambiguous_width;
         let palette = self.default_palette;
         let generation = self.palette_generation + 1;
         let cell_pixels = self.cell_pixels;
@@ -2111,7 +2529,10 @@ impl Terminal {
         }
         self.extended = extended;
         self.default_cursor_shape = shape;
+        self.default_cursor_blink = blink;
         self.cursor_shape = shape;
+        self.modes.set(Modes::CURSOR_BLINK, blink);
+        self.ambiguous_width = ambiguous_width;
         self.title = title;
         self.default_palette = palette;
         self.palette = palette;
@@ -2126,7 +2547,30 @@ impl Terminal {
         match mode {
             4 => self.modes.set(Modes::INSERT, on),
             20 => self.modes.set(Modes::LINEFEED_NEWLINE, on),
+            // ANSI mode 34: cursor very visible (normal vs very visible); accepted silently.
+            34 => {}
             _ => self.unhandled(format_args!("ANSI mode {mode}")),
+        }
+    }
+
+    fn ansi_mode_state(&self, mode: u16) -> u8 {
+        match mode {
+            4 => {
+                if self.modes.contains(Modes::INSERT) {
+                    1
+                } else {
+                    2
+                }
+            }
+            20 => {
+                if self.modes.contains(Modes::LINEFEED_NEWLINE) {
+                    1
+                } else {
+                    2
+                }
+            }
+            34 => 2,
+            _ => 0,
         }
     }
 
@@ -2146,6 +2590,8 @@ impl Terminal {
                 self.erase_display(2);
                 self.scroll_top = 0;
                 self.scroll_bottom = self.rows() - 1;
+                self.scroll_left = 0;
+                self.scroll_right = self.cols() - 1;
                 self.goto(0, 0);
             }
             5 => {
@@ -2158,7 +2604,13 @@ impl Terminal {
             }
             7 => self.modes.set(Modes::AUTOWRAP, on),
             12 => self.modes.set(Modes::CURSOR_BLINK, on),
-            25 => self.modes.set(Modes::CURSOR_VISIBLE, on),
+            25 => {
+                if !on {
+                    self.cursor_hidden_in_frame = true;
+                }
+                self.modes.set(Modes::CURSOR_VISIBLE, on);
+            }
+            80 => self.modes.set(Modes::SIXEL_DISPLAY, on),
             9 | 1000 | 1002 | 1003 => {
                 let flag = match mode {
                     9 => Modes::MOUSE_X10,
@@ -2166,12 +2618,25 @@ impl Terminal {
                     1002 => Modes::MOUSE_BUTTON,
                     _ => Modes::MOUSE_ANY,
                 };
-                self.modes.remove(Modes::MOUSE_TRACKING);
-                self.modes.set(flag, on);
+                if on {
+                    self.modes.remove(Modes::MOUSE_TRACKING);
+                    self.modes.insert(flag);
+                } else {
+                    self.modes.remove(flag);
+                }
             }
-            1004 => self.modes.set(Modes::FOCUS_EVENTS, on),
+            1004 => {
+                let was_on = self.modes.contains(Modes::FOCUS_EVENTS);
+                self.modes.set(Modes::FOCUS_EVENTS, on);
+                if on && !was_on {
+                    self.events.push(TermEvent::FocusEventsEnabled);
+                }
+            }
+            // UTF-8 mouse encoding (mode 1005): tmux always resets it on attach/detach.
+            1005 => {}
             1006 => self.modes.set(Modes::MOUSE_SGR, on),
             1016 => self.modes.set(Modes::MOUSE_SGR_PIXELS, on),
+            1070 => self.modes.set(Modes::SIXEL_PRIVATE_PALETTE, on),
             2027 => self.modes.set(Modes::GRAPHEME_CLUSTERS, on),
             40 => self.modes.set(Modes::ALLOW_COLUMN_SWITCH, on),
             69 => {
@@ -2202,22 +2667,42 @@ impl Terminal {
             2004 => self.modes.set(Modes::BRACKETED_PASTE, on),
             2031 => self.modes.set(Modes::COLOR_SCHEME_UPDATES, on),
             2026 => {
+                let was_on = self.modes.contains(Modes::SYNC_OUTPUT);
                 self.modes.set(Modes::SYNC_OUTPUT, on);
                 self.sync_started = on.then(Instant::now);
+                self.sync_timed_out = false;
+                if was_on && !on {
+                    self.sync_ended = true;
+                }
             }
+            7727 => self.modes.set(Modes::APP_ESCAPE, on),
+            8452 => self.modes.set(Modes::SIXEL_CURSOR_RIGHT, on),
             _ => self.unhandled(format_args!("DEC mode ?{mode}")),
         }
     }
 
-    fn dec_mode_state(&self, mode: u16) -> Option<bool> {
+    /// DECRQM reply state for a DEC private mode: 0=unrecognized, 1=set,
+    /// 2=reset, 3=permanently set, 4=permanently reset.
+    fn dec_mode_reply_state(&self, mode: u16) -> u8 {
+        match mode {
+            3 => {
+                if !self.modes.contains(Modes::ALLOW_COLUMN_SWITCH) {
+                    return 4;
+                }
+                return if self.cols() == 132 { 1 } else { 2 };
+            }
+            1005 => return 4,
+            1048 => return if self.saved[self.active].is_some() { 1 } else { 2 },
+            _ => {}
+        }
         let flag = match mode {
-            3 => return Some(self.cols() == 132),
             1 => Modes::APP_CURSOR,
             5 => Modes::REVERSE_VIDEO,
             6 => Modes::ORIGIN,
             7 => Modes::AUTOWRAP,
             12 => Modes::CURSOR_BLINK,
             25 => Modes::CURSOR_VISIBLE,
+            80 => Modes::SIXEL_DISPLAY,
             9 => Modes::MOUSE_X10,
             1000 => Modes::MOUSE_NORMAL,
             1002 => Modes::MOUSE_BUTTON,
@@ -2226,6 +2711,7 @@ impl Terminal {
             1006 => Modes::MOUSE_SGR,
             1016 => Modes::MOUSE_SGR_PIXELS,
             1007 => Modes::ALTERNATE_SCROLL,
+            1070 => Modes::SIXEL_PRIVATE_PALETTE,
             2027 => Modes::GRAPHEME_CLUSTERS,
             40 => Modes::ALLOW_COLUMN_SWITCH,
             69 => Modes::DECLRMM,
@@ -2233,9 +2719,11 @@ impl Terminal {
             2004 => Modes::BRACKETED_PASTE,
             2026 => Modes::SYNC_OUTPUT,
             2031 => Modes::COLOR_SCHEME_UPDATES,
-            _ => return None,
+            7727 => Modes::APP_ESCAPE,
+            8452 => Modes::SIXEL_CURSOR_RIGHT,
+            _ => return 0,
         };
-        Some(self.modes.contains(flag))
+        if self.modes.contains(flag) { 1 } else { 2 }
     }
 
     fn sgr(&mut self, params: &Params) {
@@ -2261,14 +2749,31 @@ impl Terminal {
                 2 => pen.flags.insert(Flags::DIM),
                 3 => pen.flags.insert(Flags::ITALIC),
                 4 => {
-                    pen.flags.remove(Flags::ANY_UNDERLINE);
-                    match group.get(1).copied().unwrap_or(1) {
-                        0 => {}
-                        2 => pen.flags.insert(Flags::DOUBLE_UNDERLINE),
-                        3 => pen.flags.insert(Flags::CURLY_UNDERLINE),
-                        4 => pen.flags.insert(Flags::DOTTED_UNDERLINE),
-                        5 => pen.flags.insert(Flags::DASHED_UNDERLINE),
-                        _ => pen.flags.insert(Flags::UNDERLINE),
+                    if group.len() <= 2 {
+                        match group.get(1).copied().unwrap_or(1) {
+                            0 => pen.flags.remove(Flags::ANY_UNDERLINE),
+                            1 => {
+                                pen.flags.remove(Flags::ANY_UNDERLINE);
+                                pen.flags.insert(Flags::UNDERLINE);
+                            }
+                            2 => {
+                                pen.flags.remove(Flags::ANY_UNDERLINE);
+                                pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                            }
+                            3 => {
+                                pen.flags.remove(Flags::ANY_UNDERLINE);
+                                pen.flags.insert(Flags::CURLY_UNDERLINE);
+                            }
+                            4 => {
+                                pen.flags.remove(Flags::ANY_UNDERLINE);
+                                pen.flags.insert(Flags::DOTTED_UNDERLINE);
+                            }
+                            5 => {
+                                pen.flags.remove(Flags::ANY_UNDERLINE);
+                                pen.flags.insert(Flags::DASHED_UNDERLINE);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 5 | 6 => pen.flags.insert(Flags::BLINK),
@@ -2340,38 +2845,232 @@ impl Terminal {
     fn respond(&mut self, bytes: &[u8]) {
         self.responses.extend_from_slice(bytes);
     }
+
+    /// Emits `CSI ? 997 ; {1|2} n` when mode 2031 is active and luminance flipped.
+    fn maybe_report_theme_change(&mut self, was_dark: bool) {
+        if self.modes.contains(Modes::COLOR_SCHEME_UPDATES) && self.is_dark() != was_dark {
+            let scheme = if self.is_dark() { 1 } else { 2 };
+            self.respond(format!("\x1b[?997;{scheme}n").as_bytes());
+        }
+    }
+
+    /// Sets the current working directory from an `OSC 7` URI or `OSC 9;9` path.
+    fn set_cwd_uri(&mut self, raw: &[u8]) {
+        let uri = String::from_utf8_lossy(raw);
+        if uri.is_empty() {
+            self.cwd = None;
+            self.cwd_host = None;
+        } else if let Some(rest) = uri.strip_prefix("file://") {
+            if let Some(i) = rest.find('/') {
+                let host = &rest[..i];
+                self.cwd_host = (!host.is_empty()).then(|| host.to_owned());
+                self.cwd = Some(rest[i..].to_owned());
+            } else {
+                self.cwd = None;
+                self.cwd_host = None;
+            }
+        } else if uri.starts_with('/') {
+            self.cwd_host = None;
+            self.cwd = Some(uri.into_owned());
+        }
+    }
+
+    /// Handles `OSC 22` pointer shape commands: bare `<name>`, `""`, `=name`,
+    /// `>name` (push), `<` (pop), and `?name,...` (query).
+    fn pointer_shape_osc(&mut self, raw: &[u8], terminator: &str) {
+        let Ok(spec) = std::str::from_utf8(raw) else { return };
+        if let Some(query) = spec.strip_prefix('?') {
+            let results: Vec<&str> = query
+                .split(',')
+                .map(|name| if is_known_pointer_shape(name) { "1" } else { "0" })
+                .collect();
+            self.respond(format!("\x1b]22;{}{terminator}", results.join(",")).as_bytes());
+            return;
+        }
+        if spec == "<" {
+            let popped = self.pointer_stack.pop().unwrap_or_default();
+            self.pointer_shape_set = !popped.is_empty();
+            self.events.push(TermEvent::PointerShape(popped));
+            return;
+        }
+        if let Some(pushed) = spec.strip_prefix('>') {
+            if pushed.len() <= 64 {
+                if self.pointer_stack.len() < 32 {
+                    let prev = self.pointer_stack.last().cloned().unwrap_or_default();
+                    self.pointer_stack.push(prev);
+                }
+                self.pointer_shape_set = !pushed.is_empty();
+                self.events.push(TermEvent::PointerShape(pushed.to_owned()));
+            }
+            return;
+        }
+        let name = spec.strip_prefix('=').unwrap_or(spec);
+        if name.len() <= 64 {
+            self.pointer_shape_set = !name.is_empty();
+            self.events.push(TermEvent::PointerShape(name.to_owned()));
+        }
+    }
+
+    /// Handles `OSC 7501` program status (tmux 3.9+ `programstatus`).
+    fn program_status_osc(&mut self, body: &[u8]) {
+        if body == b"?" {
+            self.respond(b"\x1b]7501;?\x1b\\");
+            return;
+        }
+        let mut state = None;
+        let mut kind = None;
+        let mut app = None;
+        let mut msg = None;
+        for part in body.split(|&b| b == b':') {
+            let Some(eq) = memchr::memchr(b'=', part) else { continue };
+            let key = &part[..eq];
+            let val = &part[eq + 1..];
+            match key {
+                b"state" => {
+                    state = match val {
+                        b"clear" => Some(ProgramState::Clear),
+                        b"idle" => Some(ProgramState::Idle),
+                        b"working" => Some(ProgramState::Working),
+                        b"done" => Some(ProgramState::Done),
+                        b"blocked" => Some(ProgramState::Blocked),
+                        b"error" => Some(ProgramState::Error),
+                        _ => None,
+                    };
+                }
+                b"kind" => {
+                    if !val.is_empty() && val.len() <= 64 {
+                        kind = Some(String::from_utf8_lossy(val).into_owned());
+                    }
+                }
+                b"app" => {
+                    if !val.is_empty() && val.len() <= 128 {
+                        app = Some(String::from_utf8_lossy(val).into_owned());
+                    }
+                }
+                b"msg" => {
+                    if !val.is_empty()
+                        && let Ok(decoded) = graphics::BASE64.decode(val)
+                    {
+                        let text: String = String::from_utf8_lossy(&decoded)
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(MAX_NOTIFICATION_TEXT)
+                            .collect();
+                        if !text.is_empty() {
+                            msg = Some(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(state) = state {
+            self.events.push(TermEvent::ProgramStatus(ProgramStatus { state, kind, app, msg }));
+        }
+    }
 }
 
-/// Parses `38;5;n`, `38;2;r;g;b` and their colon forms. The semicolon forms
-/// take their values from the following groups, which are consumed on success.
+/// Parses `38;5;n`, `38;2;r;g;b` and their colon forms. Always advances `rest`
+/// past the discriminator and arguments in semicolon form so truncated sequences
+/// never bleed into subsequent SGR attributes.
 fn extended_color(group: &[u16], rest: &mut Groups<'_>) -> Option<Color> {
-    let byte = |v: u16| v.min(255) as u8;
     if group.len() > 1 {
         return match group[1] {
-            5 => group.get(2).map(|&n| Color::indexed(byte(n))),
+            5 => {
+                let &n = group.get(2)?;
+                Some(if n > 255 { Color::DEFAULT } else { Color::indexed(n as u8) })
+            }
             2 => {
                 let values = &group[2..];
                 let rgb = match values.len() {
                     3 => values,
+                    // Trailing colon `38:2:r:g:b:` leaves `[r, g, b, 0]` when `r != 0`;
+                    // `38:2::r:g:b` has empty colorspace `0` at index 0.
+                    4 if values[0] != 0 && values[3] == 0 => &values[0..3],
                     n if n >= 4 => &values[1..4],
                     _ => return None,
                 };
-                Some(Color::rgb(byte(rgb[0]), byte(rgb[1]), byte(rgb[2])))
+                if rgb[0] > 255 || rgb[1] > 255 || rgb[2] > 255 {
+                    return None;
+                }
+                Some(Color::rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8))
             }
             _ => None,
         };
     }
-    let mut ahead = rest.clone();
-    let color = match ahead.next()?[0] {
-        5 => Color::indexed(byte(ahead.next()?[0])),
-        2 => {
-            let (r, g, b) = (ahead.next()?[0], ahead.next()?[0], ahead.next()?[0]);
-            Color::rgb(byte(r), byte(g), byte(b))
+    let kind = rest.next()?[0];
+    match kind {
+        5 => {
+            let n = rest.next()?[0];
+            Some(if n > 255 { Color::DEFAULT } else { Color::indexed(n as u8) })
         }
-        _ => return None,
-    };
-    *rest = ahead;
-    Some(color)
+        2 => {
+            let r = rest.next()?[0];
+            let g = rest.next()?[0];
+            let b = rest.next()?[0];
+            if r > 255 || g > 255 || b > 255 {
+                return None;
+            }
+            Some(Color::rgb(r as u8, g as u8, b as u8))
+        }
+        _ => None,
+    }
+}
+
+fn is_known_pointer_shape(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "default"
+            | "left_ptr"
+            | "arrow"
+            | "text"
+            | "xterm"
+            | "ibeam"
+            | "pointer"
+            | "hand"
+            | "hand1"
+            | "hand2"
+            | "grab"
+            | "grabbing"
+            | "crosshair"
+            | "cross"
+            | "tcross"
+            | "move"
+            | "fleur"
+            | "all-scroll"
+            | "wait"
+            | "watch"
+            | "progress"
+            | "help"
+            | "question_arrow"
+            | "not-allowed"
+            | "no-drop"
+            | "cell"
+            | "plus"
+            | "vertical-text"
+            | "alias"
+            | "copy"
+            | "context-menu"
+            | "col-resize"
+            | "ew-resize"
+            | "sb_h_double_arrow"
+            | "row-resize"
+            | "ns-resize"
+            | "sb_v_double_arrow"
+            | "n-resize"
+            | "s-resize"
+            | "e-resize"
+            | "w-resize"
+            | "ne-resize"
+            | "nw-resize"
+            | "se-resize"
+            | "sw-resize"
+            | "nesw-resize"
+            | "nwse-resize"
+            | "zoom-in"
+            | "zoom-out"
+            | "none"
+    )
 }
 
 fn default_tabs(cols: usize) -> Vec<bool> {
@@ -2417,10 +3116,14 @@ fn repair_wide(line: &mut crate::grid::Row, col: usize, width: usize) {
 
 /// Display width with fast paths for the most common ranges.
 #[inline(always)]
-fn char_width(c: char) -> Option<usize> {
+fn char_width(c: char, ambiguous_width: u8) -> Option<usize> {
     match u32::from(c) {
-        0x20..=0x7e | 0xa0..=0x2ff => Some(1),
+        0x20..=0x7e => Some(1),
+        // Soft hyphen, Hangul Filler (tmux screen-write.c:3325), and Emoji Tag characters.
+        0x00ad | 0x3164 | 0xe0020..=0xe007f => Some(0),
+        0xa0..=0x2ff if ambiguous_width == 1 => Some(1),
         0x4e00..=0x9fff => Some(2),
+        _ if ambiguous_width == 2 => c.width_cjk(),
         _ => c.width(),
     }
 }
@@ -2429,21 +3132,74 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+fn is_skin_tone_modifier(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+fn is_emoji_modifier_base(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x261D | 0x26F9 | 0x270A..=0x270D | 0x1F385 | 0x1F3C2..=0x1F3C4 | 0x1F3C7
+            | 0x1F3CA..=0x1F3CC | 0x1F442..=0x1F443 | 0x1F446..=0x1F450 | 0x1F466..=0x1F478
+            | 0x1F47C | 0x1F481..=0x1F483 | 0x1F485..=0x1F487 | 0x1F48F | 0x1F491 | 0x1F4AA
+            | 0x1F574..=0x1F575 | 0x1F57A | 0x1F590 | 0x1F595..=0x1F596 | 0x1F645..=0x1F647
+            | 0x1F64B..=0x1F64F | 0x1F6A3 | 0x1F6B4..=0x1F6B6 | 0x1F6C0 | 0x1F6CC
+            | 0x1F90C | 0x1F90F | 0x1F918..=0x1F91F | 0x1F926 | 0x1F930..=0x1F939
+            | 0x1F93C..=0x1F93E | 0x1F977 | 0x1F9B5..=0x1F9B6 | 0x1F9B8..=0x1F9B9
+            | 0x1F9BB | 0x1F9CD..=0x1F9CF | 0x1F9D1..=0x1F9DD | 0x1FAC3..=0x1FAC5
+            | 0x1FAF0..=0x1FAF8
+    )
+}
+
+fn is_vs16_emoji_base(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0023 | 0x002A | 0x0030..=0x0039 | 0x00A9 | 0x00AE | 0x203C..=0x3299 | 0x1F000..=0x1FAFF
+    )
+}
+
+fn is_hangul_jamo_base(c: char) -> bool {
+    matches!(u32::from(c), 0x1100..=0x115F | 0xA960..=0xA97C)
+}
+
+fn is_hangul_jamo_extend(c: char) -> bool {
+    matches!(u32::from(c), 0x1160..=0x11FF | 0xD7B0..=0xD7C6 | 0xD7CB..=0xD7FB)
+}
+
+fn is_indic_virama(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA
+    )
+}
+
+fn is_indic_consonant(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0915..=0x0939 | 0x0995..=0x09B9 | 0x0A15..=0x0A39 | 0x0A95..=0x0AB9
+            | 0x0B15..=0x0B39 | 0x0B95..=0x0BB9 | 0x0C15..=0x0C39 | 0x0C95..=0x0CB9
+            | 0x0D15..=0x0D3A | 0x0D9A..=0x0DC6
+    )
+}
+
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
         self.stats.printed += 1;
         let c = self.translate(c);
-        let Some(width) = char_width(c) else { return };
+        let Some(width) = char_width(c, self.ambiguous_width) else { return };
         if width == 0 || self.joins_cluster(c) {
             self.append_to_cluster(c);
             return;
         }
         self.last_char = Some(c);
+        self.last_grapheme_extra.clear();
+        self.last_was_virama = false;
         self.write_char(c, width);
     }
 
     fn print_ascii(&mut self, bytes: &[u8]) {
-        if self.charsets[self.active_charset] != Charset::Ascii
+        if self.single_shift.is_some()
+            || self.charsets[self.active_charset] != Charset::Ascii
             || self.modes.contains(Modes::INSERT)
             || self.has_h_margins()
         {
@@ -2497,12 +3253,15 @@ impl Perform for Terminal {
                 self.cursor.col = col + n;
             }
         }
-        self.last_char = bytes.last().map(|&b| b as char);
+        self.last_char = bytes.last().map(|&b| char::from(b));
+        self.last_grapheme_extra.clear();
         self.last_was_zwj = false;
+        self.last_was_virama = false;
     }
 
     fn print_str(&mut self, text: &str) {
-        if self.charsets[self.active_charset] != Charset::Ascii
+        if self.single_shift.is_some()
+            || self.charsets[self.active_charset] != Charset::Ascii
             || self.modes.contains(Modes::INSERT)
             || self.has_h_margins()
         {
@@ -2513,6 +3272,7 @@ impl Perform for Terminal {
         }
         let cols = self.cols();
         let autowrap = self.modes.contains(Modes::AUTOWRAP);
+        let amb = self.ambiguous_width;
         let mut chars = text.chars();
         let mut next = chars.next();
         while let Some(first) = next {
@@ -2522,6 +3282,7 @@ impl Perform for Terminal {
             if autowrap
                 && !self.cursor.pending_wrap
                 && !(self.last_was_zwj && self.last_cluster.is_some())
+                && !(self.last_was_virama && self.last_cluster.is_some())
                 && !self.multicell
                 && self.grids[self.active].row(self.cursor.row).line_size == LineSize::Single
             {
@@ -2532,8 +3293,14 @@ impl Perform for Terminal {
                 let mut current = Some(first);
                 let mut last = None;
                 while let Some(c) = current {
-                    let width = match char_width(c) {
-                        Some(width @ 1..=2) if !is_regional_indicator(c) => width,
+                    let width = match char_width(c, amb) {
+                        Some(width @ 1..=2)
+                            if !is_regional_indicator(c)
+                                && !is_skin_tone_modifier(c)
+                                && !is_hangul_jamo_extend(c) =>
+                        {
+                            width
+                        }
                         _ => break,
                     };
                     if col + width > cols
@@ -2560,7 +3327,9 @@ impl Perform for Terminal {
                     self.erase_images(row..row + 1, start..col);
                     self.last_cluster = Some((row, cluster_col));
                     self.last_char = Some(c);
+                    self.last_grapheme_extra.clear();
                     self.last_was_zwj = false;
+                    self.last_was_virama = false;
                     if col >= cols {
                         self.cursor.col = cols - 1;
                         self.cursor.pending_wrap = true;
@@ -2575,7 +3344,7 @@ impl Perform for Terminal {
             // General path for one character.
             let c = first;
             next = chars.next();
-            let width = match char_width(c) {
+            let width = match char_width(c, amb) {
                 Some(width @ 1..=2) => width,
                 _ => {
                     self.print(c);
@@ -2587,6 +3356,8 @@ impl Perform for Terminal {
                 continue;
             }
             self.last_char = Some(c);
+            self.last_grapheme_extra.clear();
+            self.last_was_virama = false;
             self.write_char(c, width);
         }
     }
@@ -2594,7 +3365,10 @@ impl Perform for Terminal {
     fn execute(&mut self, byte: u8) {
         self.stats.controls += 1;
         self.last_cluster = None;
+        self.last_char = None;
+        self.last_grapheme_extra.clear();
         self.last_was_zwj = false;
+        self.last_was_virama = false;
         match byte {
             0x07 => self.events.push(TermEvent::Bell),
             0x08 => self.move_left(1),
@@ -2602,7 +3376,7 @@ impl Perform for Terminal {
             0x0a..=0x0c => {
                 self.linefeed();
                 if self.modes.contains(Modes::LINEFEED_NEWLINE) {
-                    self.cursor.col = 0;
+                    self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
                 }
             }
             0x0d => {
@@ -2619,6 +3393,11 @@ impl Perform for Terminal {
         self.stats.csi += 1;
         self.last_cluster = None;
         self.last_was_zwj = false;
+        self.last_was_virama = false;
+        if !(intermediates.is_empty() && action == b'b') {
+            self.last_char = None;
+            self.last_grapheme_extra.clear();
+        }
         if ignore {
             return;
         }
@@ -2632,14 +3411,20 @@ impl Perform for Terminal {
             ([], b'D') => self.move_left(n(0)),
             ([], b'E') => {
                 self.move_down(n(0));
-                self.cursor.col = 0;
+                self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
             }
             ([], b'F') => {
                 self.move_up(n(0));
-                self.cursor.col = 0;
+                self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
             }
             ([], b'G' | b'`') => {
-                self.cursor.col = (n(0) - 1).min(self.line_cols(self.cursor.row) - 1);
+                let (col_min, col_max) = if self.modes.contains(Modes::ORIGIN) {
+                    (self.scroll_left, self.scroll_right)
+                } else {
+                    (0, self.cols() - 1)
+                };
+                let limit = (self.line_cols(self.cursor.row) - 1).min(col_max);
+                self.cursor.col = (col_min + n(0) - 1).min(limit);
                 self.cursor.pending_wrap = false;
             }
             ([], b'H' | b'f') => self.goto(n(0) - 1, n(1) - 1),
@@ -2659,32 +3444,51 @@ impl Perform for Terminal {
             }
             ([], b'Z') => self.tab_back(n(0)),
             ([], b'b') => {
-                if let Some(c) = self.last_char {
-                    for _ in 0..n(0).min(u16::MAX as usize) {
-                        self.print(c);
+                if let Some(base) = self.last_char {
+                    let count = n(0).min(u16::MAX as usize);
+                    if self.last_grapheme_extra.is_empty() {
+                        for _ in 0..count {
+                            self.print(base);
+                        }
+                    } else {
+                        let extra = self.last_grapheme_extra.clone();
+                        for _ in 0..count {
+                            self.print(base);
+                            for c in extra.chars() {
+                                self.print(c);
+                            }
+                        }
                     }
                 }
             }
-            // VT220 with Sixel graphics (4) and ANSI color (22).
-            ([], b'c') if mode(0) == 0 => self.respond(b"\x1b[?62;4;22c"),
+            // VT420 with Sixel (4), horizontal margins DECSLRM (21), ANSI color (22),
+            // rectangular ops DECFRA (28), and OSC 52 clipboard (52).
+            ([], b'c') if mode(0) == 0 => self.respond(b"\x1b[?64;4;21;22;28;52c"),
             ([b'?'], b'S') => {
                 let item = mode(0);
                 let reply = match (item, params.raw(1).unwrap_or(0)) {
-                    (1, 1 | 4) => "\x1b[?1;0;256S".to_string(),
-                    (2, 1 | 4) => {
+                    (1, 1 | 2 | 4) => "\x1b[?1;0;1024S".to_string(),
+                    (2, 1 | 2 | 4) => {
                         let (cell_w, cell_h) = self.cell_pixels;
-                        let width = (self.cols() as u32 * cell_w).min(4096);
-                        let height = (self.rows() as u32 * cell_h).min(4096);
+                        let width = (self.cols() as u32 * cell_w).min(10000);
+                        let height = (self.rows() as u32 * cell_h).min(10000);
                         format!("\x1b[?2;0;{width};{height}S")
                     }
                     _ => format!("\x1b[?{item};3;0S"),
                 };
                 self.respond(reply.as_bytes());
             }
-            ([b'>'], b'c') => self.respond(b"\x1b[>1;10;0c"),
+            ([b'>'], b'c') if mode(0) == 0 => self.respond(b"\x1b[>41;10;0c"),
+            ([b'='], b'c') if mode(0) == 0 => self.respond(b"\x1bP!|00000000\x1b\\"),
             ([], b'd') => {
-                let col = self.cursor.col;
-                self.goto(n(0) - 1, col);
+                let (row_min, row_max) = if self.modes.contains(Modes::ORIGIN) {
+                    (self.scroll_top, self.scroll_bottom)
+                } else {
+                    (0, self.rows() - 1)
+                };
+                self.cursor.row = (row_min + n(0) - 1).min(row_max);
+                self.clamp_cursor_to_line();
+                self.cursor.pending_wrap = false;
             }
             ([], b'g') => match mode(0) {
                 0 => {
@@ -2715,6 +3519,11 @@ impl Perform for Terminal {
                     }
                 }
             }
+            ([b'>'], b'n') => {
+                if params.is_empty() || params.raw(0) == Some(4) {
+                    self.modify_other_keys = 0;
+                }
+            }
             ([b'?'], b'm') => {
                 if params.raw(0) == Some(4) {
                     let level = self.modify_other_keys;
@@ -2724,8 +3533,16 @@ impl Perform for Terminal {
             ([], b'n') => match mode(0) {
                 5 => self.respond(b"\x1b[0n"),
                 6 => {
-                    let origin = if self.modes.contains(Modes::ORIGIN) { self.scroll_top } else { 0 };
-                    let reply = format!("\x1b[{};{}R", self.cursor.row - origin + 1, self.cursor.col + 1);
+                    let (row_off, col_off) = if self.modes.contains(Modes::ORIGIN) {
+                        (self.scroll_top, self.scroll_left)
+                    } else {
+                        (0, 0)
+                    };
+                    let reply = format!(
+                        "\x1b[{};{}R",
+                        self.cursor.row.saturating_sub(row_off) + 1,
+                        self.cursor.col.saturating_sub(col_off) + 1
+                    );
                     self.respond(reply.as_bytes());
                 }
                 _ => {}
@@ -2741,7 +3558,7 @@ impl Perform for Terminal {
                 }
             }
             ([], b's') => {
-                if self.modes.contains(Modes::DECLRMM) && !params.is_empty() {
+                if self.modes.contains(Modes::DECLRMM) {
                     let cols = self.cols();
                     let left = (n(0) - 1).min(cols - 1);
                     let right = (params.get_or(1, cols as u16) as usize).clamp(1, cols) - 1;
@@ -2755,6 +3572,16 @@ impl Perform for Terminal {
                 }
             }
             ([b'$'], b'x') => self.fill_rect(params),
+            ([b'$'], b'z' | b'{') => self.erase_rect(params),
+            ([b'$'], b'v') => self.copy_rect(params),
+            ([b'$'], b'r') => self.modify_rect_attrs(params, false),
+            ([b'$'], b't') => self.modify_rect_attrs(params, true),
+            ([b'*'], b'x') => match mode(0) {
+                0 | 1 => self.modes.remove(Modes::RECT_ATTR_SCOPE),
+                2 => self.modes.insert(Modes::RECT_ATTR_SCOPE),
+                _ => {}
+            },
+            ([b'*'], b'y') => self.rect_checksum(params),
             ([], b'u') => self.restore_cursor(),
             ([b'?'], b'u') => {
                 let flags = self.keyboard_flags();
@@ -2774,16 +3601,18 @@ impl Perform for Terminal {
             ([b'='], b'u') => {
                 let flags = mode(0) as u8 & 0x1f;
                 let how = params.get_or(1, 1);
-                let stack = &mut self.keyboard[self.active];
-                let current = stack.last().copied().unwrap_or(0);
-                let value = match how {
-                    2 => current | flags,
-                    3 => current & !flags,
-                    _ => flags,
-                };
-                match stack.last_mut() {
-                    Some(top) => *top = value,
-                    None => stack.push(value),
+                if matches!(how, 1..=3) {
+                    let stack = &mut self.keyboard[self.active];
+                    let current = stack.last().copied().unwrap_or(0);
+                    let value = match how {
+                        2 => current | flags,
+                        3 => current & !flags,
+                        _ => flags,
+                    };
+                    match stack.last_mut() {
+                        Some(top) => *top = value,
+                        None => stack.push(value),
+                    }
                 }
             }
             ([b'>'], b'q') if mode(0) == 0 => {
@@ -2791,8 +3620,16 @@ impl Perform for Terminal {
             }
             ([b'?'], b'n') => match mode(0) {
                 6 => {
-                    let origin = if self.modes.contains(Modes::ORIGIN) { self.scroll_top } else { 0 };
-                    let reply = format!("\x1b[?{};{}R", self.cursor.row - origin + 1, self.cursor.col + 1);
+                    let (row_off, col_off) = if self.modes.contains(Modes::ORIGIN) {
+                        (self.scroll_top, self.scroll_left)
+                    } else {
+                        (0, 0)
+                    };
+                    let reply = format!(
+                        "\x1b[?{};{}R",
+                        self.cursor.row.saturating_sub(row_off) + 1,
+                        self.cursor.col.saturating_sub(col_off) + 1
+                    );
                     self.respond(reply.as_bytes());
                 }
                 996 => {
@@ -2804,16 +3641,21 @@ impl Perform for Terminal {
             ([], b't') => {
                 let (cell_w, cell_h) = self.cell_pixels;
                 let (rows, cols) = (self.rows() as u32, self.cols() as u32);
-                match mode(0) {
+                let op = mode(0);
+                let sub = params.raw(1).unwrap_or(0);
+                match op {
                     14 => self.respond(format!("\x1b[4;{};{}t", rows * cell_h, cols * cell_w).as_bytes()),
+                    15 => self.respond(format!("\x1b[5;{};{}t", rows * cell_h, cols * cell_w).as_bytes()),
                     16 => self.respond(format!("\x1b[6;{cell_h};{cell_w}t").as_bytes()),
                     18 => self.respond(format!("\x1b[8;{rows};{cols}t").as_bytes()),
-                    22 => {
+                    19 => self.respond(format!("\x1b[9;{rows};{cols}t").as_bytes()),
+                    // Push/pop window title (0 = both, 2 = window title; ignore 1 = icon title).
+                    22 if sub == 0 || sub == 2 => {
                         if self.title_stack.len() < 32 {
                             self.title_stack.push(self.title.clone());
                         }
                     }
-                    23 => {
+                    23 if sub == 0 || sub == 2 => {
                         if let Some(title) = self.title_stack.pop() {
                             self.title = title;
                             self.title_dirty = true;
@@ -2824,7 +3666,7 @@ impl Perform for Terminal {
             }
             ([b' '], b'q') => {
                 let (shape, blinking) = match mode(0) {
-                    0 => (self.default_cursor_shape, true),
+                    0 => (self.default_cursor_shape, self.default_cursor_blink),
                     1 => (CursorShape::Block, true),
                     2 => (CursorShape::Block, false),
                     3 => (CursorShape::Underline, true),
@@ -2837,13 +3679,14 @@ impl Perform for Terminal {
                 self.modes.set(Modes::CURSOR_BLINK, blinking);
             }
             ([b'!'], b'p') => self.soft_reset(),
+            ([b'$'], b'p') => {
+                let m = mode(0);
+                let state = self.ansi_mode_state(m);
+                self.respond(format!("\x1b[{m};{state}$y").as_bytes());
+            }
             ([b'?', b'$'], b'p') => {
                 let m = mode(0);
-                let state = match self.dec_mode_state(m) {
-                    Some(true) => 1,
-                    Some(false) => 2,
-                    None => 0,
-                };
+                let state = self.dec_mode_reply_state(m);
                 self.respond(format!("\x1b[?{m};{state}$y").as_bytes());
             }
             _ => self.unhandled(format_args!("CSI {} {}", String::from_utf8_lossy(intermediates), action as char)),
@@ -2853,7 +3696,10 @@ impl Perform for Terminal {
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         self.stats.esc += 1;
         self.last_cluster = None;
+        self.last_char = None;
+        self.last_grapheme_extra.clear();
         self.last_was_zwj = false;
+        self.last_was_virama = false;
         if ignore {
             return;
         }
@@ -2880,7 +3726,7 @@ impl Perform for Terminal {
             }
             ([], b'D') => self.linefeed(),
             ([], b'E') => {
-                self.cursor.col = 0;
+                self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
                 self.linefeed();
             }
             ([], b'H') => {
@@ -2888,12 +3734,26 @@ impl Perform for Terminal {
                 self.tabs[col] = true;
             }
             ([], b'M') => self.reverse_index(),
+            ([], b'N') => self.single_shift = Some(2),
+            ([], b'O') => self.single_shift = Some(3),
+            ([], b'n') => self.active_charset = 2,
+            ([], b'o') => self.active_charset = 3,
             ([], b'c') => self.reset(),
             ([], b'=') => self.modes.insert(Modes::APP_KEYPAD),
             ([], b'>') => self.modes.remove(Modes::APP_KEYPAD),
-            ([slot @ (b'(' | b')')], set) => {
-                let charset = if set == b'0' { Charset::DecSpecial } else { Charset::Ascii };
-                self.charsets[usize::from(*slot == b')')] = charset;
+            ([slot @ (b'(' | b')' | b'*' | b'+')], set) => {
+                let charset = match set {
+                    b'0' => Charset::DecSpecial,
+                    b'A' => Charset::Uk,
+                    _ => Charset::Ascii,
+                };
+                let idx = match slot {
+                    b'(' => 0,
+                    b')' => 1,
+                    b'*' => 2,
+                    _ => 3,
+                };
+                self.charsets[idx] = charset;
             }
             ([], b'\\') => {}
             _ => self.unhandled(format_args!("ESC {} {}", String::from_utf8_lossy(intermediates), byte as char)),
@@ -2902,6 +3762,8 @@ impl Perform for Terminal {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         self.stats.osc += 1;
+        self.last_char = None;
+        self.last_grapheme_extra.clear();
         let terminator = if bell_terminated { "\x07" } else { "\x1b\\" };
         match params {
             [b"0" | b"2", title @ ..] => {
@@ -2931,6 +3793,7 @@ impl Perform for Terminal {
                 self.palette_generation += 1;
             }
             [kind @ (b"10" | b"11" | b"12"), specs @ ..] => {
+                let was_dark = self.is_dark();
                 let first = parse_number(kind).unwrap_or(10);
                 for (offset, spec) in specs.iter().enumerate() {
                     let number = first + offset;
@@ -2948,26 +3811,47 @@ impl Perform for Terminal {
                         self.palette_generation += 1;
                     }
                 }
+                self.maybe_report_theme_change(was_dark);
             }
-            [b"110", ..] => {
+            [b"110"] | [b"110", b""] => {
                 self.palette.foreground = self.default_palette.foreground;
                 self.palette_generation += 1;
             }
-            [b"111", ..] => {
+            [b"111"] | [b"111", b""] => {
+                let was_dark = self.is_dark();
                 self.palette.background = self.default_palette.background;
                 self.palette_generation += 1;
+                self.maybe_report_theme_change(was_dark);
             }
-            [b"112", ..] => {
+            [b"112"] | [b"112", b""] => {
                 self.palette.cursor = self.default_palette.cursor;
                 self.palette_generation += 1;
             }
             [b"52", target, data] => {
-                let primary = target.contains(&b'p') && !target.contains(&b'c');
+                let has_p = target.contains(&b'p');
+                let has_c = target.contains(&b'c') || target.is_empty() || !has_p;
+                let target_str = String::from_utf8_lossy(target).into_owned();
                 if *data == b"?" {
-                    self.events.push(TermEvent::ClipboardLoad { primary, terminator });
+                    self.events.push(TermEvent::ClipboardLoad {
+                        primary: has_p && !target.contains(&b'c'),
+                        target: if target_str.is_empty() { "c".into() } else { target_str },
+                        terminator,
+                    });
+                } else if *data == b"!" {
+                    if has_c {
+                        self.events.push(TermEvent::ClipboardStore { primary: false, text: String::new() });
+                    }
+                    if has_p {
+                        self.events.push(TermEvent::ClipboardStore { primary: true, text: String::new() });
+                    }
                 } else if let Ok(bytes) = decode_osc52(data) {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
-                    self.events.push(TermEvent::ClipboardStore { primary, text });
+                    if has_c {
+                        self.events.push(TermEvent::ClipboardStore { primary: false, text: text.clone() });
+                    }
+                    if has_p {
+                        self.events.push(TermEvent::ClipboardStore { primary: true, text });
+                    }
                 }
             }
             [b"8", link_params, uri @ ..] => {
@@ -2975,12 +3859,25 @@ impl Perform for Terminal {
                 if uri.is_empty() || uri.len() > 4096 {
                     self.cursor.link = 0;
                 } else {
-                    let id = link_params
-                        .split(|&b| b == b':')
-                        .find_map(|p| p.strip_prefix(b"id="))
-                        .map(|id| String::from_utf8_lossy(id).into_owned());
-                    let uri = String::from_utf8_lossy(&uri).into_owned();
-                    self.cursor.link = self.intern_link(id, uri);
+                    let mut id: Option<String> = None;
+                    let mut duplicate_id = false;
+                    for p in link_params.split(|&b| b == b':') {
+                        if let Some(val) = p.strip_prefix(b"id=") {
+                            if id.is_some() {
+                                duplicate_id = true;
+                                break;
+                            }
+                            if !val.is_empty() {
+                                id = Some(String::from_utf8_lossy(val).into_owned());
+                            }
+                        }
+                    }
+                    if duplicate_id {
+                        self.cursor.link = 0;
+                    } else {
+                        let uri = String::from_utf8_lossy(&uri).into_owned();
+                        self.cursor.link = self.intern_link(id, uri);
+                    }
                 }
                 self.update_pen_extended();
             }
@@ -2990,6 +3887,11 @@ impl Perform for Terminal {
                 Some(progress) => self.set_progress(progress),
                 None => self.unhandled(format_args!("progress state {:?}", rest.first())),
             },
+            // `OSC 9 ; 9 ; <path>` is ConEmu/Windows Terminal/tmux CWD reporting.
+            [b"9", b"9", rest @ ..] => {
+                let path = rest.join(&b';');
+                self.set_cwd_uri(&path);
+            }
             [b"9", rest @ ..] => {
                 let body = String::from_utf8_lossy(&rest.join(&b';')).into_owned();
                 self.notify(String::new(), body, None);
@@ -3002,37 +3904,14 @@ impl Perform for Terminal {
             [b"99", metadata, payload @ ..] => self.kitty_notification(metadata, &payload.join(&b';'), terminator),
             [b"1337", rest @ ..] => self.iterm2(&rest.join(&b';')),
             [b"66", metadata, text @ ..] => self.text_sizing(metadata, &text.join(&b';')),
-            [b"22"] => {
-                self.pointer_shape_set = false;
-                self.events.push(TermEvent::PointerShape(String::new()));
-            }
-            [b"22", name] if name.len() <= 64 => {
-                self.pointer_shape_set = !name.is_empty();
-                self.events.push(TermEvent::PointerShape(String::from_utf8_lossy(name).into_owned()));
-            }
+            [b"22"] => self.pointer_shape_osc(b"", terminator),
+            [b"22", name] => self.pointer_shape_osc(name, terminator),
+            [b"7501", rest @ ..] => self.program_status_osc(&rest.join(&b';')),
             [b"7777", token, payload @ ..] => self.events.push(TermEvent::StartupScreen {
                 token: String::from_utf8_lossy(token).into_owned(),
                 payload: String::from_utf8_lossy(&payload.join(&b';')).into_owned(),
             }),
-            [b"7", uri, ..] => {
-                let uri = String::from_utf8_lossy(uri);
-                if uri.is_empty() {
-                    self.cwd = None;
-                    self.cwd_host = None;
-                } else if let Some(rest) = uri.strip_prefix("file://") {
-                    if let Some(i) = rest.find('/') {
-                        let host = &rest[..i];
-                        self.cwd_host = (!host.is_empty()).then(|| host.to_owned());
-                        self.cwd = Some(rest[i..].to_owned());
-                    } else {
-                        self.cwd = None;
-                        self.cwd_host = None;
-                    }
-                } else if uri.starts_with('/') {
-                    self.cwd_host = None;
-                    self.cwd = Some(uri.into_owned());
-                }
-            }
+            [b"7", uri @ ..] => self.set_cwd_uri(&uri.join(&b';')),
             [kind, ..] => self.unhandled(format_args!("OSC {}", String::from_utf8_lossy(kind))),
             [] => {}
         }
@@ -3040,10 +3919,23 @@ impl Perform for Terminal {
 
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
         self.stats.dcs += 1;
+        self.last_char = None;
+        self.last_grapheme_extra.clear();
         self.dcs = match (intermediates, action, ignore) {
             ([b'$'], b'q', false) => Some(DcsRequest::Decrqss(Vec::new())),
             ([b'+'], b'q', false) => Some(DcsRequest::Xtgettcap(Vec::new())),
-            ([], b'q', false) => Some(DcsRequest::Sixel(Box::new(crate::sixel::SixelDecoder::new(params)))),
+            ([], b'q', false) => {
+                let shared = if self.modes.contains(Modes::SIXEL_PRIVATE_PALETTE) {
+                    None
+                } else {
+                    self.sixel_shared_palette.as_deref()
+                };
+                Some(DcsRequest::Sixel(Box::new(crate::sixel::SixelDecoder::new_with_palette(params, shared))))
+            }
+            ([], b'p', false) if params.raw(0) == Some(1000) => {
+                self.events.push(TermEvent::TmuxControlEnter);
+                Some(DcsRequest::TmuxControl(Vec::new()))
+            }
             _ => None,
         };
     }
@@ -3054,7 +3946,24 @@ impl Perform for Terminal {
                 buffer.push(byte)
             }
             Some(DcsRequest::Sixel(decoder)) => decoder.put(byte),
+            Some(DcsRequest::TmuxControl(line)) => {
+                if byte == b'\n' {
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    let completed = std::mem::take(line);
+                    self.events.push(TermEvent::TmuxControlLine(completed));
+                } else if line.len() < 1024 * 1024 {
+                    line.push(byte);
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn unhook_abort(&mut self) {
+        if matches!(self.dcs.take(), Some(DcsRequest::TmuxControl(_))) {
+            self.events.push(TermEvent::TmuxControlExit);
         }
     }
 
@@ -3063,16 +3972,43 @@ impl Perform for Terminal {
             Some(DcsRequest::Decrqss(request)) => self.decrqss(&request),
             Some(DcsRequest::Xtgettcap(request)) => self.xtgettcap(&request),
             Some(DcsRequest::Sixel(decoder)) => {
-                if let Some((width, height, rgba)) = decoder.finish(self.palette.background) {
-                    let ctx = self.graphics_context();
-                    let (_, rows) = self.graphics.add_image(width, height, rgba, &ctx);
-                    // Leave the cursor on the line below the image, in the same column.
-                    let col = self.cursor.col;
-                    for _ in 0..rows {
-                        self.linefeed();
-                    }
-                    self.cursor.col = col;
+                let trailing_newline = decoder.ended_with_newline();
+                let palette = decoder.palette().to_vec();
+                if !self.modes.contains(Modes::SIXEL_PRIVATE_PALETTE) {
+                    self.sixel_shared_palette = Some(palette);
                 }
+                if let Some((width, height, rgba)) = decoder.finish(self.palette.background) {
+                    let mut ctx = self.graphics_context();
+                    if self.modes.contains(Modes::SIXEL_DISPLAY) {
+                        // DECSDM: Sixel starts at top-left without scrolling.
+                        ctx.cursor_line = ctx.screen_top;
+                        ctx.cursor_col = 0;
+                    }
+                    let (cols, rows) = self.graphics.add_image(width, height, rgba, &ctx);
+                    if !self.modes.contains(Modes::SIXEL_DISPLAY) {
+                        let col = self.cursor.col;
+                        // Advance to the last row of the image (or the row below
+                        // only when the Sixel stream ended with a trailing `-`).
+                        let advances = if trailing_newline { rows } else { rows.saturating_sub(1) };
+                        for _ in 0..advances {
+                            self.linefeed();
+                        }
+                        if self.modes.contains(Modes::SIXEL_CURSOR_RIGHT) {
+                            self.cursor.col = (col + cols as usize).min(self.cols() - 1);
+                        } else {
+                            self.cursor.col = col;
+                        }
+                    }
+                }
+            }
+            Some(DcsRequest::TmuxControl(mut line)) => {
+                if !line.is_empty() {
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    self.events.push(TermEvent::TmuxControlLine(line));
+                }
+                self.events.push(TermEvent::TmuxControlExit);
             }
             None => {}
         }
@@ -3080,6 +4016,8 @@ impl Perform for Terminal {
 
     fn apc_dispatch(&mut self, data: &[u8]) {
         self.stats.apc += 1;
+        self.last_char = None;
+        self.last_grapheme_extra.clear();
         let Some(payload) = data.strip_prefix(b"G") else { return };
         let ctx = self.graphics_context();
         let outcome = self.graphics.handle(payload, &ctx);

@@ -5,6 +5,8 @@ use winit::keyboard::ModifiersState;
 
 pub const WHEEL_UP: u8 = 64;
 pub const WHEEL_DOWN: u8 = 65;
+pub const WHEEL_LEFT: u8 = 66;
+pub const WHEEL_RIGHT: u8 = 67;
 /// Motion without a pressed button.
 pub const NO_BUTTON: u8 = 3;
 
@@ -13,6 +15,16 @@ pub fn button_code(button: MouseButton) -> Option<u8> {
         MouseButton::Left => Some(0),
         MouseButton::Middle => Some(1),
         MouseButton::Right => Some(2),
+        MouseButton::Back => Some(128),
+        MouseButton::Forward => Some(129),
+        _ => None,
+    }
+}
+
+/// Maps extra/unknown mouse button indices (e.g. buttons 8..=11) to SGR codes 128..=131.
+pub fn extra_button_code(index: u16) -> Option<u8> {
+    match index {
+        8..=11 => Some(128 + (index - 8) as u8),
         _ => None,
     }
 }
@@ -47,11 +59,13 @@ pub fn encode(
     if !pressed {
         value = (value & !3) | 3;
     }
-    let (x, y) = (col + 33, row + 33);
-    if x > 255 || y > 255 || value + 32 > 255 {
+    if code >= 128 || value + 32 > 255 {
         return None;
     }
-    Some(vec![0x1b, b'[', b'M', (value + 32) as u8, x as u8, y as u8])
+    // Clamp legacy X10/normal coordinates to 255 (col/row <= 222), matching tmux.
+    let x = (col + 33).min(255) as u8;
+    let y = (row + 33).min(255) as u8;
+    Some(vec![0x1b, b'[', b'M', (value + 32) as u8, x, y])
 }
 
 /// Encodes an SGR-Pixels report (mode 1016). `x` and `y` are zero based pixels
@@ -70,8 +84,12 @@ mod tests {
         assert_eq!(encode(0, true, false, 4, 9, none, true).unwrap(), b"\x1b[<0;10;5M");
         assert_eq!(encode(0, false, false, 4, 9, ModifiersState::CONTROL, true).unwrap(), b"\x1b[<16;10;5m");
         assert_eq!(encode(WHEEL_UP, true, false, 0, 0, none, false).unwrap(), b"\x1b[M`!!");
+        assert_eq!(encode(WHEEL_LEFT, true, false, 0, 0, none, true).unwrap(), b"\x1b[<66;1;1M");
+        assert_eq!(encode(WHEEL_RIGHT, true, false, 0, 0, none, true).unwrap(), b"\x1b[<67;1;1M");
+        assert_eq!(encode(128, true, false, 0, 0, none, true).unwrap(), b"\x1b[<128;1;1M");
+        assert!(encode(128, true, false, 0, 0, none, false).is_none());
         assert_eq!(encode(2, false, false, 0, 0, none, false).unwrap(), b"\x1b[M#!!");
-        assert!(encode(0, true, false, 0, 300, none, false).is_none());
+        assert_eq!(encode(0, true, false, 0, 300, none, false).unwrap(), vec![0x1b, b'[', b'M', 32, 255, 33]);
         assert_eq!(encode_pixels(0, true, false, 0, 0, none).unwrap(), b"\x1b[<0;1;1M");
         assert_eq!(encode_pixels(NO_BUTTON, true, true, 1234, 567, none).unwrap(), b"\x1b[<35;1235;568M");
     }

@@ -296,12 +296,14 @@ impl TurnState {
 }
 
 /// What a window's terminal runs: the harness found last, the names to look for,
-/// and whether a remote session (`ssh`, `mosh`, `docker`, ...) is in the foreground.
+/// whether a remote session (`ssh`, `mosh`, `docker`, ...) is in the foreground,
+/// and whether the active tmux pane is in copy-mode.
 #[derive(Default)]
 pub struct Watch {
     names: Mutex<Vec<String>>,
     found: Mutex<Option<Harness>>,
     remote: AtomicBool,
+    copy_mode: AtomicBool,
 }
 
 impl Watch {
@@ -318,6 +320,11 @@ impl Watch {
     pub fn in_remote(&self) -> bool {
         self.remote.load(Ordering::Acquire)
     }
+
+    /// Whether the active tmux pane is currently in a mode (such as copy-mode).
+    pub fn in_copy_mode(&self) -> bool {
+        self.copy_mode.load(Ordering::Acquire)
+    }
 }
 
 /// Watches the terminal of `shell`, whose device is `tty`, for harnesses on a
@@ -330,8 +337,9 @@ pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy
             thread::sleep(POLL);
             let Some(watch) = watch.upgrade() else { break };
             let names = watch.names.lock().clone();
-            let (found, remote) = find(&tty, shell, &names);
+            let (found, remote, copy_mode) = find(&tty, shell, &names);
             let remote_changed = watch.remote.swap(remote, Ordering::AcqRel) != remote;
+            watch.copy_mode.store(copy_mode, Ordering::Release);
             let mut current = watch.found.lock();
             let key = |harness: &Harness| (harness.name.clone(), harness.group);
             let harness_changed = current.as_ref().map(key) != found;
@@ -353,38 +361,88 @@ pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy
     }
 }
 
+/// Maximum nesting depth when inspecting tmux inside tmux.
+const MAX_TMUX_DEPTH: usize = 4;
+
 /// The harness in the foreground of the terminal of `shell`, whose device is
 /// `tty`, or in tmux's active pane when the foreground is a tmux client, with its
-/// process group, plus whether a remote command is in the foreground.
-fn find(tty: &Path, shell: u32, names: &[String]) -> (Option<(String, u32)>, bool) {
-    let Some(group) = tron_pty::terminal_foreground(shell) else { return (None, false) };
-    let Some(args) = tron_pty::process_args(group) else { return (None, false) };
-    let Some(program) = args.first().map(|arg| command_name(arg)) else { return (None, false) };
+/// process group, plus whether a remote command is in the foreground and whether
+/// tmux is in copy-mode.
+fn find(tty: &Path, shell: u32, names: &[String]) -> (Option<(String, u32)>, bool, bool) {
+    let Some(group) = tron_pty::terminal_foreground(shell) else { return (None, false, false) };
+    let Some(args) = tron_pty::process_group_args(group) else { return (None, false, false) };
+    let Some(program) = args.first().map(|arg| command_name(arg)) else { return (None, false, false) };
     if program == "tmux" {
-        let found = in_tmux(group, &args, tty, names);
+        let found = in_tmux(group, &args, tty, names, 0);
         log::debug!("harness watch: tmux client {group} {args:?}: {found:?}");
         return found;
     }
     let remote = REMOTE_COMMANDS.contains(&program);
-    (identify_or_ssh(&args, names).map(|name| (name, group)), remote)
+    (identify_or_ssh(&args, names).map(|name| (name, group)), remote, false)
+}
+
+/// Extracts a tmux socket path embedded in `setproctitle` output such as
+/// `tmux: client (/tmp/tmux-1000/custom)` (BSD / Linux with `libbsd`).
+fn setproctitle_socket(argv0: &str) -> Option<&str> {
+    let start = argv0.find(" (")? + 2;
+    let rest = &argv0[start..];
+    let path = rest.strip_suffix(')')?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Extracts the socket path from a client's `TMUX` env var (`<path>,<pid>,<idx>`).
+fn tmux_env_socket(tmux_env: &str) -> Option<&str> {
+    let path = tmux_env.split(',').next()?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Parses `#{pane_pid}\t#{pane_tty}\t#{pane_in_mode}` output from `tmux display-message`.
+fn parse_tmux_pane_info(stdout: &str) -> Option<(u32, Option<PathBuf>, bool)> {
+    let mut parts = stdout.trim().split('\t');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let tty = parts.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let in_mode = parts.next().is_some_and(|s| s == "1");
+    Some((pid, tty, in_mode))
 }
 
 /// The harness in the active pane of the tmux client `client`, attached to `tty`,
-/// plus whether that pane's foreground command is remote.
-fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String]) -> (Option<(String, u32)>, bool) {
+/// plus whether that pane's foreground command is remote and whether it is in a mode.
+fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String], depth: usize) -> (Option<(String, u32)>, bool, bool) {
+    if depth >= MAX_TMUX_DEPTH {
+        return (None, false, false);
+    }
     let program = tron_pty::process_path(client).unwrap_or_else(|| PathBuf::from("tmux"));
     let mut command = Command::new(program);
-    // The client's server socket, when its command line still shows it.
+    // 1. Explicit `-L` / `-S` flags from argv when preserved.
+    let mut explicit_socket = false;
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
         if arg == "-L" || arg == "-S" {
-            command.arg(arg).args(rest.next());
+            if let Some(val) = rest.next() {
+                command.arg(arg).arg(val);
+                explicit_socket = true;
+            }
         } else if arg.len() > 2 && (arg.starts_with("-L") || arg.starts_with("-S")) {
             command.arg(arg);
+            explicit_socket = true;
         }
     }
-    // Otherwise the client's environment picks the socket, not tron's: tron started
-    // inside tmux has a TMUX of its own, and the shell may set TMUX_TMPDIR.
+    // 2. Socket path embedded by `setproctitle("tmux: client (%s)", socket_path)`
+    //    when BSD / Linux-libbsd overwrote argv.
+    if !explicit_socket
+        && let Some(sock) = args.first().and_then(|a| setproctitle_socket(a))
+    {
+        command.arg("-S").arg(sock);
+        explicit_socket = true;
+    }
+    // 3. Client's own `$TMUX` environment socket override (before removing `$TMUX`).
+    if !explicit_socket
+        && let Some(tmux_env) = tron_pty::process_env_var(client, "TMUX")
+        && let Some(sock) = tmux_env_socket(&tmux_env)
+    {
+        command.arg("-S").arg(sock);
+    }
+    // Clear tron's own TMUX/TMUX_PANE and inherit the client's TMUX_TMPDIR.
     command.env_remove("TMUX").env_remove("TMUX_PANE");
     match tron_pty::process_env_var(client, "TMUX_TMPDIR") {
         Some(dir) => command.env("TMUX_TMPDIR", dir),
@@ -393,26 +451,33 @@ fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String]) -> (Optio
     let output = match command
         .args(["display-message", "-p", "-c"])
         .arg(tty)
-        .arg("#{pane_pid}")
+        .arg("#{pane_pid}\t#{pane_tty}\t#{pane_in_mode}")
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
     {
         Ok(output) => output,
-        Err(_) => return (None, false),
+        Err(_) => return (None, false, false),
     };
     if !output.status.success() {
         log::debug!("harness watch: tmux display-message failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-        return (None, false);
+        return (None, false, false);
     }
-    let Some(pane_shell) = String::from_utf8_lossy(&output.stdout).trim().parse().ok() else {
-        return (None, false);
+    let Some((pane_shell, pane_tty, in_mode)) = parse_tmux_pane_info(&String::from_utf8_lossy(&output.stdout)) else {
+        return (None, false, false);
     };
-    let Some(group) = tron_pty::terminal_foreground(pane_shell) else { return (None, false) };
-    let Some(pane_args) = tron_pty::process_args(group) else { return (None, false) };
+    let Some(group) = tron_pty::terminal_foreground(pane_shell) else { return (None, false, in_mode) };
+    let Some(pane_args) = tron_pty::process_group_args(group) else { return (None, false, in_mode) };
+    // Recurse into nested tmux sessions via the inner pane's tty.
+    if pane_args.first().is_some_and(|arg| command_name(arg) == "tmux")
+        && let Some(inner_tty) = pane_tty
+    {
+        let (found, remote, inner_mode) = in_tmux(group, &pane_args, &inner_tty, names, depth + 1);
+        return (found, remote, in_mode || inner_mode);
+    }
     let remote = pane_args.first().is_some_and(|arg| REMOTE_COMMANDS.contains(&command_name(arg)));
     log::debug!("harness watch: tmux pane shell {pane_shell}, foreground {group} {pane_args:?}");
-    (identify_or_ssh(&pane_args, names).map(|name| (name, group)), remote)
+    (identify_or_ssh(&pane_args, names).map(|name| (name, group)), remote, in_mode)
 }
 
 #[cfg(test)]
@@ -555,5 +620,18 @@ mod tests {
         assert_eq!(identify_or_ssh(&args("ssh host -- codex"), &names).as_deref(), Some("codex"));
         assert_eq!(identify_or_ssh(&args("ssh host ls -la"), &names), None);
         assert_eq!(identify_or_ssh(&args("ssh host"), &names), None);
+    }
+
+    #[test]
+    fn parses_tmux_sockets_and_pane_info() {
+        assert_eq!(setproctitle_socket("tmux: client (/tmp/tmux-1000/work)"), Some("/tmp/tmux-1000/work"));
+        assert_eq!(setproctitle_socket("tmux: client"), None);
+        assert_eq!(tmux_env_socket("/tmp/tmux-1000/custom,1234,0"), Some("/tmp/tmux-1000/custom"));
+        assert_eq!(tmux_env_socket(""), None);
+        assert_eq!(
+            parse_tmux_pane_info("4321\t/dev/ttys005\t1\n"),
+            Some((4321, Some(PathBuf::from("/dev/ttys005")), true))
+        );
+        assert_eq!(parse_tmux_pane_info("4321\t/dev/ttys005\t0"), Some((4321, Some(PathBuf::from("/dev/ttys005")), false)));
     }
 }

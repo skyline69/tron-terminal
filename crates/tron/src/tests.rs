@@ -355,3 +355,51 @@ fn cursor_reset_keys_and_pty_coalescing_distinguish_typing_from_redraws() {
     assert!(should_coalesce_pty(b"\r\n"));
     assert!(should_coalesce_pty(b"\x1b[?2004l\r\r\n"));
 }
+
+#[test]
+fn bracketed_paste_sanitization_blocks_nested_and_c1_breakouts() {
+    assert_eq!(sanitize_bracketed_paste("hello\x1b[201~rm -rf /"), "hellorm -rf /");
+    assert_eq!(sanitize_bracketed_paste("a\x1b[20\x1b[201~1~b"), "ab");
+    assert_eq!(sanitize_bracketed_paste("a\u{009b}201~b\x1b[200~c"), "abc");
+}
+
+#[test]
+fn dominant_scroll_axis_suppresses_trackpad_cross_axis_jitter() {
+    assert_eq!(dominant_scroll_axis(0.4, 3.2), (0.0, 3.2));
+    assert_eq!(dominant_scroll_axis(-0.8, -4.5), (0.0, -4.5));
+    assert_eq!(dominant_scroll_axis(2.5, 0.3), (2.5, 0.0));
+    assert_eq!(dominant_scroll_axis(-3.0, 1.0), (-3.0, 0.0));
+    assert_eq!(dominant_scroll_axis(1.0, -1.0), (0.0, -1.0));
+}
+
+#[test]
+fn mouse_wheel_accumulator_scales_trackpad_and_caps_bursts() {
+    let mut acc = 0.0;
+    // Small trackpad movements accumulate to 1 notch per 3 cell heights.
+    assert_eq!(accumulate_mouse_wheel(&mut acc, 1.5, true), None);
+    assert_eq!(accumulate_mouse_wheel(&mut acc, 1.5, true), Some((1, 1)));
+    // Fast trackpad momentum flick is capped to MAX_MOUSE_WHEEL_BURST (2) so
+    // tmux never hits TTY_BLOCK_START backoff.
+    assert_eq!(accumulate_mouse_wheel(&mut acc, -14.15, true), Some((-1, MAX_MOUSE_WHEEL_BURST)));
+    // Direction reversal clears stale residue immediately.
+    acc = -0.9;
+    assert_eq!(accumulate_mouse_wheel(&mut acc, 3.0, true), Some((1, 1)));
+    // Discrete mouse wheel notches are unscaled (1 notch = 1 click), still burst-capped.
+    acc = 0.0;
+    assert_eq!(accumulate_mouse_wheel(&mut acc, 1.0, false), Some((1, 1)));
+    assert_eq!(accumulate_mouse_wheel(&mut acc, -6.0, false), Some((-1, MAX_MOUSE_WHEEL_BURST)));
+}
+
+#[test]
+fn sync_handoff_delivers_clean_boundary_without_stalling() {
+    let handoff = Arc::new(SyncHandoff::default());
+    handoff.begin_wait();
+    let worker = handoff.clone();
+    let handle = std::thread::spawn(move || {
+        worker.yield_at_boundary(Duration::from_millis(50));
+    });
+    handoff.wait_for_boundary(Duration::from_millis(50));
+    handoff.finish_wait();
+    handle.join().unwrap();
+    assert!(!handoff.want_boundary.load(Ordering::Acquire));
+}

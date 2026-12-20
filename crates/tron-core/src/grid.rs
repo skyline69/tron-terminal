@@ -285,6 +285,11 @@ pub struct Grid {
     /// Full screen scrolls since damage was last cleared: rows moved up by this
     /// many. Damage moves along with them.
     scrolled: usize,
+    /// Full-width partial scroll region `(top, bottom, delta)` since damage was
+    /// last cleared (e.g. tmux's `DECSTBM` above its status bar). Positive
+    /// `delta` scrolls up (`rotate_left`), negative `delta` scrolls down
+    /// (`rotate_right`).
+    region_scroll: Option<(usize, usize, isize)>,
     /// Set by the last reflow, taken by [`Grid::take_line_map`].
     line_map: Option<LineMap>,
 }
@@ -303,6 +308,7 @@ impl Grid {
             damage: vec![true; rows],
             full_damage: true,
             scrolled: 0,
+            region_scroll: None,
             line_map: None,
         }
     }
@@ -439,6 +445,7 @@ impl Grid {
 
     pub fn damage_all(&mut self) {
         self.full_damage = true;
+        self.region_scroll = None;
     }
 
     /// Rows the screen moved up by since damage was last cleared. Rows that
@@ -448,10 +455,26 @@ impl Grid {
         self.scrolled
     }
 
+    /// Partial vertical scroll `(top, bottom, delta)` since damage was last cleared.
+    /// Positive `delta` moved rows up; negative `delta` moved rows down.
+    pub fn region_scrolled(&self) -> Option<(usize, usize, isize)> {
+        (!self.full_damage && self.display_offset == 0 && self.scrolled == 0).then_some(self.region_scroll).flatten()
+    }
+
     pub fn clear_damage(&mut self) {
         self.full_damage = false;
         self.damage.fill(false);
         self.scrolled = 0;
+        self.region_scroll = None;
+    }
+
+    fn invalidate_region_scroll(&mut self) {
+        if let Some((top, bottom, _)) = self.region_scroll.take() {
+            let end = bottom.min(self.rows.saturating_sub(1));
+            if top <= end {
+                self.damage[top..=end].fill(true);
+            }
+        }
     }
 
     fn trim_scrollback(&mut self) {
@@ -461,15 +484,18 @@ impl Grid {
         self.display_offset = self.display_offset.min(self.base());
     }
 
-    /// Scrolls rows `top..=bottom` up by `n`. With `save` and `top == 0`, lines
-    /// leaving the screen go to scrollback.
+    /// Scrolls rows `top..=bottom` up by `n`. With `save` and a full-screen
+    /// region (`top == 0 && bottom + 1 == rows`), lines leaving the screen go
+    /// to scrollback. Partial vertical regions do not advance `history` so
+    /// anchored placements below `bottom` stay put.
     pub fn scroll_up(&mut self, top: usize, bottom: usize, n: usize, blank: Cell, save: bool) {
         let n = n.min(bottom + 1 - top);
         if n == 0 {
             return;
         }
         let cols = self.cols;
-        if save && top == 0 && self.max_scrollback > 0 {
+        let full_screen = top == 0 && bottom + 1 == self.rows;
+        if save && full_screen && self.max_scrollback > 0 {
             for _ in 0..n {
                 // The recycled row is the oldest in history and cold in cache. Start
                 // loading rows a few scrolls ahead so clearing them does not wait.
@@ -486,12 +512,7 @@ impl Grid {
                     }
                     None => Row::filled(cols, blank),
                 };
-                let at = self.base() + bottom + 1;
-                if at == self.lines.len() {
-                    self.lines.push_back(row);
-                } else {
-                    self.lines.insert(at, row);
-                }
+                self.lines.push_back(row);
                 self.history += 1;
                 if self.display_offset > 0 {
                     self.display_offset = (self.display_offset + 1).min(self.base());
@@ -506,23 +527,27 @@ impl Grid {
             }
             // Without scrollback, full screen scrolls still advance line numbers
             // so anchored content (images) moves with the text.
-            if self.max_scrollback == 0 && top == 0 && bottom + 1 == self.rows {
+            if self.max_scrollback == 0 && full_screen {
                 self.history += n as i64;
             }
         }
-        if top == 0 && bottom + 1 == self.rows {
+        if full_screen {
+            self.invalidate_region_scroll();
             // Damage moves up with the rows; the new rows at the bottom are damaged.
             self.damage.rotate_left(n);
             self.damage[self.rows - n..].fill(true);
             self.scrolled += n;
         } else {
-            self.damage[top..=bottom].fill(true);
+            self.record_region_scroll(top, bottom, n as isize);
         }
     }
 
     /// Scrolls rows `top..=bottom` down by `n`.
     pub fn scroll_down(&mut self, top: usize, bottom: usize, n: usize, blank: Cell) {
         let n = n.min(bottom + 1 - top);
+        if n == 0 {
+            return;
+        }
         let cols = self.cols;
         let base = self.base();
         for _ in 0..n {
@@ -530,7 +555,50 @@ impl Grid {
             row.reset(cols, blank);
             self.lines.insert(base + top, row);
         }
-        self.damage[top..=bottom].fill(true);
+        self.record_region_scroll(top, bottom, -(n as isize));
+    }
+
+    /// Records a full-width scroll of `top..=bottom` by `delta` (`> 0` up, `< 0` down),
+    /// rotating `self.damage[top..=bottom]` so unchanged rows keep their instances.
+    fn record_region_scroll(&mut self, top: usize, bottom: usize, delta: isize) {
+        let len = bottom + 1 - top;
+        let n = delta.unsigned_abs();
+        if self.full_damage || self.display_offset != 0 || self.scrolled != 0 || n >= len {
+            self.invalidate_region_scroll();
+            self.damage[top..=bottom].fill(true);
+            return;
+        }
+        let apply_damage = |damage: &mut [bool]| {
+            if delta > 0 {
+                damage[top..=bottom].rotate_left(n);
+                damage[bottom + 1 - n..=bottom].fill(true);
+            } else {
+                damage[top..=bottom].rotate_right(n);
+                damage[top..top + n].fill(true);
+            }
+        };
+        match self.region_scroll {
+            None => {
+                apply_damage(&mut self.damage);
+                self.region_scroll = Some((top, bottom, delta));
+            }
+            Some((rtop, rbot, prev)) if rtop == top && rbot == bottom => {
+                apply_damage(&mut self.damage);
+                let total = prev + delta;
+                if total.unsigned_abs() >= len {
+                    self.damage[top..=bottom].fill(true);
+                    self.region_scroll = None;
+                } else if total == 0 {
+                    self.region_scroll = None;
+                } else {
+                    self.region_scroll = Some((top, bottom, total));
+                }
+            }
+            Some(_) => {
+                self.invalidate_region_scroll();
+                self.damage[top..=bottom].fill(true);
+            }
+        }
     }
 
     /// Scrolls cells inside `(top..=bottom, left..=right)` up by `n`.
@@ -554,13 +622,24 @@ impl Grid {
         for row in top..=bottom {
             self.repair_region_edges(base + row, left, end);
             if row + n <= bottom {
-                let (cells, extras) = {
+                let (mut cells, extras) = {
                     let src = &self.lines[base + row + n];
                     let cells = src.cells[left..end].to_vec();
                     let extras: Vec<(u16, String)> =
                         src.extras.iter().filter(|(c, _)| (left..end).contains(&usize::from(*c))).cloned().collect();
                     (cells, extras)
                 };
+                // Clear orphaned wide-character halves straddling the copied edges.
+                if let Some(first) = cells.first_mut()
+                    && first.flags.contains(Flags::WIDE_SPACER)
+                {
+                    *first = blank;
+                }
+                if let Some(last) = cells.last_mut()
+                    && last.flags.contains(Flags::WIDE)
+                {
+                    *last = blank;
+                }
                 let dst = &mut self.lines[base + row];
                 dst.cells[left..end].copy_from_slice(&cells);
                 dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
@@ -577,6 +656,7 @@ impl Grid {
                 dst.wrapped = false;
             }
         }
+        self.invalidate_region_scroll();
         self.damage[top..=bottom].fill(true);
     }
 
@@ -600,13 +680,23 @@ impl Grid {
         for row in (top..=bottom).rev() {
             self.repair_region_edges(base + row, left, end);
             if row >= top + n {
-                let (cells, extras) = {
+                let (mut cells, extras) = {
                     let src = &self.lines[base + row - n];
                     let cells = src.cells[left..end].to_vec();
                     let extras: Vec<(u16, String)> =
                         src.extras.iter().filter(|(c, _)| (left..end).contains(&usize::from(*c))).cloned().collect();
                     (cells, extras)
                 };
+                if let Some(first) = cells.first_mut()
+                    && first.flags.contains(Flags::WIDE_SPACER)
+                {
+                    *first = blank;
+                }
+                if let Some(last) = cells.last_mut()
+                    && last.flags.contains(Flags::WIDE)
+                {
+                    *last = blank;
+                }
                 let dst = &mut self.lines[base + row];
                 dst.cells[left..end].copy_from_slice(&cells);
                 dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
@@ -623,6 +713,7 @@ impl Grid {
                 dst.wrapped = false;
             }
         }
+        self.invalidate_region_scroll();
         self.damage[top..=bottom].fill(true);
     }
 

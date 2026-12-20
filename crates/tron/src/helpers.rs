@@ -504,6 +504,45 @@ pub(crate) fn should_coalesce_pty(batch: &[u8]) -> bool {
     batch.len() >= 3 || batch.iter().any(|&b| b == b'\r' || b == b'\n')
 }
 
+/// Cell heights of trackpad scroll (`PixelDelta`) per discrete mouse-wheel report.
+/// Mouse-tracking apps (tmux, vim, less) scroll 3-5 lines per wheel click, so
+/// dividing by 3 matches native scroll speed and avoids flooding the PTY.
+pub(crate) const MOUSE_WHEEL_PIXEL_DIVISOR: f32 = 3.0;
+
+/// Maximum discrete mouse-wheel reports emitted from a single wheel event.
+/// Keeps tmux's output buffer below `TTY_BLOCK_START` (`cols * rows * 8`) during
+/// rapid trackpad momentum flicks so tmux never triggers its 100-200ms `TTY_BLOCK` backoff.
+pub(crate) const MAX_MOUSE_WHEEL_BURST: usize = 2;
+
+/// Locks diagonal scroll deltas (such as macOS trackpad jitter) to the dominant
+/// axis so vertical swipes never emit spurious horizontal wheel events.
+pub(crate) fn dominant_scroll_axis(dx: f32, dy: f32) -> (f32, f32) {
+    if dy.abs() >= dx.abs() { (0.0, dy) } else { (dx, 0.0) }
+}
+
+/// Accumulates scroll `delta` into whole discrete wheel ticks for mouse-tracking
+/// apps, scaling trackpad pixel deltas to notch units, resetting on direction
+/// reversal, and capping per-event bursts to [`MAX_MOUSE_WHEEL_BURST`].
+/// Returns `(direction_sign, count)` where `direction_sign` is `+1` or `-1`.
+pub(crate) fn accumulate_mouse_wheel(accumulator: &mut f32, delta: f32, precise: bool) -> Option<(i8, usize)> {
+    let scaled = if precise { delta / MOUSE_WHEEL_PIXEL_DIVISOR } else { delta };
+    if scaled == 0.0 {
+        return None;
+    }
+    if (*accumulator > 0.0 && scaled < 0.0) || (*accumulator < 0.0 && scaled > 0.0) {
+        *accumulator = 0.0;
+    }
+    *accumulator += scaled;
+    let whole = accumulator.trunc();
+    *accumulator -= whole;
+    if whole == 0.0 {
+        return None;
+    }
+    let dir = if whole > 0.0 { 1 } else { -1 };
+    let count = (whole.abs() as usize).min(MAX_MOUSE_WHEEL_BURST);
+    Some((dir, count))
+}
+
 /// `[shader] pause_after` in seconds, 0 for never.
 pub(crate) fn pause_after(seconds: u32) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(u64::from(seconds)))

@@ -1,9 +1,14 @@
 #!/bin/sh
-# Written by tron. tmux replaces the cursor reset of terminals named xterm-*
-# with \E[2 q on some releases, and does not automatically enable features such
-# as extended keys, hyperlinks, overline, strikethrough or progress bars for
-# xterm-tron. tmux reads terminal-overrides and terminal-features only when a
-# client attaches, so before a command that attaches this terminal, set both.
+# Written by tron.
+# 1. Strips KITTY_WINDOW_ID so tmux servers and panes do not mislead apps inside
+#    tmux into sending direct-only Kitty sequences (U=1, t=s, t=t) that tmux
+#    rejects.
+# 2. On tmux < 3.8, tmux replaces the cursor reset of xterm-* terminals with
+#    \E[2 q and does not auto-enable all xterm-tron capabilities. Injects
+#    terminal-overrides and a version-gated terminal-features list (tmux's
+#    tty_parse_features aborts on the first unknown feature name). On tmux 3.8+,
+#    xterm-tron terminfo + DA1 + runtime probes enable everything natively,
+#    preserving Se=\E[0 q, default-client-command, read-only clients, and -T.
 
 bin=${0%/*}
 
@@ -24,6 +29,10 @@ if [ -z "$real" ]; then
     exit 127
 fi
 
+if [ "$TERM" = xterm-tron ] || [ "${TERM_PROGRAM:-}" = tron ]; then
+    unset KITTY_WINDOW_ID
+fi
+
 [ "$TERM" = xterm-tron ] || exec "$real" "$@"
 
 # The number of options before the command, as tmux's getopt reads them.
@@ -42,8 +51,9 @@ for arg; do
             flag=${rest%"${rest#?}"}
             rest=${rest#?}
             case $flag in
-                # A shell command or the version: nothing attaches.
-                [cV]) exec "$real" "$@" ;;
+                # Shell command, control mode (-C/-CC), foreground server (-D),
+                # version (-V), or help (-h): do not inject set-option.
+                [CcDVh]) exec "$real" "$@" ;;
                 [fLST])
                     [ -z "$rest" ] && want=1
                     rest= ;;
@@ -62,23 +72,101 @@ case $command in
     *) exec "$real" "$@" ;;
 esac
 
-# terminal-features was added in tmux 3.2.
-has_features=
+# Skip detached `new-session -d` or read-only `attach -r` (set-option fails on
+# read-only clients and detached sessions do not attach a terminal).
+if [ -n "$command" ]; then
+    idx=0
+    sub_ended=
+    sub_want=
+    for arg; do
+        idx=$((idx + 1))
+        [ "$idx" -le $((options + 1)) ] && continue
+        if [ -n "$sub_want" ]; then
+            sub_want=
+            continue
+        fi
+        if [ -z "$sub_ended" ] && [ "$arg" = -- ]; then
+            sub_ended=1
+            continue
+        fi
+        if [ -z "$sub_ended" ] && [ "${arg#-}" != "$arg" ] && [ "$arg" != - ]; then
+            rest=${arg#-}
+            while [ -n "$rest" ]; do
+                flag=${rest%"${rest#?}"}
+                rest=${rest#?}
+                case $command in
+                    new | new-s*)
+                        case $flag in
+                            d) exec "$real" "$@" ;;
+                            [cFfnstxye]) [ -z "$rest" ] && sub_want=1; rest= ;;
+                        esac ;;
+                    a | at | att | atta | attac | attach | attach-s*)
+                        case $flag in
+                            r) exec "$real" "$@" ;;
+                            [cfTt]) [ -z "$rest" ] && sub_want=1; rest= ;;
+                        esac ;;
+                esac
+            done
+        else
+            break
+        fi
+    done
+fi
+
+# Parse tmux version (e.g. "tmux 3.8a", "tmux next-3.5", "tmux 3.2a").
 version=$("$real" -V 2>/dev/null)
 version=${version#tmux }
 version=${version#next-}
+major=0
+minor=0
+patch=
 case $version in
-    [4-9].* | [1-9][0-9].* | 3.[2-9]* | 3.[1-9][0-9]*)
-        has_features=1 ;;
+    [0-9]*.[0-9]*)
+        major=${version%%.*}
+        rest=${version#*.}
+        minor=
+        while [ -n "$rest" ]; do
+            ch=${rest%"${rest#?}"}
+            case $ch in
+                [0-9]) minor="$minor$ch"; rest=${rest#?} ;;
+                *) patch=$rest; break ;;
+            esac
+        done
+        [ -z "$minor" ] && minor=0
+        ;;
 esac
-features='xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:margins:osc7:overline:progressbar:rectfill:sixel:strikethrough:sync:title:usstyle'
+
+# tmux 3.8+ preserves terminfo Se via TERM_NOREPLACE and reads all xterm-tron
+# capabilities directly from terminfo + DA1 + runtime probes.
+if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge 8 ]; }; then
+    exec "$real" "$@"
+fi
+
+# Build version-gated terminal-features for tmux 3.2 .. 3.7c so tmux never
+# encounters an unknown feature name and aborts parsing the remainder.
+features=
+if [ "$major" -eq 3 ] && [ "$minor" -ge 2 ]; then
+    features='xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:margins:overline:rectfill:strikethrough:sync:title:usstyle'
+    if [ "$minor" -gt 2 ] || [ -n "$patch" ]; then
+        features="$features:mouse"
+    fi
+    if [ "$minor" -ge 3 ]; then
+        features="$features:osc7"
+    fi
+    if [ "$minor" -ge 4 ]; then
+        features="$features:hyperlinks:sixel"
+    fi
+    if [ "$minor" -ge 7 ]; then
+        features="$features:progressbar"
+    fi
+fi
 
 # Fixed indices, so attaching again replaces the entries instead of appending.
 i=0
 for arg; do
     if [ "$i" = "$options" ]; then
         set -- "$@" set-option -s 'terminal-overrides[9173]' 'xterm-tron:Se=\E[0 q' ';'
-        if [ -n "$has_features" ]; then
+        if [ -n "$features" ]; then
             set -- "$@" set-option -s 'terminal-features[9173]' "$features" ';'
         fi
     fi
@@ -89,7 +177,7 @@ done
 # No command: tmux creates a session.
 if [ -z "$command" ]; then
     set -- "$@" set-option -s 'terminal-overrides[9173]' 'xterm-tron:Se=\E[0 q' ';'
-    if [ -n "$has_features" ]; then
+    if [ -n "$features" ]; then
         set -- "$@" set-option -s 'terminal-features[9173]' "$features" ';'
     fi
     set -- "$@" new-session

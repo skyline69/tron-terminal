@@ -22,7 +22,12 @@ fn fast_width_ranges_match_unicode_width() {
     // The soft hyphen takes a cell, as in glibc's wcwidth and other terminals.
     let mismatches: Vec<String> = (0..0x1_0000u32)
         .filter_map(char::from_u32)
-        .filter(|&c| c != '\u{AD}' && char_width(c) != c.width())
+        .filter(|&c| {
+            c != '\u{AD}'
+                && c != '\u{3164}'
+                && !('\u{E0020}'..='\u{E007F}').contains(&c)
+                && char_width(c, 1) != c.width()
+        })
         .map(|c| format!("U+{:04X}", u32::from(c)))
         .collect();
     assert!(mismatches.is_empty(), "{mismatches:?}");
@@ -35,7 +40,8 @@ fn sgr_semicolon_colors_consume_their_values() {
     assert_eq!(row.cells[0].fg.kind(), ColorKind::Indexed(196));
     assert_eq!(row.cells[0].bg.kind(), ColorKind::Rgb(1, 2, 3));
     assert!(row.cells[0].flags.contains(Flags::BOLD | Flags::UNDERLINE));
-    assert!(row.cells[1].flags.contains(Flags::BLINK));
+    // Truncated `38;5` consumes the `5` discriminator and does not bleed into SGR 5 (BLINK).
+    assert!(!row.cells[1].flags.contains(Flags::BLINK));
 }
 
 #[test]
@@ -116,7 +122,7 @@ fn scroll_region_insert_delete_lines() {
 #[test]
 fn device_status_report() {
     let mut t = term(10, 5, b"\x1b[3;4H\x1b[6n\x1b[c");
-    assert_eq!(t.take_responses().unwrap(), b"\x1b[3;4R\x1b[?62;4;22c");
+    assert_eq!(t.take_responses().unwrap(), b"\x1b[3;4R\x1b[?64;4;21;22;28;52c");
 }
 
 #[test]
@@ -724,12 +730,19 @@ fn osc8_hyperlinks_survive_sgr_reset() {
 fn sixel_image_is_placed_and_cursor_moves_below() {
     let mut t = Terminal::new(20, 10, 100);
     t.set_cell_pixels(10, 20);
-    // 12 pixels tall: one cell row of 20 px.
-    Parser::new().advance(&mut t, b"ab\x1bPq#1;2;100;0;0#1!10~-!10~\x1b\\x");
+    // 12 pixels tall with trailing `-`: one cell row of 20 px, cursor moves below.
+    Parser::new().advance(&mut t, b"ab\x1bPq#1;2;100;0;0#1!10~-!10~-\x1b\\x");
     let placement = &t.graphics().placements()[0];
     assert_eq!((placement.line, placement.col, placement.rows), (0, 2, 1));
     assert_eq!(t.graphics().images()[&placement.image_id].width, 10);
     assert_eq!((t.cursor().row, t.cursor().col), (1, 3));
+
+    // Without trailing `-` (as tmux emits), a bottom-row Sixel does not scroll the screen.
+    let mut bottom = Terminal::new(20, 4, 100);
+    bottom.set_cell_pixels(10, 20);
+    Parser::new().advance(&mut bottom, b"TOP\x1b[4;1H\x1bPq#1;2;100;0;0#1!10~-!10~\x1b\\");
+    assert_eq!(line(&bottom, 0), "TOP");
+    assert_eq!(bottom.cursor().row, 3);
 }
 
 #[test]
@@ -997,8 +1010,8 @@ fn decslrm_scrolls_and_wraps_within_horizontal_margins() {
     assert_eq!(line(&t, 1), "3333BBBB");
     assert_eq!(line(&t, 2), "4444CCCC");
     assert_eq!(line(&t, 3), "    DDDD");
-    // CSI s with no params still saves cursor even with DECLRMM active (as tmux does).
-    Parser::new().advance(&mut t, b"\x1b[2;3H\x1b[s\x1b[1;1H\x1b[u");
+    // ESC 7 / ESC 8 save and restore cursor while DECLRMM is active.
+    Parser::new().advance(&mut t, b"\x1b[2;3H\x1b7\x1b[1;1H\x1b8");
     assert_eq!((t.cursor().row, t.cursor().col), (1, 2));
     // DECRQSS s reports active left/right margins.
     Parser::new().advance(&mut t, b"\x1bP$qs\x1b\\");
@@ -1007,6 +1020,9 @@ fn decslrm_scrolls_and_wraps_within_horizontal_margins() {
     Parser::new().advance(&mut t, b"\x1b[1;3HxyZ");
     assert_eq!(line(&t, 0), "22xyAAAA");
     assert_eq!(line(&t, 1), "Z333BBBB");
+    // CSI s with no params resets horizontal margins to full width (tmux Clmg=\E[s).
+    Parser::new().advance(&mut t, b"\x1b[s\x1bP$qs\x1b\\");
+    assert_eq!(t.take_responses().unwrap(), b"\x1bP1$r1;8s\x1b\\");
     // DECRST 69 resets horizontal margins.
     Parser::new().advance(&mut t, b"\x1b[?69l\x1b[?69$p");
     assert_eq!(t.take_responses().unwrap(), b"\x1b[?69;2$y");
@@ -1030,4 +1046,205 @@ fn osc133_click_events_compute_cursor_delta() {
     assert_eq!(t.prompt_click_delta(0, 25), None); // past command end, clamped to cursor
     Parser::new().advance(&mut t, b"\x1b]133;C\x07");
     assert_eq!(t.prompt_click_delta(0, 4), None);
+}
+
+#[test]
+fn decscusr_zero_preserves_default_cursor_blink() {
+    let t = term(10, 2, b"\x1b[1 q\x1b[0 q");
+    assert!(!t.cursor().blinking);
+    let mut t2 = Terminal::new(10, 2, 100);
+    t2.set_default_cursor_blink(true);
+    Parser::new().advance(&mut t2, b"\x1b[2 q\x1b[0 q");
+    assert!(t2.cursor().blinking);
+}
+
+#[test]
+fn osc7501_program_status_query_and_events() {
+    let mut t = term(20, 2, b"\x1b]7501;?\x1b\\");
+    assert_eq!(t.take_responses().unwrap(), b"\x1b]7501;?\x1b\\");
+    Parser::new().advance(&mut t, b"\x1b]7501;state=blocked:kind=permission:app=claude:msg=aGVsbG8=\x1b\\");
+    assert_eq!(
+        t.take_events(),
+        vec![TermEvent::ProgramStatus(ProgramStatus {
+            state: ProgramState::Blocked,
+            kind: Some("permission".into()),
+            app: Some("claude".into()),
+            msg: Some("hello".into()),
+        })]
+    );
+}
+
+#[test]
+fn osc8_anonymous_links_distinct_and_duplicate_id_rejected() {
+    let t = term(
+        20,
+        2,
+        b"\x1b]8;;https://a\x1b\\X\x1b]8;;\x1b\\\x1b]8;;https://a\x1b\\Y\x1b]8;;\x1b\\\x1b]8;id=1:id=2;https://a\x1b\\Z\x1b]8;;\x1b\\",
+    );
+    let row = t.grid().row(0);
+    let lx = t.extended(row.cells[0].extended).link;
+    let ly = t.extended(row.cells[1].extended).link;
+    let lz = t.extended(row.cells[2].extended).link;
+    assert_ne!(lx, 0);
+    assert_ne!(ly, 0);
+    assert_ne!(lx, ly);
+    assert_eq!(lz, 0);
+}
+
+#[test]
+fn osc9_9_sets_cwd_not_notification_and_osc7_keeps_semicolons() {
+    let mut t = term(20, 2, b"\x1b]9;9;/tmp/a;b\x07");
+    assert_eq!(t.cwd(), Some("/tmp/a;b"));
+    assert!(t.take_events().is_empty());
+    Parser::new().advance(&mut t, b"\x1b]7;file://host/dir/x;y\x07");
+    assert_eq!(t.cwd_host(), Some("host"));
+    assert_eq!(t.cwd(), Some("/dir/x;y"));
+}
+
+#[test]
+fn osc4_handles_more_than_16_params() {
+    let mut seq = String::from("\x1b]4");
+    for i in 0..20 {
+        seq.push_str(&format!(";{i};rgb:{i:02x}/00/00"));
+    }
+    seq.push('\x07');
+    let t = term(10, 2, seq.as_bytes());
+    assert_eq!(t.palette().colors[19], [19, 0, 0]);
+}
+
+#[test]
+fn osc22_pointer_stack_and_query() {
+    let mut t = term(10, 2, b"\x1b]22;?pointer,bogus\x07\x1b]22;>pointer\x07\x1b]22;<\x07");
+    assert_eq!(t.take_responses().unwrap(), b"\x1b]22;1,0\x07");
+    assert_eq!(
+        t.take_events(),
+        vec![TermEvent::PointerShape("pointer".into()), TermEvent::PointerShape(String::new())]
+    );
+}
+
+#[test]
+fn osc11_and_111_emit_theme_update_under_mode_2031() {
+    let mut t = term(10, 2, b"\x1b[?2031h\x1b]11;#ffffff\x07\x1b]111\x07");
+    assert_eq!(t.take_responses().unwrap(), b"\x1b[?997;2n\x1b[?997;1n");
+}
+
+#[test]
+fn ansi_decrqm_and_modoff_and_da2_da3() {
+    let mut t = term(10, 2, b"\x1b[4h\x1b[4$p\x1b[>4;2m\x1b[>4n\x1b[?4m\x1b[>c\x1b[=c");
+    assert_eq!(t.take_responses().unwrap(), b"\x1b[4;1$y\x1b[>4;0m\x1b[>41;10;0c\x1bP!|00000000\x1b\\");
+}
+
+#[test]
+fn vt420_rect_copy_erase_attrs_and_checksum() {
+    let mut t = term(8, 3, b"ABCD1234\r\nEFGH5678\x1b[1;1;2;4;1;1;5;1$v");
+    assert_eq!(line(&t, 0), "ABCDABCD");
+    assert_eq!(line(&t, 1), "EFGHEFGH");
+    Parser::new().advance(&mut t, b"\x1b[1;5;1;8$z\x1b[2*x\x1b[1;1;1;4;1$r\x1b[7;1;1;1;1;4*y");
+    assert_eq!(line(&t, 0), "ABCD");
+    assert!(t.grid().row(0).cells[0].flags.contains(Flags::BOLD));
+    let expected_sum: u16 = b"ABCD".iter().map(|&b| u16::from(b)).sum();
+    assert_eq!(t.take_responses().unwrap(), format!("\x1bP7!~{expected_sum:04X}\x1b\\").as_bytes());
+}
+
+#[test]
+fn unicode_skin_tone_and_vs16_and_margin_wrap() {
+    // Skin-tone modifier joins emoji modifier base into a single 2-cell cluster.
+    let s = "a\u{1F44D}\u{1F3FD}b";
+    let t = term(10, 2, s.as_bytes());
+    assert_eq!(t.grid().row(0).cells[3].ch, 'b');
+    // Plain ASCII + VS16 does not falsely widen.
+    let t_ascii = term(10, 2, "a\u{FE0F}b".as_bytes());
+    assert_eq!(t_ascii.grid().row(0).cells[1].ch, 'b');
+    // Widening at the right margin wraps the 2-wide cluster onto the next line.
+    let t_wrap = term(3, 2, "ab\u{2764}\u{FE0F}c".as_bytes());
+    assert_eq!(line(&t_wrap, 0), "ab");
+    assert!(t_wrap.grid().row(1).cells[0].flags.contains(Flags::WIDE));
+    assert_eq!(t_wrap.grid().row(1).cells[2].ch, 'c');
+}
+
+#[test]
+fn sixel_partial_overwrite_keeps_untouched_pixels_and_kitty_scrolls_in_region() {
+    let mut t = Terminal::new(20, 6, 100);
+    t.set_cell_pixels(10, 20);
+    // 20x20 Sixel = 2x1 cells at (0, 0). Overwriting col 0 leaves col 1 intact.
+    Parser::new().advance(&mut t, b"\x1bPq#1;2;100;0;0#1!20~-!20~-!20~-!20~\x1b\\");
+    assert_eq!(t.graphics().placements().len(), 1);
+    Parser::new().advance(&mut t, b"\x1b[1;1H\x1b[1X");
+    assert_eq!(t.graphics().placements().len(), 1);
+    let img = &t.graphics().images()[&t.graphics().placements()[0].image_id];
+    assert_eq!(img.rgba[3], 0);
+    assert_eq!(img.rgba[15 * 4 + 3], 255);
+
+    // Kitty image inside a DECSTBM region moves up with scroll_up (`Iscrl`).
+    let mut k = Terminal::new(20, 6, 100);
+    k.set_cell_pixels(10, 20);
+    Parser::new().advance(&mut k, b"\x1b[2;5r\x1b[3;1H\x1b_Gi=7,a=T,f=24,s=1,v=1,c=2,r=2;AAAA\x1b\\\x1b[S");
+    let p = k.graphics().placements().iter().find(|p| p.image_id == 7).unwrap();
+    assert_eq!(p.line, 1);
+    assert_eq!(p.rows, 2);
+}
+
+#[test]
+fn dcs_1000p_emits_tmux_control_events() {
+    let mut t = term(10, 2, b"\x1bP1000p%begin 1 2 0\n%output %0 hello\n%end 1 2 0\n\x1b\\");
+    assert_eq!(
+        t.take_events(),
+        vec![
+            TermEvent::TmuxControlEnter,
+            TermEvent::TmuxControlLine(b"%begin 1 2 0".to_vec()),
+            TermEvent::TmuxControlLine(b"%output %0 hello".to_vec()),
+            TermEvent::TmuxControlLine(b"%end 1 2 0".to_vec()),
+            TermEvent::TmuxControlExit,
+        ]
+    );
+}
+
+#[test]
+fn snapshot_tracks_signed_region_scroll_up_and_down() {
+    let mut t = Terminal::new(10, 6, 100);
+    let mut p = Parser::new();
+    p.advance(&mut t, b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nstatus");
+    let mut snap = crate::Snapshot::default();
+    t.snapshot(&mut snap);
+
+    let snap_row = |s: &crate::Snapshot, y: usize| -> String {
+        s.rows[y].cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect::<String>().trim_end().to_owned()
+    };
+
+    // tmux copy-mode scroll UP emits DECSTBM + IL (`\x1b[1L`), shifting rows down (-2).
+    p.advance(&mut t, b"\x1b[1;5r\x1b[1;1H\x1b[2Ltop0\r\ntop1");
+    t.snapshot(&mut snap);
+    assert_eq!(snap.region_shift, Some((0, 4, -2)));
+    assert_eq!(snap.damaged, vec![true, true, false, false, false, false]);
+    assert_eq!(snap_row(&snap, 0), "top0");
+    assert_eq!(snap_row(&snap, 1), "top1");
+    assert_eq!(snap_row(&snap, 2), "row0");
+    assert_eq!(snap_row(&snap, 3), "row1");
+    assert_eq!(snap_row(&snap, 4), "row2");
+    assert_eq!(snap_row(&snap, 5), "status");
+
+    // tmux copy-mode scroll DOWN emits DL (`\x1b[1M`), shifting rows up (+1).
+    p.advance(&mut t, b"\x1b[1;1H\x1b[1M\x1b[5;1Hbot");
+    t.snapshot(&mut snap);
+    assert_eq!(snap.region_shift, Some((0, 4, 1)));
+    assert_eq!(snap.damaged, vec![false, false, false, false, true, false]);
+    assert_eq!(snap_row(&snap, 0), "top1");
+    assert_eq!(snap_row(&snap, 1), "row0");
+    assert_eq!(snap_row(&snap, 4), "bot");
+    assert_eq!(snap_row(&snap, 5), "status");
+
+    // Mixed scroll up then down within a single frame keeps net region_shift accurate.
+    p.advance(&mut t, b"\x1b[1;1H\x1b[2M\x1b[1Lnew0");
+    t.snapshot(&mut snap);
+    assert_eq!(snap.region_shift, Some((0, 4, 1)));
+    assert_eq!(snap_row(&snap, 0), "new0");
+    assert_eq!(snap_row(&snap, 1), "row1");
+    assert_eq!(snap_row(&snap, 2), "row2");
+    assert_eq!(snap_row(&snap, 5), "status");
+}
+
+#[test]
+fn rep_repeats_plain_ascii_and_combining_grapheme_without_drift() {
+    let t = term(12, 2, "x\x1b[2be\u{0301}\x1b[2b".as_bytes());
+    assert_eq!(line(&t, 0), "xxxe\u{0301}e\u{0301}e\u{0301}");
 }

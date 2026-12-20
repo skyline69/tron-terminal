@@ -12,11 +12,12 @@ const REPORT_ALL_KEYS: u8 = 8;
 const REPORT_TEXT: u8 = 16;
 
 /// Whether Option, when it is not configured as Alt, composes a character with
-/// `key` on macOS. It composes nothing with Backspace, so Option+Backspace always
-/// acts as Alt and sends `ESC DEL`, which deletes the word before the cursor.
+/// `key` on macOS. Option only composes with character keys; non-composing
+/// named keys (Backspace, Arrows, Enter, Tab, Escape, Delete, Home, End,
+/// PageUp/Down, F-keys) act as Alt so tmux bindings like `M-Left` work by default.
 #[cfg(any(target_os = "macos", test))]
 pub fn option_composes(key: &Key) -> bool {
-    !matches!(key, Key::Named(NamedKey::Backspace))
+    matches!(key, Key::Character(_))
 }
 
 /// Modifier keys held during a key event, as the kitty protocol distinguishes them.
@@ -66,6 +67,8 @@ pub struct KeyModes {
     pub app_cursor: bool,
     /// DECKPAM: the numeric keypad sends SS3 sequences.
     pub app_keypad: bool,
+    /// Application escape key mode (DECSET 7727 / tmux `appesc`): Escape sends `ESC O [`.
+    pub app_escape: bool,
     /// Kitty progressive enhancement flags.
     pub kitty_flags: u8,
     /// xterm `modifyOtherKeys` level (`CSI > 4 ; level m`), 0 when off.
@@ -130,6 +133,29 @@ fn functional(key: NamedKey, location: KeyLocation) -> Option<Functional> {
         NamedKey::F10 => (21, b'~'),
         NamedKey::F11 => (23, b'~'),
         NamedKey::F12 => (24, b'~'),
+        NamedKey::F13 => (57376, b'u'),
+        NamedKey::F14 => (57377, b'u'),
+        NamedKey::F15 => (57378, b'u'),
+        NamedKey::F16 => (57379, b'u'),
+        NamedKey::F17 => (57380, b'u'),
+        NamedKey::F18 => (57381, b'u'),
+        NamedKey::F19 => (57382, b'u'),
+        NamedKey::F20 => (57383, b'u'),
+        NamedKey::F21 => (57384, b'u'),
+        NamedKey::F22 => (57385, b'u'),
+        NamedKey::F23 => (57386, b'u'),
+        NamedKey::F24 => (57387, b'u'),
+        NamedKey::F25 => (57388, b'u'),
+        NamedKey::F26 => (57389, b'u'),
+        NamedKey::F27 => (57390, b'u'),
+        NamedKey::F28 => (57391, b'u'),
+        NamedKey::F29 => (57392, b'u'),
+        NamedKey::F30 => (57393, b'u'),
+        NamedKey::F31 => (57394, b'u'),
+        NamedKey::F32 => (57395, b'u'),
+        NamedKey::F33 => (57396, b'u'),
+        NamedKey::F34 => (57397, b'u'),
+        NamedKey::F35 => (57398, b'u'),
         NamedKey::Shift => (if right { 57447 } else { 57441 }, b'u'),
         NamedKey::Control => (if right { 57448 } else { 57442 }, b'u'),
         NamedKey::Alt => (if right { 57449 } else { 57443 }, b'u'),
@@ -435,7 +461,8 @@ fn modify_other_keys(event: &KeyEvent, mods: Mods, level: u8) -> Option<Vec<u8>>
         return None;
     }
     let (ctrl, alt, shift) = (mods.ctrl, mods.alt, mods.shift);
-    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let meta = mods.meta || (!cfg!(target_os = "macos") && mods.super_key);
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl) + 8 * u8::from(meta);
     if modifier == 1 {
         return None;
     }
@@ -448,7 +475,7 @@ fn modify_other_keys(event: &KeyEvent, mods: Mods, level: u8) -> Option<Vec<u8>>
                     if modifier == 2 {
                         return None;
                     }
-                    (9, ctrl)
+                    (9, ctrl || (alt && shift))
                 }
                 NamedKey::Backspace => (127, ctrl || shift),
                 NamedKey::Escape => (27, ctrl || shift),
@@ -457,17 +484,31 @@ fn modify_other_keys(event: &KeyEvent, mods: Mods, level: u8) -> Option<Vec<u8>>
             (level >= 2 || level1).then(|| format!("\x1b[27;{modifier};{code}~").into_bytes())
         }
         Key::Character(text) => {
-            // Never encode Shift+char without Ctrl or Alt: that breaks typing uppercase.
-            if !ctrl && !alt {
-                return None;
-            }
-            let mut chars = text.chars();
+            // Prefer key_without_modifiers under Ctrl/Alt/Meta so platform-composed
+            // characters do not replace the base key codepoint.
+            let source = if ctrl || alt || meta {
+                match &event.key_without_modifiers {
+                    Key::Character(base) => base.as_str(),
+                    _ => text.as_str(),
+                }
+            } else {
+                text.as_str()
+            };
+            let mut chars = source.chars();
             let c = chars.next()?;
             if chars.next().is_some() {
                 return None;
             }
+            // Shift+Space is preserved by tmux (`tty-keys.c:1089`); other Shift-only
+            // characters stay plain text so uppercase typing works normally.
+            if !ctrl && !alt && !meta {
+                if c == ' ' && shift {
+                    return Some(format!("\x1b[27;{modifier};32~").into_bytes());
+                }
+                return None;
+            }
             let code = if shift && c.is_ascii_lowercase() { c.to_ascii_uppercase() as u32 } else { c as u32 };
-            if level >= 2 || (ctrl && (shift || control_byte(c).is_none())) {
+            if level >= 2 || meta || (ctrl && (shift || control_byte(c).is_none())) {
                 return Some(format!("\x1b[27;{modifier};{code}~").into_bytes());
             }
             None
@@ -485,6 +526,7 @@ fn legacy(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
         return None;
     }
     let (ctrl, alt, shift) = (mods.ctrl, mods.alt, mods.shift);
+    let meta = mods.meta || (!cfg!(target_os = "macos") && mods.super_key);
     let app_cursor = modes.app_cursor;
     if modes.app_keypad
         && !mods.command()
@@ -495,22 +537,31 @@ fn legacy(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
     }
     if modes.app_keypad
         && !mods.command()
+        && !shift
         && event.location == KeyLocation::Numpad
         && event.logical_key == Key::Named(NamedKey::Enter)
     {
         return Some(b"\x1bOM".to_vec());
     }
-    // xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl.
-    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    // xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl + 8*meta.
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl) + 8 * u8::from(meta);
 
     match &event.logical_key {
         Key::Named(named) => {
             let bytes = match named {
                 NamedKey::Enter => with_alt(alt, b"\r"),
                 NamedKey::Backspace => with_alt(alt, if ctrl { b"\x08" } else { b"\x7f" }),
-                NamedKey::Tab if shift => b"\x1b[Z".to_vec(),
+                NamedKey::Tab if shift => {
+                    if ctrl {
+                        format!("\x1b[1;{}Z", if alt { 7 } else { 5 }).into_bytes()
+                    } else {
+                        with_alt(alt, b"\x1b[Z")
+                    }
+                }
                 NamedKey::Tab => with_alt(alt, b"\t"),
+                NamedKey::Escape if modes.app_escape && modifier == 1 => b"\x1bO[".to_vec(),
                 NamedKey::Escape => with_alt(alt, b"\x1b"),
+                NamedKey::Clear => cursor_key(b'E', modifier, true),
                 NamedKey::ArrowUp => cursor_key(b'A', modifier, app_cursor),
                 NamedKey::ArrowDown => cursor_key(b'B', modifier, app_cursor),
                 NamedKey::ArrowRight => cursor_key(b'C', modifier, app_cursor),
@@ -533,6 +584,30 @@ fn legacy(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
                 NamedKey::F10 => tilde(21, modifier),
                 NamedKey::F11 => tilde(23, modifier),
                 NamedKey::F12 => tilde(24, modifier),
+                // Physical F13..F35 mapped to xterm's standard kf13..kf35 sequences.
+                NamedKey::F13 => ss3(b'P', combine_shift(modifier)),
+                NamedKey::F14 => ss3(b'Q', combine_shift(modifier)),
+                NamedKey::F15 => ss3(b'R', combine_shift(modifier)),
+                NamedKey::F16 => ss3(b'S', combine_shift(modifier)),
+                NamedKey::F17 => tilde(15, combine_shift(modifier)),
+                NamedKey::F18 => tilde(17, combine_shift(modifier)),
+                NamedKey::F19 => tilde(18, combine_shift(modifier)),
+                NamedKey::F20 => tilde(19, combine_shift(modifier)),
+                NamedKey::F21 => tilde(20, combine_shift(modifier)),
+                NamedKey::F22 => tilde(21, combine_shift(modifier)),
+                NamedKey::F23 => tilde(23, combine_shift(modifier)),
+                NamedKey::F24 => tilde(24, combine_shift(modifier)),
+                NamedKey::F25 => ss3(b'P', combine_ctrl(modifier)),
+                NamedKey::F26 => ss3(b'Q', combine_ctrl(modifier)),
+                NamedKey::F27 => ss3(b'R', combine_ctrl(modifier)),
+                NamedKey::F28 => ss3(b'S', combine_ctrl(modifier)),
+                NamedKey::F29 => tilde(15, combine_ctrl(modifier)),
+                NamedKey::F30 => tilde(17, combine_ctrl(modifier)),
+                NamedKey::F31 => tilde(18, combine_ctrl(modifier)),
+                NamedKey::F32 => tilde(19, combine_ctrl(modifier)),
+                NamedKey::F33 => tilde(20, combine_ctrl(modifier)),
+                NamedKey::F34 => tilde(21, combine_ctrl(modifier)),
+                NamedKey::F35 => tilde(23, combine_ctrl(modifier)),
                 _ => return event.text.as_ref().map(|t| with_alt(alt, t.as_bytes())),
             };
             Some(bytes)
@@ -551,6 +626,14 @@ fn legacy(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
         }
         _ => event.text.as_ref().map(|t| t.as_bytes().to_vec()),
     }
+}
+
+fn combine_shift(modifier: u8) -> u8 {
+    ((modifier - 1) | 1) + 1
+}
+
+fn combine_ctrl(modifier: u8) -> u8 {
+    ((modifier - 1) | 4) + 1
 }
 
 fn with_alt(alt: bool, bytes: &[u8]) -> Vec<u8> {
@@ -587,12 +670,12 @@ fn tilde(number: u8, modifier: u8) -> Vec<u8> {
 fn control_byte(c: char) -> Option<u8> {
     Some(match c.to_ascii_lowercase() {
         c @ 'a'..='z' => c as u8 - b'a' + 1,
-        '@' | ' ' | '2' => 0,
+        '@' | ' ' | '2' | '`' => 0,
         '[' | '3' => 0x1b,
         '\\' | '4' => 0x1c,
         ']' | '5' => 0x1d,
         '^' | '6' => 0x1e,
-        '_' | '/' | '7' => 0x1f,
+        '_' | '/' | '7' | '-' => 0x1f,
         '?' | '8' => 0x7f,
         _ => return None,
     })
@@ -605,13 +688,45 @@ mod tests {
     #[test]
     fn option_backspace_acts_as_alt() {
         assert!(!option_composes(&Key::Named(NamedKey::Backspace)));
+        assert!(!option_composes(&Key::Named(NamedKey::ArrowLeft)));
+        assert!(!option_composes(&Key::Named(NamedKey::Enter)));
         assert!(option_composes(&Key::Character("e".into())));
-        assert!(option_composes(&Key::Named(NamedKey::ArrowLeft)));
         // With Alt kept, shells, readline and tmux see a delete-word key.
         let backspace = key(Key::Named(NamedKey::Backspace), KeyCode::Backspace, KeyLocation::Standard, None);
         let alt = Mods { alt: true, ..Mods::default() };
         assert_eq!(encode(&backspace, alt, KeyModes::default()).as_deref(), Some(&b"\x1b\x7f"[..]));
         assert_eq!(encode(&backspace, alt, kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"\x1b[127;3u"[..]));
+    }
+
+    #[test]
+    fn tmux_extended_and_special_keys() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+        let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+        let mok1 = KeyModes { modify_other_keys: 1, ..KeyModes::default() };
+        let mok2 = KeyModes { modify_other_keys: 2, ..KeyModes::default() };
+        let space = key(Key::Character(" ".into()), KeyCode::Space, KeyLocation::Standard, Some(" "));
+        let tab = key(Key::Named(NamedKey::Tab), KeyCode::Tab, KeyLocation::Standard, Some("\t"));
+        let esc = key(Key::Named(NamedKey::Escape), KeyCode::Escape, KeyLocation::Standard, None);
+        let f13 = key(Key::Named(NamedKey::F13), KeyCode::F13, KeyLocation::Standard, None);
+        let clear = key(Key::Named(NamedKey::Clear), KeyCode::Numpad5, KeyLocation::Numpad, None);
+
+        // Shift+Space encoded in modifyOtherKeys 1 and 2 (tmux S-Space).
+        assert_eq!(encode(&space, shift, mok1).as_deref(), Some(&b"\x1b[27;2;32~"[..]));
+        assert_eq!(encode(&space, shift, mok2).as_deref(), Some(&b"\x1b[27;2;32~"[..]));
+        // Alt+Shift+Tab and Ctrl+Shift+Tab preserve modifiers.
+        assert_eq!(encode(&tab, alt_shift, mok1).as_deref(), Some(&b"\x1b[27;4;9~"[..]));
+        assert_eq!(encode(&tab, alt_shift, KeyModes::default()).as_deref(), Some(&b"\x1b\x1b[Z"[..]));
+        assert_eq!(encode(&tab, ctrl_shift, KeyModes::default()).as_deref(), Some(&b"\x1b[1;5Z"[..]));
+        // appesc (DECSET 7727).
+        let appesc = KeyModes { app_escape: true, ..KeyModes::default() };
+        assert_eq!(encode(&esc, Mods::default(), appesc).as_deref(), Some(&b"\x1bO["[..]));
+        // Physical F13 and Numpad Clear (kb2) and Ctrl+- (0x1f).
+        assert_eq!(encode(&f13, Mods::default(), KeyModes::default()).as_deref(), Some(&b"\x1b[1;2P"[..]));
+        assert_eq!(encode(&f13, Mods::default(), kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"\x1b[57376u"[..]));
+        assert_eq!(encode(&clear, Mods::default(), KeyModes::default()).as_deref(), Some(&b"\x1bOE"[..]));
+        assert_eq!(control_byte('-'), Some(0x1f));
+        assert_eq!(control_byte('`'), Some(0x00));
     }
 
     #[test]

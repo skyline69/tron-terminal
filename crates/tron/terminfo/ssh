@@ -48,8 +48,11 @@ for arg; do
             rest=${rest#?}
             case $flag in
                 t) ttys=$((ttys + 1)) ;;
-                # No login shell, or no session at all.
-                [GNOQTVWfs]) special=1 ;;
+                # No login shell, ControlMaster, stdin /dev/null, or no session.
+                [GMNOQTVWfnsa]) ;;
+            esac
+            case $flag in
+                [GMNOQTVWfns]) special=1 ;;
             esac
             case $flag in
                 [BDEFIJLOPQRSWbceilmopw])
@@ -151,12 +154,14 @@ socket=$(
 # shellcheck disable=SC2016
 remote='if [ ! -f "$HOME/.terminfo/x/xterm-tron" ] && [ ! -f "$HOME/.terminfo/78/xterm-tron" ] && infocmp xterm-tron >/dev/null 2>&1; then exit 0; fi; if ! command -v tic >/dev/null 2>&1 || ! mkdir -p "$HOME/.terminfo"; then infocmp xterm-tron >/dev/null 2>&1; exit $?; fi; f=$HOME/.terminfo/.xterm-tron.$$.src; cat >"$f" && tic -x -o "$HOME/.terminfo" "$f" >/dev/null 2>&1; rm -f "$f"; infocmp xterm-tron >/dev/null 2>&1'
 
-# Runs the terminfo install probe without -L/-R/-D forwarding flags so the
-# probe master does not bind ports ahead of the interactive session (which
-# causes duplicate-forward warnings or fails ExitOnForwardFailure=yes).
+# Runs the terminfo install probe without -L/-R/-D forwarding flags, without -t
+# (which would override RequestTTY=no and mangle stdin), and without any remote
+# command (so e.g. `ssh -t host tmux` runs `sh -c ...`, not `tmux sh -c ...`).
 probe_ssh() {
     total=$#
     skip=
+    keep_next=
+    seen_dest=
     ended=
     i=0
     while [ "$i" -lt "$total" ]; do
@@ -167,24 +172,52 @@ probe_ssh() {
             skip=
             continue
         fi
+        if [ -n "$keep_next" ]; then
+            keep_next=
+            set -- "$@" "$arg"
+            continue
+        fi
+        if [ -n "$seen_dest" ] && { [ -n "$ended" ] || [ "${arg#-}" = "$arg" ] || [ "$arg" = - ]; }; then
+            # Drop the remote command and all of its arguments.
+            while [ "$i" -lt "$total" ]; do
+                shift
+                i=$((i + 1))
+            done
+            break
+        fi
         if [ -z "$ended" ] && [ "$arg" = -- ]; then
             ended=1
             set -- "$@" "$arg"
             continue
         fi
-        if [ -z "$ended" ]; then
-            case $arg in
-                -L | -R | -D)
-                    skip=1
-                    continue ;;
-                -L?* | -R?* | -D?*)
-                    continue ;;
-            esac
+        if [ -z "$ended" ] && [ "${arg#-}" != "$arg" ] && [ "$arg" != - ]; then
+            rest=${arg#-}
+            kept=
+            while [ -n "$rest" ]; do
+                flag=${rest%"${rest#?}"}
+                rest=${rest#?}
+                case $flag in
+                    [LRD])
+                        [ -z "$rest" ] && skip=1
+                        rest= ;;
+                    t)
+                        ;;
+                    [BEFIJOPQSWbceilmopw])
+                        kept="$kept$flag$rest"
+                        [ -z "$rest" ] && keep_next=1
+                        rest= ;;
+                    *)
+                        kept="$kept$flag" ;;
+                esac
+            done
+            [ -n "$kept" ] && set -- "$@" "-$kept"
+            continue
         fi
+        seen_dest=1
         set -- "$@" "$arg"
     done
     printf '%s\n' "$entry" |
-        "$real" -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=5 -o RequestTTY=no "$@" "sh -c '$remote'" >/dev/null 2>&1
+        "$real" -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=5 -o RequestTTY=no -o ClearAllForwardings=yes "$@" "sh -c '$remote'" >/dev/null 2>&1
 }
 
 if probe_ssh "$@"; then

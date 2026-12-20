@@ -1052,6 +1052,11 @@ impl Renderer {
             || self.cells.is_animating()
     }
 
+    /// Next instant SGR blink (`5`/`6`) toggles visibility, if any visible cell blinks.
+    pub fn next_blink_wake(&self, now: Instant) -> Option<Instant> {
+        self.cells.next_blink_wake(now)
+    }
+
     /// Builds the frame from a terminal snapshot.
     pub fn prepare(&mut self, snapshot: &Snapshot, fonts: &mut FontSystem, focused: bool) {
         let viewport = [self.config.width as f32, self.config.height as f32];

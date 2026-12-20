@@ -403,6 +403,58 @@ pub fn process_env_var(pid: u32, name: &str) -> Option<String> {
     env_var(env.into_iter(), name)
 }
 
+/// A process's command line, falling back to any live member of process group
+/// `group` when the group leader has already exited.
+pub fn process_group_args(group: u32) -> Option<Vec<String>> {
+    if let Some(args) = process_args(group)
+        && !args.is_empty()
+    {
+        return Some(args);
+    }
+    let member = process_group_member(group)?;
+    process_args(member)
+}
+
+#[cfg(target_os = "macos")]
+fn process_group_member(group: u32) -> Option<u32> {
+    use std::ffi::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn proc_listpids(kind: u32, typeinfo: u32, buffer: *mut c_void, buffersize: c_int) -> c_int;
+    }
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0i32; 64];
+    let bytes = std::mem::size_of_val(&pids) as c_int;
+    // SAFETY: `pids` is writable and `bytes` matches its byte length.
+    let written = unsafe { proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), bytes) };
+    if written <= 0 {
+        return None;
+    }
+    let count = (written as usize) / std::mem::size_of::<i32>();
+    pids[..count.min(pids.len())]
+        .iter()
+        .copied()
+        .find_map(|p| u32::try_from(p).ok().filter(|&p| p > 0 && p != group))
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_member(group: u32) -> Option<u32> {
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if pid == group {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(pos) = stat.rfind(')') else { continue };
+        // `pgrp` is the 3rd field after `(comm)`.
+        let pgrp = stat[pos + 1..].split_whitespace().nth(2).and_then(|s| s.parse::<u32>().ok());
+        if pgrp == Some(group) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 /// The value of `name` among `NAME=value` entries.
 fn env_var(entries: impl Iterator<Item = String>, name: &str) -> Option<String> {
     entries.into_iter().find_map(|entry| entry.strip_prefix(name)?.strip_prefix('=').map(str::to_owned))

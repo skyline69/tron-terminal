@@ -61,6 +61,11 @@ pub trait Perform {
     /// End of a DCS string.
     fn unhook(&mut self) {}
 
+    /// Abort of a DCS string (CAN/SUB) without dispatching its payload.
+    fn unhook_abort(&mut self) {
+        self.unhook();
+    }
+
     /// A complete APC string (without the leading `ESC _`).
     fn apc_dispatch(&mut self, _data: &[u8]) {}
 }
@@ -178,7 +183,9 @@ pub struct Parser {
     intermediate_len: usize,
     ignoring: bool,
     osc: Vec<u8>,
+    osc_overflow: bool,
     apc: Vec<u8>,
+    apc_overflow: bool,
     utf8: [u8; 4],
     utf8_len: u8,
     utf8_need: u8,
@@ -202,7 +209,9 @@ impl Parser {
             intermediate_len: 0,
             ignoring: false,
             osc: Vec::new(),
+            osc_overflow: false,
             apc: Vec::new(),
+            apc_overflow: false,
             utf8: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
@@ -267,6 +276,9 @@ impl Parser {
                         self.push_osc(&rest[..end]);
                     } else {
                         let room = MAX_APC_LEN.saturating_sub(self.apc.len());
+                        if end > room {
+                            self.apc_overflow = true;
+                        }
                         self.apc.extend_from_slice(&rest[..end.min(room)]);
                     }
                     i += end;
@@ -288,14 +300,19 @@ impl Parser {
         head[..have].copy_from_slice(&self.osc[..have]);
         let added = (5 - have).min(chunk.len());
         head[have..have + added].copy_from_slice(&chunk[..added]);
-        let limit = if &head == IMAGE_PREFIX {
+        let is_clipboard = &head[..3] == CLIPBOARD_PREFIX;
+        let is_image = &head == IMAGE_PREFIX;
+        let limit = if is_image {
             MAX_APC_LEN
-        } else if &head[..3] == CLIPBOARD_PREFIX {
+        } else if is_clipboard {
             MAX_OSC52_LEN
         } else {
             MAX_OSC_LEN
         };
         let room = limit.saturating_sub(self.osc.len());
+        if chunk.len() > room && (is_clipboard || is_image) {
+            self.osc_overflow = true;
+        }
         self.osc.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
 
@@ -307,7 +324,7 @@ impl Parser {
         // Transitions valid from any state except ground.
         match b {
             0x18 | 0x1a => {
-                self.end_string(p, false);
+                self.abort_string(p);
                 p.execute(b);
                 self.state = State::Ground;
                 return;
@@ -331,12 +348,14 @@ impl Parser {
                 b'[' => self.enter_params(State::CsiEntry),
                 b']' => {
                     self.osc.clear();
+                    self.osc_overflow = false;
                     self.state = State::OscString;
                 }
                 b'P' => self.enter_params(State::DcsEntry),
                 b'X' | b'^' => self.state = State::SosPmString,
                 b'_' => {
                     self.apc.clear();
+                    self.apc_overflow = false;
                     self.state = State::ApcString;
                 }
                 0x30..=0x7e => {
@@ -437,13 +456,18 @@ impl Parser {
             },
             State::ApcString => match b {
                 0x07 => {
-                    p.apc_dispatch(&self.apc);
+                    if !self.apc_overflow {
+                        p.apc_dispatch(&self.apc);
+                    }
                     self.apc.clear();
+                    self.apc_overflow = false;
                     self.state = State::Ground;
                 }
                 _ => {
                     if self.apc.len() < MAX_APC_LEN {
                         self.apc.push(b);
+                    } else {
+                        self.apc_overflow = true;
                     }
                 }
             },
@@ -510,16 +534,16 @@ impl Parser {
                     started = true;
                 }
                 b';' | b':' => {
-                    if !self.params.push(current as u16, sub) {
-                        self.ignoring = true;
-                    }
+                    // Excess parameters beyond MAX_PARAMS are ignored without
+                    // discarding the entire sequence (per VT500 / tmux).
+                    let _ = self.params.push(current as u16, sub);
                     current = 0;
                     sub = b == b':';
                     started = true;
                 }
                 0x40..=0x7e => {
-                    if started && !self.params.push(current as u16, sub) {
-                        self.ignoring = true;
+                    if started {
+                        let _ = self.params.push(current as u16, sub);
                     }
                     let intermediates = &self.intermediates[..self.intermediate_len];
                     p.csi_dispatch(&self.params, intermediates, self.ignoring, b);
@@ -571,9 +595,7 @@ impl Parser {
         self.param_started = true;
         match b {
             b';' | b':' => {
-                if !self.params.push(self.current, self.next_is_sub) {
-                    self.ignoring = true;
-                }
+                let _ = self.params.push(self.current, self.next_is_sub);
                 self.current = 0;
                 self.next_is_sub = b == b':';
             }
@@ -584,8 +606,8 @@ impl Parser {
     }
 
     fn finish_params(&mut self) {
-        if self.param_started && !self.params.push(self.current, self.next_is_sub) {
-            self.ignoring = true;
+        if self.param_started {
+            let _ = self.params.push(self.current, self.next_is_sub);
         }
     }
 
@@ -595,43 +617,72 @@ impl Parser {
         self.state = State::DcsPassthrough;
     }
 
-    /// Terminates a string state when ESC, CAN or SUB interrupts it.
+    /// Aborts a string state on CAN or SUB without dispatching incomplete payloads.
+    fn abort_string<P: Perform>(&mut self, p: &mut P) {
+        match self.state {
+            State::OscString => {
+                self.osc.clear();
+                self.osc_overflow = false;
+            }
+            State::DcsPassthrough => p.unhook_abort(),
+            State::ApcString => {
+                self.apc.clear();
+                self.apc_overflow = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Terminates a string state when ESC terminates it.
     fn end_string<P: Perform>(&mut self, p: &mut P, bell: bool) {
         match self.state {
             State::OscString => self.dispatch_osc(p, bell),
             State::DcsPassthrough => p.unhook(),
             State::ApcString => {
-                p.apc_dispatch(&self.apc);
+                if !self.apc_overflow {
+                    p.apc_dispatch(&self.apc);
+                }
                 self.apc.clear();
+                self.apc_overflow = false;
             }
             _ => {}
         }
     }
 
     fn dispatch_osc<P: Perform>(&mut self, p: &mut P, bell: bool) {
-        let mut slices: [&[u8]; MAX_OSC_PARAMS] = [&[]; MAX_OSC_PARAMS];
-        let mut count = 0;
-        let mut rest: &[u8] = &self.osc;
-        loop {
-            if count == MAX_OSC_PARAMS - 1 {
-                slices[count] = rest;
-                count += 1;
-                break;
+        if !self.osc_overflow {
+            let mut slices: [&[u8]; MAX_OSC_PARAMS] = [&[]; MAX_OSC_PARAMS];
+            let mut overflow: Option<Vec<&[u8]>> = None;
+            let mut count = 0;
+            let mut rest: &[u8] = &self.osc;
+            loop {
+                let (part, next) = match memchr::memchr(b';', rest) {
+                    Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+                    None => (rest, None),
+                };
+                if let Some(vec) = overflow.as_mut() {
+                    vec.push(part);
+                } else if count < MAX_OSC_PARAMS {
+                    slices[count] = part;
+                    count += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(MAX_OSC_PARAMS * 2);
+                    vec.extend_from_slice(&slices);
+                    vec.push(part);
+                    overflow = Some(vec);
+                }
+                match next {
+                    Some(rem) => rest = rem,
+                    None => break,
+                }
             }
-            match memchr::memchr(b';', rest) {
-                Some(pos) => {
-                    slices[count] = &rest[..pos];
-                    rest = &rest[pos + 1..];
-                    count += 1;
-                }
-                None => {
-                    slices[count] = rest;
-                    count += 1;
-                    break;
-                }
+            if let Some(vec) = overflow.as_deref() {
+                p.osc_dispatch(vec, bell);
+            } else {
+                p.osc_dispatch(&slices[..count], bell);
             }
         }
-        p.osc_dispatch(&slices[..count], bell);
+        self.osc_overflow = false;
         if self.osc.capacity() > MAX_OSC_LEN {
             self.osc = Vec::new();
         } else {
