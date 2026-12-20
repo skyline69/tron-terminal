@@ -481,20 +481,6 @@ fn present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
     }
 }
 
-/// Premultiplied output whenever possible, so opacity can change at runtime.
-#[cfg(not(target_os = "macos"))]
-fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], _opacity: f32) -> wgpu::CompositeAlphaMode {
-    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::Opaque]
-        .into_iter()
-        .find(|mode| modes.contains(mode))
-        .unwrap_or(modes[0])
-}
-
-/// Metal offers Opaque and PostMultiplied. PostMultiplied only marks the layer
-/// non-opaque, and Core Animation composites it as premultiplied, which matches
-/// the output. The window server has to blend non-opaque layers, so it is only
-/// used while the background is translucent.
-#[cfg(target_os = "macos")]
 fn centered_padding(
     width: u32,
     height: u32,
@@ -515,6 +501,20 @@ fn centered_padding(
     [base_padding[0] + extra_x, base_padding[1] + top_inset + extra_y]
 }
 
+/// Premultiplied output whenever possible, so opacity can change at runtime.
+#[cfg(not(target_os = "macos"))]
+fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], _opacity: f32) -> wgpu::CompositeAlphaMode {
+    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::Opaque]
+        .into_iter()
+        .find(|mode| modes.contains(mode))
+        .unwrap_or(modes[0])
+}
+
+/// Metal offers Opaque and PostMultiplied. PostMultiplied only marks the layer
+/// non-opaque, and Core Animation composites it as premultiplied, which matches
+/// the output. The window server has to blend non-opaque layers, so it is only
+/// used while the background is translucent.
+#[cfg(target_os = "macos")]
 fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], opacity: f32) -> wgpu::CompositeAlphaMode {
     if opacity < 1.0 && modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
         wgpu::CompositeAlphaMode::PostMultiplied
