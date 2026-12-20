@@ -18,6 +18,7 @@ use crate::{GlowLine, LinkHighlight, Overlay, Scrollbar, Streak, Theme};
 
 const INITIAL_ATLAS_SIZE: u32 = 1024;
 const SHAPE_CACHE_LIMIT: usize = 16_384;
+const JUMP_PULSE_MS: u32 = 260;
 
 const KIND_SOLID: u32 = 0;
 const KIND_MASK: u32 = 1;
@@ -60,6 +61,13 @@ struct Uniforms {
     /// Ring position of row 0, the number of rows, the clock in milliseconds and
     /// how long glyphs fade in. See [`Slots`].
     ring: [u32; 4],
+}
+
+#[derive(Copy, Clone, Debug)]
+struct JumpPulse {
+    start_ms: u32,
+    line: i64,
+    cols: Option<(usize, usize)>,
 }
 
 /// Where instances live in the GPU buffer.
@@ -513,6 +521,18 @@ pub struct CellPipeline {
     reverse: bool,
     cursor_rect: [f32; 4],
     cursor_hidden: bool,
+    cursor_alpha: f32,
+    cursor_smooth_ms: u32,
+    cursor_beam_width: f32,
+    cursor_underline_height: f32,
+    cursor_snap: bool,
+    cursor_snap_scroll: bool,
+    cursor_was_hidden: bool,
+    cursor_last_cell: Option<(usize, usize)>,
+    last_prompt_line: Option<i64>,
+    cursor_draw_base: Option<[f32; 4]>,
+    cursor_anim: Option<(u32, [f32; 4], [f32; 4])>,
+    last_cursor_shape: Option<CursorShape>,
     link_highlight: Option<LinkHighlight>,
     /// Instances of recently built rows, keyed by row content, reused when content scrolls.
     row_cache: HashMap<u64, RowInstances>,
@@ -524,7 +544,11 @@ pub struct CellPipeline {
     /// Strength of the fades at the top and bottom edges of the grid, 0 to 1.
     edge_fade: [f32; 2],
     exit_marks: bool,
+    command_dividers: bool,
+    command_highlight: bool,
     search_highlights: Vec<SelectionRange>,
+    search_current: Option<SelectionRange>,
+    jump_pulse: Option<JumpPulse>,
     secure_input: bool,
     /// Card rectangle `(top_row, left_col, width_cells, height_cells)` for backdrop & padlock.
     secure_card: Option<(usize, usize, usize, usize)>,
@@ -671,6 +695,18 @@ impl CellPipeline {
             reverse: false,
             cursor_rect: [0.0; 4],
             cursor_hidden: false,
+            cursor_alpha: 1.0,
+            cursor_smooth_ms: 0,
+            cursor_beam_width: 0.0,
+            cursor_underline_height: 0.0,
+            cursor_snap: true,
+            cursor_snap_scroll: false,
+            cursor_was_hidden: true,
+            cursor_last_cell: None,
+            last_prompt_line: None,
+            cursor_draw_base: None,
+            cursor_anim: None,
+            last_cursor_shape: None,
             link_highlight: None,
             row_cache: HashMap::default(),
             clear_row_cache: false,
@@ -680,7 +716,11 @@ impl CellPipeline {
             progress_bar: Vec::new(),
             edge_fade: [0.0; 2],
             exit_marks: true,
+            command_dividers: false,
+            command_highlight: true,
             search_highlights: Vec::new(),
+            search_current: None,
+            jump_pulse: None,
             secure_input: false,
             secure_card: None,
             overlay_instances: RowInstances::default(),
@@ -751,6 +791,27 @@ impl CellPipeline {
 
     pub fn set_cursor_hidden(&mut self, hidden: bool) {
         self.cursor_hidden = hidden;
+    }
+
+    pub fn set_cursor_alpha(&mut self, alpha: f32) {
+        self.cursor_alpha = alpha.clamp(0.0, 1.0);
+    }
+
+    pub fn set_cursor_style(&mut self, smooth_ms: u32, beam_width: f32, underline_height: f32) {
+        self.cursor_smooth_ms = smooth_ms;
+        self.cursor_beam_width = beam_width.max(0.0);
+        self.cursor_underline_height = underline_height.max(0.0);
+        if smooth_ms == 0 {
+            self.cursor_anim = None;
+        }
+    }
+
+    pub fn set_cursor_snap(&mut self, snap: bool) {
+        self.cursor_snap = snap;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.cursor_anim.is_some() || self.jump_pulse.is_some()
     }
 
     pub fn set_link_highlight(&mut self, highlight: Option<LinkHighlight>) {
@@ -824,8 +885,21 @@ impl CellPipeline {
         self.exit_marks = enabled;
     }
 
-    pub fn set_search_highlights(&mut self, highlights: Vec<SelectionRange>) {
+    pub fn set_command_dividers(&mut self, enabled: bool) {
+        self.command_dividers = enabled;
+    }
+
+    pub fn set_command_highlight(&mut self, enabled: bool) {
+        self.command_highlight = enabled;
+    }
+
+    pub fn set_search_highlights(&mut self, highlights: Vec<SelectionRange>, current: Option<SelectionRange>) {
         self.search_highlights = highlights;
+        self.search_current = current;
+    }
+
+    pub fn trigger_jump_pulse(&mut self, line: i64, cols: Option<(usize, usize)>) {
+        self.jump_pulse = Some(JumpPulse { start_ms: self.clock, line, cols });
     }
 
     /// Shows the secure input cursor tint and optional card `(row, col, width, height)`.
@@ -876,6 +950,7 @@ impl CellPipeline {
         self.ring = (self.ring + shift) % self.rows.len();
         // The row the cursor was drawn in moved too, or left the screen.
         self.last_cursor = self.last_cursor.and_then(|(row, col)| Some((row.checked_sub(shift)?, col)));
+        self.cursor_snap_scroll = true;
     }
 
     fn grow_atlas(&mut self, device: &wgpu::Device, format: GlyphFormat) {
@@ -1041,27 +1116,93 @@ impl CellPipeline {
         self.clipped = clipped;
 
         self.cursor_quads.clear();
+        let top_line = snapshot.top_line;
+        let last_line = top_line + rows as i64 - 1;
+        let cell_w = self.metrics.width as f32;
+        let left = self.padding[0];
+        let grid_width = snapshot.cols as f32 * cell_w;
+
+        if !snapshot.alt_screen && snapshot.cols > 0 && !snapshot.command_marks.is_empty() {
+            if self.command_highlight
+                && let Some(sel) = snapshot.selection
+                && (self.search_highlights.is_empty() || sel.start.line != sel.end.line)
+                && let Some(mark) = snapshot.command_marks.iter().find(|mark| {
+                    let block_end = mark.output_end.unwrap_or(last_line);
+                    sel.start.line <= block_end && sel.end.line >= mark.prompt
+                })
+            {
+                let block_end = mark.output_end.unwrap_or(last_line);
+                let first = mark.prompt.max(top_line);
+                let last = block_end.min(last_line);
+                if last >= first {
+                    let y = top + (first - top_line) as f32 * cell_h + scroll;
+                    let height = (last - first + 1) as f32 * cell_h;
+                    let mut tint = colors.rgba(colors.palette.foreground);
+                    tint[3] = 0.045;
+                    self.cursor_quads.push(rounded(left, y, grid_width, height, 4.0, tint));
+                }
+            }
+            if self.command_dividers {
+                let mut divider = colors.rgba(colors.palette.foreground);
+                divider[3] = 0.07;
+                for (i, mark) in snapshot.command_marks.iter().enumerate() {
+                    if !should_draw_command_divider(
+                        mark.prompt,
+                        snapshot.command_marks.get(i + 1).map(|m| m.prompt),
+                        top_line,
+                        last_line,
+                    ) {
+                        continue;
+                    }
+                    let y = (top + (mark.prompt - top_line) as f32 * cell_h + scroll).round() - 1.0;
+                    self.cursor_quads.push(solid(left, y, grid_width, 1.0, divider));
+                }
+            }
+        }
+
         if !self.search_highlights.is_empty() && snapshot.cols > 0 {
-            let cell_w = self.metrics.width as f32;
-            let left = self.padding[0];
-            let mut color = colors.rgba(colors.palette.colors[11]);
-            color[3] = 0.35;
-            let top_line = snapshot.top_line;
-            let last_line = top_line + rows as i64 - 1;
             let max_col = snapshot.cols - 1;
+            let pad_x = (cell_w * 0.12).min(2.0);
+            let pad_y = (cell_h * 0.08).min(1.5);
+            let pill_h = (cell_h - 2.0 * pad_y).max(1.0);
+            let radius = (pill_h * 0.35).min(5.0);
             for range in &self.search_highlights {
+                let is_current = self.search_current == Some(*range);
+                let mut color = colors.rgba(colors.palette.colors[11]);
+                color[3] = if is_current { 0.52 } else { 0.26 };
                 let first = range.start.line.max(top_line);
                 let last = range.end.line.min(last_line);
                 for line in first..=last {
-                    let y = top + (line - top_line) as f32 * cell_h + scroll;
+                    let y = top + (line - top_line) as f32 * cell_h + scroll + pad_y;
                     let c0 = if line == range.start.line { range.start.col.min(max_col) } else { 0 };
                     let c1 = if line == range.end.line { range.end.col.min(max_col) } else { max_col };
                     if c1 >= c0 {
-                        let x = left + c0 as f32 * cell_w;
-                        let width = (c1 - c0 + 1) as f32 * cell_w;
-                        self.cursor_quads.push(solid(x, y, width, cell_h, color));
+                        let x = left + c0 as f32 * cell_w - pad_x;
+                        let width = (c1 - c0 + 1) as f32 * cell_w + 2.0 * pad_x;
+                        self.cursor_quads.push(rounded(x, y, width, pill_h, radius, color));
                     }
                 }
+            }
+        }
+        if let Some(pulse) = self.jump_pulse {
+            let elapsed = self.clock.wrapping_sub(pulse.start_ms);
+            if elapsed >= JUMP_PULSE_MS {
+                self.jump_pulse = None;
+            } else if snapshot.cols > 0 && (top_line..=last_line).contains(&pulse.line) {
+                let t = elapsed as f32 / JUMP_PULSE_MS as f32;
+                let mut color = colors.rgba(colors.palette.cursor);
+                color[3] = (1.0 - t) * (1.0 - t) * 0.30;
+                let y = top + (pulse.line - top_line) as f32 * cell_h + scroll;
+                let (x, width) = match pulse.cols {
+                    Some((c0, c1)) => {
+                        let max_col = snapshot.cols - 1;
+                        let (c0, c1) = (c0.min(max_col), c1.min(max_col));
+                        let pad = (cell_w * 0.25).min(4.0);
+                        (left + c0 as f32 * cell_w - pad, (c1.saturating_sub(c0) + 1) as f32 * cell_w + 2.0 * pad)
+                    }
+                    None => (left, grid_width),
+                };
+                self.cursor_quads.push(rounded(x, y, width, cell_h, (cell_h * 0.25).min(6.0), color));
             }
         }
         let cursor_rect = self.push_cursor(snapshot, &colors, focused);
@@ -1099,7 +1240,8 @@ impl CellPipeline {
         // overlays and the scrollbar, which stay sharp.
         let [fade_top, fade_bottom] = self.edge_fade;
         let fade_color = colors.rgba(colors.palette.background);
-        let fade_color = [fade_color[0], fade_color[1], fade_color[2], theme.opacity.clamp(0.0, 1.0)];
+        let active_opacity = if focused { theme.opacity } else { theme.unfocused_opacity };
+        let fade_color = [fade_color[0], fade_color[1], fade_color[2], active_opacity.clamp(0.0, 1.0)];
         let fade_height = cell_h.min(bottom - top);
         let fade = |y: f32, from: f32, to: f32| Instance {
             pos: [0.0, y],
@@ -1114,6 +1256,11 @@ impl CellPipeline {
         }
         if fade_bottom > 0.0 && fade_height > 0.0 {
             self.above.push(fade(bottom - fade_height, 0.0, fade_bottom));
+        }
+        if !focused && theme.unfocused_dim > 0.0 {
+            let mut dim = colors.rgba(colors.palette.background);
+            dim[3] = theme.unfocused_dim.clamp(0.0, 0.8);
+            self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], dim));
         }
         if let Some((card_row, card_col, card_w, card_h)) = self.secure_card
             && card_row + card_h <= rows
@@ -1667,6 +1814,10 @@ impl CellPipeline {
             || cursor.row >= snapshot.rows()
             || cursor.col >= snapshot.cols
         {
+            self.cursor_anim = None;
+            self.cursor_was_hidden = true;
+            self.cursor_snap_scroll = false;
+            self.last_prompt_line = snapshot.prompt_line;
             return NONE;
         }
         let m = self.metrics;
@@ -1676,45 +1827,104 @@ impl CellPipeline {
         let col = cursor.col.min(layout.cols - 1);
         let wide = row.cells.get(col).is_some_and(|c| c.flags.contains(Flags::WIDE));
         let width = if wide { 2.0 } else { 1.0 } * layout.cell_width;
-        let x = layout.left(col);
-        let y = self.padding[1] + cursor.row as f32 * cell_h + self.scroll_offset;
-        self.cursor_rect = [x, y, width, cell_h];
+        let tx = layout.left(col);
+        let ty = self.padding[1] + cursor.row as f32 * cell_h;
+        let target = [tx, ty, width, cell_h];
+        self.cursor_rect = [tx, ty + self.scroll_offset, width, cell_h];
+
+        let row_damaged = snapshot.damaged.get(cursor.row).copied().unwrap_or(false);
+        let damaged_rows = snapshot.damaged.iter().filter(|&&d| d).count();
+        let snap = should_snap_cursor(
+            self.cursor_snap,
+            self.cursor_smooth_ms,
+            self.cursor_snap_scroll,
+            self.cursor_was_hidden,
+            snapshot.prompt_drawing,
+            self.last_prompt_line != snapshot.prompt_line,
+            self.last_cursor_shape.is_some_and(|shape| shape != cursor.shape),
+            damaged_rows,
+            row_damaged,
+            self.cursor_last_cell,
+            (cursor.row, col),
+        );
+        let [gx, base_y, gw, gh] = self.glide_cursor(target, snap);
+        self.last_cursor_shape = Some(cursor.shape);
+        self.last_prompt_line = snapshot.prompt_line;
+        self.cursor_last_cell = Some((cursor.row, col));
+        self.cursor_was_hidden = false;
+        self.cursor_snap_scroll = false;
+        let gy = base_y + self.scroll_offset;
+
         // An overlay such as the command palette covers the cursor's cell: the cursor
         // would paint over it and recolor its text.
         let covered = self.overlays.iter().any(|overlay| {
             let span: usize = overlay.text.chars().map(|c| c.width().unwrap_or(0)).sum();
             overlay.row == cursor.row && (overlay.col..overlay.col + span).contains(&col)
         });
-        if self.cursor_hidden || covered {
+        if self.cursor_hidden || covered || self.cursor_alpha <= 0.001 {
             return NONE;
         }
         let cursor_rgb = if self.secure_input { [0x2e, 0xcc, 0x71] } else { colors.palette.cursor };
-        let color = colors.rgba(cursor_rgb);
+        let mut color = colors.rgba(cursor_rgb);
+        color[3] *= self.cursor_alpha;
         let stroke = (m.underline_thickness as f32).max((cell_h / 16.0).round()).max(1.0);
+        let beam_w = if self.cursor_beam_width > 0.0 { self.cursor_beam_width } else { stroke.max(2.0) };
+        let underline_h = if self.cursor_underline_height > 0.0 { self.cursor_underline_height } else { stroke * 2.0 };
 
         if !focused {
+            let alpha_outline = colors.rgba(cursor_rgb);
             self.cursor_quads.extend_from_slice(&[
-                solid(x, y, width, stroke, color),
-                solid(x, y + cell_h - stroke, width, stroke, color),
-                solid(x, y, stroke, cell_h, color),
-                solid(x + width - stroke, y, stroke, cell_h, color),
+                solid(gx, gy, gw, stroke, alpha_outline),
+                solid(gx, gy + gh - stroke, gw, stroke, alpha_outline),
+                solid(gx, gy, stroke, gh, alpha_outline),
+                solid(gx + gw - stroke, gy, stroke, gh, alpha_outline),
             ]);
             return NONE;
         }
         match cursor.shape {
             CursorShape::Block => {
-                self.cursor_quads.push(solid(x, y, width, cell_h, color));
-                [x, y, x + width, y + cell_h]
+                self.cursor_quads.push(solid(gx, gy, gw, gh, color));
+                if self.cursor_alpha >= 0.45 { [gx, gy, gx + gw, gy + gh] } else { NONE }
             }
             CursorShape::Beam => {
-                self.cursor_quads.push(solid(x, y, stroke.max(2.0), cell_h, color));
+                self.cursor_quads.push(solid(gx, gy, beam_w.min(gw), gh, color));
                 NONE
             }
             CursorShape::Underline => {
-                self.cursor_quads.push(solid(x, y + cell_h - stroke * 2.0, width, stroke * 2.0, color));
+                let h = underline_h.min(gh);
+                self.cursor_quads.push(solid(gx, gy + gh - h, gw, h, color));
                 NONE
             }
         }
+    }
+
+    /// Interpolates the cursor cell rectangle toward `target` using cubic ease-out.
+    fn glide_cursor(&mut self, target: [f32; 4], snap: bool) -> [f32; 4] {
+        let current = self.eval_cursor_anim();
+        if snap {
+            self.cursor_anim = None;
+            self.cursor_draw_base = Some(target);
+            return target;
+        }
+        if self.cursor_draw_base != Some(target) {
+            let from = current.or(self.cursor_draw_base);
+            self.cursor_draw_base = Some(target);
+            self.cursor_anim = from.filter(|prev| *prev != target).map(|prev| (self.clock, prev, target));
+        }
+        self.eval_cursor_anim().unwrap_or(target)
+    }
+
+    fn eval_cursor_anim(&mut self) -> Option<[f32; 4]> {
+        let (start, from, to) = self.cursor_anim?;
+        let duration = self.cursor_smooth_ms.max(1) as f32;
+        let elapsed = self.clock.wrapping_sub(start) as f32;
+        if elapsed >= duration {
+            self.cursor_anim = None;
+            return Some(to);
+        }
+        let t = (elapsed / duration).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        Some(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * ease))
     }
 
     fn glyph(&mut self, source: GlyphSource, fonts: &mut FontSystem, queue: &wgpu::Queue) -> Option<GlyphEntry> {
@@ -1938,8 +2148,57 @@ fn glyph_instance(entry: &GlyphEntry, left: f32, top: f32, color: [f32; 4]) -> I
     }
 }
 
+/// Decides whether the cursor must snap immediately instead of gliding.
+#[allow(clippy::too_many_arguments)]
+fn should_snap_cursor(
+    forced: bool,
+    smooth_ms: u32,
+    scrolled: bool,
+    was_hidden: bool,
+    prompt_drawing: bool,
+    prompt_changed: bool,
+    shape_changed: bool,
+    damaged_rows: usize,
+    row_damaged: bool,
+    prev_cell: Option<(usize, usize)>,
+    cell: (usize, usize),
+) -> bool {
+    if forced
+        || smooth_ms == 0
+        || scrolled
+        || was_hidden
+        || prompt_drawing
+        || prompt_changed
+        || shape_changed
+        || damaged_rows >= 3
+    {
+        return true;
+    }
+    prev_cell.is_some_and(|(prev_row, prev_col)| {
+        (prev_row != cell.0 && cell.1 == 0) || (row_damaged && cell.1.abs_diff(prev_col) > 2)
+    })
+}
+
+/// Draw a prompt divider only when the row is strictly inside the viewport and
+/// not immediately beneath another single-line empty prompt.
+fn should_draw_command_divider(prompt: i64, prev_prompt: Option<i64>, top_line: i64, last_line: i64) -> bool {
+    prompt > top_line && prompt <= last_line && prev_prompt.is_none_or(|prev| prompt > prev + 1)
+}
+
 fn solid(x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) -> Instance {
     Instance { pos: [x, y], size: [width, height], uv: [0.0; 4], color, kind: KIND_SOLID, born: 0 }
+}
+
+fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: [f32; 4]) -> Instance {
+    let radius = radius.max(0.0).min(width.max(0.0) * 0.5).min(height.max(0.0) * 0.5);
+    Instance {
+        pos: [x, y],
+        size: [width, height],
+        uv: [radius, 0.0, width, height],
+        color,
+        kind: KIND_ROUNDED,
+        born: 0,
+    }
 }
 
 fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -2034,5 +2293,37 @@ mod tests {
         assert!(contrast_ratio(luminance(boosted), luminance(bg)) >= 4.5);
         let white = [0xff, 0xff, 0xff];
         assert_eq!(ensure_contrast(white, bg, 4.5), white);
+    }
+
+    #[test]
+    fn rounded_clamps_radius_to_half_dimension() {
+        let inst = rounded(4.0, 6.0, 12.0, 8.0, 10.0, [1.0; 4]);
+        assert_eq!(inst.kind, KIND_ROUNDED);
+        assert_eq!(inst.uv, [4.0, 0.0, 12.0, 8.0]);
+    }
+
+    #[test]
+    fn command_divider_skips_consecutive_empty_prompts() {
+        assert!(!should_draw_command_divider(10, None, 10, 20));
+        assert!(should_draw_command_divider(11, None, 10, 20));
+        assert!(!should_draw_command_divider(12, Some(11), 10, 20));
+        assert!(should_draw_command_divider(14, Some(11), 10, 20));
+        assert!(!should_draw_command_divider(21, Some(11), 10, 20));
+    }
+
+    #[test]
+    fn cursor_snaps_on_tmux_scrolls_and_prompt_redraws() {
+        let glide = |damaged_rows, row_damaged, prev, next| {
+            should_snap_cursor(false, 70, false, false, false, false, false, damaged_rows, row_damaged, prev, next)
+        };
+        // Normal typing (1 col) and pure cursor motion (no row damage) keep gliding.
+        assert!(!glide(1, true, Some((10, 5)), (10, 6)));
+        assert!(!glide(0, false, Some((10, 27)), (10, 0)));
+        assert!(!glide(0, false, Some((10, 5)), (11, 5)));
+        // tmux DECSTBM scroll region (shift == 0, >= 3 damaged rows) snaps.
+        assert!(glide(3, true, Some((20, 27)), (20, 27)));
+        // Row change to col 0 or burst rewrite on the cursor row snaps.
+        assert!(glide(1, false, Some((10, 27)), (11, 0)));
+        assert!(glide(1, true, Some((10, 0)), (10, 27)));
     }
 }

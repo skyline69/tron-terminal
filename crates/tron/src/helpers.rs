@@ -470,6 +470,38 @@ pub(crate) fn padding(padding: (u16, u16), scale_factor: f64) -> [f32; 2] {
     [f32::from(padding.0) * scale, f32::from(padding.1) * scale]
 }
 
+/// Smooth blink opacity over a `2 * interval` cycle: holds solid, eases down,
+/// rests briefly hidden, then eases back up.
+pub(crate) fn fade_blink_alpha(elapsed: Duration, interval: Duration) -> f32 {
+    let half = interval.as_secs_f32().max(0.05);
+    let cycle = half * 2.0;
+    let phase = (elapsed.as_secs_f32() % cycle) / cycle;
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    if phase < 0.4 {
+        1.0
+    } else if phase < 0.7 {
+        1.0 - smooth((phase - 0.4) / 0.3)
+    } else if phase < 0.8 {
+        0.0
+    } else {
+        smooth((phase - 0.8) / 0.2)
+    }
+}
+
+/// Returns true for keys that typically submit a command or clear/reset the prompt.
+pub(crate) fn is_cursor_reset_key(key: &Key, bytes: &[u8]) -> bool {
+    matches!(key, Key::Named(NamedKey::Enter)) || matches!(bytes, [0x03] | [0x04] | [0x0c])
+}
+
+/// Coalesce multi-byte redraws and CR/LF sequences, while letting 1-2 byte key
+/// echoes wake the renderer immediately.
+pub(crate) fn should_coalesce_pty(batch: &[u8]) -> bool {
+    batch.len() >= 3 || batch.iter().any(|&b| b == b'\r' || b == b'\n')
+}
+
 /// `[shader] pause_after` in seconds, 0 for never.
 pub(crate) fn pause_after(seconds: u32) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(u64::from(seconds)))

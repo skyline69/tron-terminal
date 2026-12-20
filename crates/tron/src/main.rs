@@ -59,6 +59,11 @@ use helpers::*;
 
 /// Delay before re-checking a frame held back by synchronized output.
 const SYNC_POLL: Duration = Duration::from_millis(8);
+/// Window to coalesce multi-chunk shell/tmux/ssh redraws without delaying 1-2 byte key echo.
+const PTY_COALESCE: Duration = Duration::from_millis(3);
+const PTY_COALESCE_CAP: Duration = Duration::from_millis(8);
+/// Suppress cursor glide after submit/reset keys so prompt redraws snap cleanly across ssh/tmux.
+const CURSOR_SNAP_AFTER_SUBMIT: Duration = Duration::from_millis(250);
 /// Delay before retrying a frame skipped because the GPU was still busy.
 const GPU_BUSY_POLL: Duration = Duration::from_millis(2);
 /// Maximum time between clicks of a double or triple click.
@@ -336,6 +341,10 @@ struct Settings {
     bell: Bell,
     blinking: Blinking,
     blink_interval: Duration,
+    cursor_smooth_ms: u32,
+    fade_blink: bool,
+    cursor_beam_width: Option<u16>,
+    cursor_underline_height: Option<u16>,
     open_command: String,
     link_editor: Option<String>,
     notify_mode: NotifyMode,
@@ -367,6 +376,10 @@ impl Settings {
             bell: config.bell.mode,
             blinking: config.cursor.blinking,
             blink_interval: Duration::from_millis(config.cursor.blink_interval_ms.max(50)),
+            cursor_smooth_ms: if config.cursor.smooth { config.cursor.smooth_ms.min(500) as u32 } else { 0 },
+            fade_blink: config.cursor.fade_blink,
+            cursor_beam_width: config.cursor.beam_width,
+            cursor_underline_height: config.cursor.underline_height,
             open_command: config.links.open_command.clone(),
             link_editor: config.links.editor.clone(),
             notify_mode: config.notifications.mode,
@@ -617,8 +630,10 @@ struct Session {
     capture_requested: bool,
     /// When the next frame is due, kept on a fixed cadence while animating.
     next_frame: Instant,
-    /// Window transparency and blur last set.
-    applied_translucency: Option<(bool, bool)>,
+    /// Window transparency, blur and material last set.
+    applied_translucency: Option<(bool, bool, tron_config::BlurMaterial)>,
+    /// System light/dark appearance last reported by the OS.
+    system_theme: Option<WindowTheme>,
     /// Configuration problems shown at the top of the window, and until when.
     config_errors: Vec<String>,
     config_errors_until: Option<Instant>,
@@ -685,6 +700,8 @@ struct Session {
     progress_bar: ProgressBar,
     /// The last key press, after which output is taken for its echo.
     last_key: Option<Instant>,
+    /// Until when cursor glide is suppressed after Enter/Ctrl+C/Ctrl+D/Ctrl+L.
+    cursor_snap_until: Option<Instant>,
     /// The folder shown beside the title, and when the shell's directory was last read.
     #[cfg(target_os = "macos")]
     represented_directory: (Option<PathBuf>, Instant),
@@ -803,7 +820,12 @@ impl App {
         }
         log::debug!("startup: shell spawned after {:?}", started.elapsed());
 
-        let theme = Theme { opacity: config.window.opacity.clamp(0.0, 1.0), ..Theme::default() };
+        let theme = Theme {
+            opacity: config.window.opacity.clamp(0.0, 1.0),
+            unfocused_opacity: config.window.unfocused_opacity.clamp(0.1, 1.0),
+            unfocused_dim: config.window.unfocused_dim.clamp(0.0, 0.8),
+            ..Theme::default()
+        };
         // Later windows share the first window's GPU instead of opening their own.
         let preloaded = self
             .gpu
@@ -831,6 +853,7 @@ impl App {
                 ))?
             }
         };
+        renderer.set_center_grid(config.window.center_grid);
         renderer.set_padding(window_padding, inset);
         log::debug!("startup: renderer ready after {:?}", started.elapsed());
         let proxy = self.proxy.clone();
@@ -854,7 +877,7 @@ impl App {
         #[cfg(target_os = "macos")]
         let look_up = std::rc::Rc::new(LookUpTarget(std::cell::RefCell::new(LookUpLayout {
             shared: shared.clone(),
-            origin: [window_padding[0], window_padding[1] + inset],
+            origin: renderer.content_origin(),
             metrics,
             grid: (cols, rows),
             scale_factor,
@@ -862,6 +885,7 @@ impl App {
             font_size: config.font.size,
         })));
         let fastest_frame = frame_interval(window.as_ref(), self.max_fps);
+        let system_theme = window.theme();
         let mut session = Session {
             clipboard: Clipboard::new(window.as_ref()),
             clipboard_requests: VecDeque::new(),
@@ -926,6 +950,7 @@ impl App {
                 since: Instant::now(),
             },
             last_key: None,
+            cursor_snap_until: None,
             #[cfg(target_os = "macos")]
             represented_directory: (None, Instant::now() - REPRESENTED_DIRECTORY_POLL),
             #[cfg(target_os = "macos")]
@@ -971,6 +996,7 @@ impl App {
             capture_requested: false,
             next_frame: Instant::now(),
             applied_translucency: None,
+            system_theme,
         };
         session.apply_config(config, self.paths.as_ref());
         #[cfg(target_os = "macos")]
@@ -1489,7 +1515,12 @@ impl App {
                 session.frame_interval = frame_interval(session.window.as_ref(), self.max_fps);
                 session.frame_gaps.clear();
                 session.update_top_inset();
+                session.update_cursor_style();
                 session.set_font_size(session.font_size);
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                session.system_theme = Some(theme);
+                session.apply_appearance(&self.config, self.paths.as_ref());
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 session.modifiers = modifiers.state();
@@ -1511,6 +1542,7 @@ impl App {
                 session.focused = focused;
                 if focused {
                     self.active = Some(id);
+                    session.blink_epoch = Instant::now();
                 }
                 if let Some(accessibility) = &mut session.accessibility {
                     accessibility.set_focused(focused);
@@ -1578,6 +1610,9 @@ impl App {
                         session.note_key(&event, None, Some(&bytes));
                         let is_submit =
                             matches!(event.logical_key, Key::Named(NamedKey::Enter)) && !mods.shift && !mods.alt;
+                        if is_cursor_reset_key(&event.logical_key, &bytes) {
+                            session.cursor_snap_until = Some(session.blink_epoch + CURSOR_SNAP_AFTER_SUBMIT);
+                        }
                         session.harness_turn.on_key(session.blink_epoch, is_submit);
                         session.harness_notify_at = session.harness_turn.next_wake();
                     }
@@ -1726,16 +1761,24 @@ impl Session {
         }
         self.renderer.set_bidi(config.font.bidi);
         self.renderer.set_vsync(config.window.vsync);
+        self.renderer.set_center_grid(config.window.center_grid);
         self.renderer.set_exit_marks(config.scrollback.exit_marks);
+        self.renderer.set_command_dividers(config.scrollback.command_dividers);
+        self.renderer.set_command_highlight(config.scrollback.command_highlight);
+        self.update_cursor_style();
         self.apply_background_image(config, paths, &mut problems);
         self.apply_theme_and_shaders(config, paths, &mut problems, false);
 
-        let translucent = config.window.opacity < 1.0 && self.renderer.supports_transparency();
+        let translucent = (config.window.opacity < 1.0 || config.window.unfocused_opacity < 1.0)
+            && self.renderer.supports_transparency();
         let blur = translucent && config.window.blur;
-        if self.applied_translucency != Some((translucent, blur)) {
-            self.applied_translucency = Some((translucent, blur));
+        let blur_material = config.window.blur_material;
+        if self.applied_translucency != Some((translucent, blur, blur_material)) {
+            self.applied_translucency = Some((translucent, blur, blur_material));
             self.window.set_transparent(translucent);
             self.window.set_blur(blur);
+            #[cfg(target_os = "macos")]
+            macos::set_blur_material(self.window.as_ref(), blur_material);
         }
         #[cfg(target_os = "macos")]
         macos::set_option_as_alt(self.window.as_ref(), config.window.option_as_alt);
@@ -1777,9 +1820,10 @@ impl Session {
     ) {
         let harness_name =
             if use_harness_overrides { self.harness_line.harness.as_ref().map(|h| h.name.as_str()) } else { None };
+        let system_dark = self.system_theme.map(|t| t == WindowTheme::Dark);
         let theme_name = harness_name
             .and_then(|name| config.harness.themes.get(name).map(String::as_str))
-            .or(config.theme.as_deref());
+            .or_else(|| config.active_theme(system_dark));
         match config.colors_for(theme_name, paths) {
             Ok(colors) => {
                 let palette = Palette::from_ansi(
@@ -1788,13 +1832,22 @@ impl Session {
                     colors.cursor.to_array(),
                     colors.ansi(),
                 );
-                self.shared.term.lock().set_default_palette(palette);
+                let reply = {
+                    let mut term = self.shared.term.lock();
+                    term.set_default_palette(palette);
+                    term.take_responses()
+                };
+                if let Some(reply) = reply {
+                    self.send(reply);
+                }
                 self.window.set_theme(Some(window_theme(colors.background.to_array())));
                 self.renderer.set_theme(Theme {
                     cursor_text: colors.cursor_text.map(|c| c.to_array()),
                     selection_background: colors.selection_background.to_array(),
                     selection_foreground: colors.selection_foreground.map(|c| c.to_array()),
                     opacity: config.window.opacity.clamp(0.0, 1.0),
+                    unfocused_opacity: config.window.unfocused_opacity.clamp(0.1, 1.0),
+                    unfocused_dim: config.window.unfocused_dim.clamp(0.0, 0.8),
                     bold_is_bright: colors.bold_is_bright,
                     minimum_contrast: colors.minimum_contrast,
                 });
@@ -1937,7 +1990,16 @@ impl Session {
             tron_config::Hinting::On => tron_font::Hinting::On,
             tron_config::Hinting::Off => tron_font::Hinting::Off,
         });
+        self.fonts.set_cell_scale(config.font.adjust_cell_width, config.font.adjust_cell_height);
         self.set_font_size(config.font.size);
+    }
+
+    fn update_cursor_style(&mut self) {
+        let scale = self.scale_factor as f32;
+        let beam_w = self.settings.cursor_beam_width.map_or(0.0, |w| (f32::from(w.max(1)) * scale).round().max(1.0));
+        let underline_h =
+            self.settings.cursor_underline_height.map_or(0.0, |h| (f32::from(h.max(1)) * scale).round().max(1.0));
+        self.renderer.set_cursor_style(self.settings.cursor_smooth_ms, beam_w, underline_h);
     }
 
     /// Logs configuration problems and shows them at the top of the window for a while.    /// An empty list removes earlier ones.
@@ -2215,10 +2277,20 @@ impl Session {
                 Blinking::Never => false,
             };
         let interval = self.settings.blink_interval;
-        let phase = now.duration_since(self.blink_epoch).as_millis() / interval.as_millis().max(1);
-        self.renderer.set_cursor_hidden(blinking && phase % 2 == 1);
-        if blinking {
-            wake_at(self.blink_epoch + interval * (phase as u32 + 1));
+        if blinking && self.settings.fade_blink {
+            let alpha = fade_blink_alpha(now.duration_since(self.blink_epoch), interval);
+            self.renderer.set_cursor_hidden(false);
+            self.renderer.set_cursor_alpha(alpha);
+            if !self.occluded {
+                wake_at(now + self.frame_interval);
+            }
+        } else {
+            let phase = now.duration_since(self.blink_epoch).as_millis() / interval.as_millis().max(1);
+            self.renderer.set_cursor_alpha(1.0);
+            self.renderer.set_cursor_hidden(blinking && phase % 2 == 1);
+            if blinking {
+                wake_at(self.blink_epoch + interval * (phase as u32 + 1));
+            }
         }
 
         // Configuration errors disappear after a while.
@@ -2266,6 +2338,12 @@ impl Session {
             self.update_search_highlights();
         }
 
+        let snap_cursor = self.cursor_snap_until.is_some_and(|until| now < until);
+        if !snap_cursor {
+            self.cursor_snap_until = None;
+        }
+        self.renderer.set_cursor_snap_forced(snap_cursor);
+
         // Built without the lock, so the reader keeps parsing meanwhile.
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
         let capture_now = self.screenshot.as_ref().is_some_and(|(_, due)| now >= *due);
@@ -2312,11 +2390,11 @@ impl Session {
         let scroll_offset = self.renderer_scroll_offset();
         if let Some(accessibility) = &mut self.accessibility {
             let metrics = self.fonts.metrics();
-            let [pad_x, pad_y] = padding(self.settings.padding, self.scale_factor);
+            let [pad_x, pad_y] = self.renderer.content_origin();
             let layout = accessibility::Layout {
                 cell_width: f64::from(metrics.width),
                 cell_height: f64::from(metrics.height),
-                padding: [f64::from(pad_x), f64::from(pad_y + self.top_inset) + f64::from(scroll_offset)],
+                padding: [f64::from(pad_x), f64::from(pad_y) + f64::from(scroll_offset)],
             };
             if let Some(due) = accessibility.update(&self.snapshot, layout) {
                 wake_at(due);
@@ -2471,7 +2549,7 @@ impl Session {
             Action::CommandPalette => {
                 self.search = None;
                 self.hints = None;
-                self.renderer.set_search_highlights(Vec::new());
+                self.renderer.set_search_highlights(Vec::new(), None);
                 self.palette = Some(panel::PaletteState::default());
                 self.update_overlays();
                 self.window.request_redraw();
@@ -2492,7 +2570,13 @@ impl Session {
                 }
             }
             Action::ScrollToPreviousPrompt | Action::ScrollToNextPrompt => {
-                self.shared.term.lock().scroll_to_prompt(action == Action::ScrollToPreviousPrompt);
+                let target = {
+                    let mut term = self.shared.term.lock();
+                    term.scroll_to_prompt(action == Action::ScrollToPreviousPrompt).then(|| term.top_line())
+                };
+                if let Some(line) = target {
+                    self.renderer.trigger_jump_pulse(line, None);
+                }
                 self.window.request_redraw();
             }
             Action::SelectCommandOutput | Action::CopyCommandOutput => {
@@ -2519,7 +2603,7 @@ impl Session {
     fn open_hints(&mut self) {
         self.palette = None;
         self.search = None;
-        self.renderer.set_search_highlights(Vec::new());
+        self.renderer.set_search_highlights(Vec::new(), None);
         let (candidates, top_line) = {
             let term = self.shared.term.lock();
             (term.visible_links(), term.grid().viewport_line(0))
@@ -2595,7 +2679,7 @@ impl Session {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.search = None;
-                self.renderer.set_search_highlights(Vec::new());
+                self.renderer.set_search_highlights(Vec::new(), None);
                 self.shared.term.lock().set_selection(None);
                 self.update_overlays();
                 self.window.request_redraw();
@@ -2757,6 +2841,10 @@ impl Session {
                 None => term.set_selection(None),
             }
         }
+        if let Some(found) = self.search.as_ref().and_then(|s| s.current) {
+            let cols = (found.start.line == found.end.line).then_some((found.start.col, found.end.col));
+            self.renderer.trigger_jump_pulse(found.start.line, cols);
+        }
         self.update_search_highlights();
         self.update_overlays();
         self.window.request_redraw();
@@ -2764,12 +2852,12 @@ impl Session {
 
     fn update_search_highlights(&mut self) {
         let Some(search) = &mut self.search else {
-            self.renderer.set_search_highlights(Vec::new());
+            self.renderer.set_search_highlights(Vec::new(), None);
             return;
         };
         if search.query.is_empty() || search.invalid_regex {
             search.match_count = 0;
-            self.renderer.set_search_highlights(Vec::new());
+            self.renderer.set_search_highlights(Vec::new(), None);
             return;
         }
         let options = search.options();
@@ -2777,6 +2865,7 @@ impl Session {
             let term = self.shared.term.lock();
             term.search_visible(&search.query, options).unwrap_or_default()
         };
+        let current = search.current.map(|m| SelectionRange { start: m.start, end: m.end, block: false });
         let count = highlights.len();
         if count != search.match_count {
             search.match_count = count;
@@ -2784,7 +2873,7 @@ impl Session {
         }
         let ranges =
             highlights.into_iter().map(|m| SelectionRange { start: m.start, end: m.end, block: false }).collect();
-        self.renderer.set_search_highlights(ranges);
+        self.renderer.set_search_highlights(ranges, current);
     }
 
     /// Rebuilds the search box, command palette, config error and IME preedit overlays.
@@ -3002,8 +3091,7 @@ impl Session {
         if !Arc::ptr_eq(&layout.shared, &self.shared) {
             layout.shared = self.shared.clone();
         }
-        let [left, top] = padding(self.settings.padding, self.scale_factor);
-        layout.origin = [left, top + self.top_inset];
+        layout.origin = self.renderer.content_origin();
         layout.metrics = self.fonts.metrics();
         layout.grid = self.renderer.grid_size();
         layout.scale_factor = self.scale_factor;
@@ -3142,11 +3230,17 @@ impl Session {
         proxy: &EventLoopProxy,
     ) -> anyhow::Result<()> {
         let size = self.window.surface_size();
-        let theme = Theme { opacity: config.window.opacity.clamp(0.0, 1.0), ..Theme::default() };
+        let theme = Theme {
+            opacity: config.window.opacity.clamp(0.0, 1.0),
+            unfocused_opacity: config.window.unfocused_opacity.clamp(0.1, 1.0),
+            unfocused_dim: config.window.unfocused_dim.clamp(0.0, 0.8),
+            ..Theme::default()
+        };
         let metrics = self.fonts.metrics();
         let padding = padding(self.settings.padding, self.scale_factor);
         self.renderer =
             pollster::block_on(Renderer::new(self.window.clone(), size.width, size.height, metrics, padding, theme))?;
+        self.renderer.set_center_grid(config.window.center_grid);
         self.renderer.set_padding(padding, self.top_inset);
         let proxy = proxy.clone();
         self.renderer.set_shader_notify(move || proxy.wake_up());
@@ -3363,8 +3457,7 @@ impl Session {
 
     /// Pointer position in pixels from the top left of the cell grid, clamped to the grid.
     fn grid_pixel(&self, x: f64, y: f64) -> (u32, u32) {
-        let [pad_x, pad_y] = padding(self.settings.padding, self.scale_factor);
-        let pad_y = pad_y + self.top_inset;
+        let [pad_x, pad_y] = self.renderer.content_origin();
         let metrics = self.fonts.metrics();
         let (cols, rows) = self.renderer.grid_size();
         let width = (cols as u32 * metrics.width).max(1) - 1;
@@ -3631,7 +3724,7 @@ impl Session {
         if !self.mouse.selecting {
             return;
         }
-        let edge = f64::from(self.settings.padding.1) * self.scale_factor + f64::from(self.top_inset);
+        let edge = f64::from(self.renderer.content_origin()[1]);
         let height = f64::from(self.renderer.size().1);
         let mut term = self.shared.term.lock();
         if y < edge {
@@ -4371,20 +4464,43 @@ fn spawn_reader(
                 std::mem::swap(&mut batch, &mut inbox.bytes);
             }
             pipe.drained.notify_one();
-            for slice in batch.chunks(PARSE_SLICE) {
-                let reply = {
-                    let mut term = shared.term.lock();
-                    parser.advance(&mut *term, slice);
-                    term.take_responses()
-                };
-                if let Some(reply) = reply {
-                    let _ = responses.send(reply);
+            let should_coalesce = should_coalesce_pty(&batch);
+            let deadline = Instant::now() + PTY_COALESCE_CAP;
+            loop {
+                for slice in batch.chunks(PARSE_SLICE) {
+                    let reply = {
+                        let mut term = shared.term.lock();
+                        parser.advance(&mut *term, slice);
+                        term.take_responses()
+                    };
+                    if let Some(reply) = reply {
+                        let _ = responses.send(reply);
+                    }
                 }
-                if !shared.wake_pending.swap(true, Ordering::AcqRel) {
-                    proxy.wake_up();
+                batch.clear();
+                if !should_coalesce {
+                    break;
                 }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let wait = PTY_COALESCE.min(deadline - now);
+                let mut inbox = pipe.inbox.lock();
+                if inbox.bytes.is_empty() && !inbox.closed {
+                    if pipe.filled.wait_for(&mut inbox, wait).timed_out() || inbox.bytes.is_empty() {
+                        break;
+                    }
+                } else if inbox.bytes.is_empty() {
+                    break;
+                }
+                std::mem::swap(&mut batch, &mut inbox.bytes);
+                drop(inbox);
+                pipe.drained.notify_one();
             }
-            batch.clear();
+            if !shared.wake_pending.swap(true, Ordering::AcqRel) {
+                proxy.wake_up();
+            }
         }
         shared.exited.store(true, Ordering::Release);
         proxy.wake_up();

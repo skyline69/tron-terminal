@@ -311,7 +311,9 @@ When the shell marks prompts with OSC 133, tron clears and lets the shell
 redraw its prompt on resize, `Ctrl+Shift+Z` and `Ctrl+Shift+X` jump between
 prompts, `Ctrl+Shift+G` selects the output of the last command (or of the
 command at the top of the view after jumping), and `OSC 133;D;<code>` exit codes
-appear as green or red ticks in the left margin (`[scrollback] exit_marks`).
+appear as green or red ticks in the left margin (`[scrollback] exit_marks`), with
+a subtle tint on the selected command block (`command_highlight`) and optional
+horizontal dividers above prompts (`command_dividers`).
 fish 4 sends the marks out of the box. For bash and zsh:
 
 ```sh

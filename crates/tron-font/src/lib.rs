@@ -163,6 +163,8 @@ pub struct FontSystem {
     variations: Vec<([u8; 4], f32)>,
     hinting: Hinting,
     thicken: f32,
+    cell_width_scale: f32,
+    cell_height_scale: f32,
     size_pt: f32,
     scale_factor: f64,
     features: Vec<harfrust::Feature>,
@@ -211,6 +213,8 @@ impl FontSystem {
             variations: Vec::new(),
             hinting: Hinting::Auto,
             thicken: 0.0,
+            cell_width_scale: 1.0,
+            cell_height_scale: 1.0,
             size_pt,
             scale_factor,
             features: Vec::new(),
@@ -370,6 +374,21 @@ impl FontSystem {
         }
     }
 
+    /// Multipliers applied to the font's natural cell width and line height.
+    /// Non-finite values fall back to `1.0`.
+    pub fn set_cell_scale(&mut self, width: f32, height: f32) {
+        let width = if width.is_finite() { width.clamp(0.5, 2.0) } else { 1.0 };
+        let height = if height.is_finite() { height.clamp(0.5, 3.0) } else { 1.0 };
+        self.cell_width_scale = width;
+        self.cell_height_scale = height;
+        self.metrics = compute_metrics(
+            &self.faces[self.primary[0] as usize],
+            self.size_px,
+            self.cell_width_scale,
+            self.cell_height_scale,
+        );
+    }
+
     pub fn set_size(&mut self, size_pt: f32, scale_factor: f64) {
         // Points at 96 DPI, scaled for the output.
         self.size_pt = size_pt;
@@ -380,7 +399,12 @@ impl FontSystem {
             Hinting::On => true,
             Hinting::Off => false,
         };
-        self.metrics = compute_metrics(&self.faces[self.primary[0] as usize], self.size_px);
+        self.metrics = compute_metrics(
+            &self.faces[self.primary[0] as usize],
+            self.size_px,
+            self.cell_width_scale,
+            self.cell_height_scale,
+        );
     }
 
     pub fn size_px(&self) -> f32 {
@@ -694,7 +718,7 @@ impl FontSystem {
     }
 }
 
-fn compute_metrics(face: &Face, px: f32) -> CellMetrics {
+fn compute_metrics(face: &Face, px: f32, width_scale: f32, height_scale: f32) -> CellMetrics {
     let font = face.font_ref();
     let metrics = font.metrics(&[]).scale(px);
     let glyph_metrics = font.glyph_metrics(&[]).scale(px);
@@ -709,16 +733,21 @@ fn compute_metrics(face: &Face, px: f32) -> CellMetrics {
     let ascent = metrics.ascent.round();
     let descent = metrics.descent.abs().round();
     let leading = metrics.leading.max(0.0).round();
-    let height = (ascent + descent + leading).max(1.0);
-    let baseline = ascent + (leading / 2.0).floor();
+    let base_width = advance.round().max(1.0);
+    let base_height = (ascent + descent + leading).max(1.0);
+    let width = (base_width * width_scale).round().max(1.0);
+    let height = (base_height * height_scale).round().max(1.0);
+    let extra_height = height - base_height;
+    let baseline = (ascent + (leading / 2.0).floor() + extra_height * 0.5).round().clamp(0.0, height);
     let thickness = metrics.stroke_size.round().max(1.0);
-    let underline = (baseline - metrics.underline_offset).round().clamp(0.0, height - thickness);
+    let max_pos = (height - thickness).max(0.0);
+    let underline = (baseline - metrics.underline_offset).round().clamp(0.0, max_pos);
     let strikeout_offset =
         if metrics.strikeout_offset > 0.0 { metrics.strikeout_offset } else { metrics.x_height / 2.0 };
-    let strikeout = (baseline - strikeout_offset).round().clamp(0.0, height - thickness);
+    let strikeout = (baseline - strikeout_offset).round().clamp(0.0, max_pos);
 
     CellMetrics {
-        width: advance.round().max(1.0) as u32,
+        width: width as u32,
         height: height as u32,
         baseline: baseline as u32,
         underline_position: underline as u32,
@@ -940,5 +969,18 @@ mod tests {
         assert!(double.height >= normal.height * 2 - 2 && double.width >= normal.width * 2 - 2);
         assert!(wide.width >= normal.width * 2 - 2 && wide.height.abs_diff(normal.height) <= 1);
         assert_eq!(fonts.sprite_scaled('█', 2.0, 1.0).unwrap().width, fonts.metrics().width * 2);
+    }
+
+    #[test]
+    fn cell_scale_adjusts_metrics_and_handles_invalid_values() {
+        let mut fonts = FontSystem::new("monospace", 12.0, 1.0).unwrap();
+        let natural = fonts.metrics();
+        fonts.set_cell_scale(1.25, 1.5);
+        let scaled = fonts.metrics();
+        assert!(scaled.width > natural.width);
+        assert!(scaled.height > natural.height);
+        assert!(scaled.baseline >= natural.baseline);
+        fonts.set_cell_scale(f32::NAN, f32::INFINITY);
+        assert_eq!(fonts.metrics(), natural);
     }
 }

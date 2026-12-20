@@ -24,7 +24,7 @@ use tron_config::OptionAsAlt as Setting;
 use winit::event::Modifiers;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::ModifiersKeyState;
-use winit::platform::macos::{OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
+use winit::platform::macos::{BlurMaterial, OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
 
@@ -153,6 +153,24 @@ pub fn set_option_as_alt(window: &dyn Window, setting: Setting) {
     let value = option_as_alt(setting);
     if window.option_as_alt() != value {
         window.set_option_as_alt(value);
+    }
+}
+
+pub fn set_blur_material(window: &dyn Window, material: tron_config::BlurMaterial) {
+    let value = match material {
+        tron_config::BlurMaterial::FullscreenUi => BlurMaterial::FullScreenUI,
+        tron_config::BlurMaterial::HudWindow => BlurMaterial::HudWindow,
+        tron_config::BlurMaterial::Menu => BlurMaterial::Menu,
+        tron_config::BlurMaterial::Popover => BlurMaterial::Popover,
+        tron_config::BlurMaterial::Sidebar => BlurMaterial::Sidebar,
+        tron_config::BlurMaterial::Selection => BlurMaterial::Selection,
+        tron_config::BlurMaterial::Titlebar => BlurMaterial::Titlebar,
+        tron_config::BlurMaterial::HeaderView => BlurMaterial::HeaderView,
+        tron_config::BlurMaterial::Tooltip => BlurMaterial::ToolTip,
+        tron_config::BlurMaterial::UnderWindowBackground => BlurMaterial::UnderWindowBackground,
+    };
+    if window.blur_material() != value {
+        window.set_blur_material(value);
     }
 }
 

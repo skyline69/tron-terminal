@@ -114,6 +114,10 @@ impl Paths {
 pub struct Config {
     /// Name of a theme in `themes/`, or a built-in theme.
     pub theme: Option<String>,
+    /// Theme used when the system appearance is light. Falls back to `theme`.
+    pub theme_light: Option<String>,
+    /// Theme used when the system appearance is dark. Falls back to `theme`.
+    pub theme_dark: Option<String>,
     pub font: FontConfig,
     pub window: WindowConfig,
     pub cursor: CursorConfig,
@@ -197,6 +201,15 @@ impl Config {
                 .map_err(|source| ConfigError::Parse { path: paths.config_file.clone(), source: Box::new(source) }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Read { path: paths.config_file.clone(), source }),
+        }
+    }
+
+    /// Theme name selected for the current system appearance (`Some(true)` for dark).
+    pub fn active_theme(&self, dark: Option<bool>) -> Option<&str> {
+        match dark {
+            Some(true) => self.theme_dark.as_deref().or(self.theme.as_deref()),
+            Some(false) => self.theme_light.as_deref().or(self.theme.as_deref()),
+            None => self.theme.as_deref(),
         }
     }
 
@@ -335,6 +348,28 @@ pub struct FontConfig {
     pub thicken: f32,
     /// Reorder rows with right-to-left text (Arabic, Hebrew) for display.
     pub bidi: bool,
+    /// Multiplier for cell width (0.5 to 2.0). `1.0` uses the font's natural advance.
+    #[serde(deserialize_with = "deserialize_cell_width")]
+    pub adjust_cell_width: f32,
+    /// Multiplier for cell height (0.5 to 3.0). `1.0` uses the font's natural line height.
+    #[serde(deserialize_with = "deserialize_cell_height")]
+    pub adjust_cell_height: f32,
+}
+
+fn deserialize_cell_width<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() || !(0.5..=2.0).contains(&value) {
+        return Err(serde::de::Error::custom("font.adjust_cell_width must be a finite number between 0.5 and 2.0"));
+    }
+    Ok(value as f32)
+}
+
+fn deserialize_cell_height<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() || !(0.5..=3.0).contains(&value) {
+        return Err(serde::de::Error::custom("font.adjust_cell_height must be a finite number between 0.5 and 3.0"));
+    }
+    Ok(value as f32)
 }
 
 fn deserialize_thicken<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
@@ -371,6 +406,8 @@ impl Default for FontConfig {
             hinting: Hinting::Auto,
             thicken: 0.0,
             bidi: true,
+            adjust_cell_width: 1.0,
+            adjust_cell_height: 1.0,
         }
     }
 }
@@ -394,10 +431,19 @@ pub struct WindowConfig {
     pub padding_x: u16,
     /// Vertical padding in logical pixels.
     pub padding_y: u16,
+    /// Center the cell grid so remainder pixels split evenly across opposite edges.
+    pub center_grid: bool,
     /// Background opacity from 0.0 to 1.0.
     pub opacity: f32,
-    /// Blur what is behind a translucent window, where the compositor supports it (KDE).
+    /// Background opacity while unfocused (0.0 to 1.0). Defaults to `1.0`.
+    pub unfocused_opacity: f32,
+    /// Subtle content dimming while unfocused (0.0 to 0.8), blended toward background.
+    pub unfocused_dim: f32,
+    /// Blur what is behind a translucent window on macOS (NSVisualEffectView) and
+    /// supporting Wayland compositors such as KDE Plasma.
     pub blur: bool,
+    /// macOS `NSVisualEffectView` blur material used when `blur = true`.
+    pub blur_material: BlurMaterial,
     pub decorations: bool,
     /// Wait for the display's refresh when presenting a frame. Off by default:
     /// tron paces frames itself, so presenting never blocks on the display.
@@ -418,6 +464,22 @@ pub struct WindowConfig {
     pub background_image_opacity: f32,
     /// How the background image fills the window.
     pub background_image_fit: BackgroundImageFit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlurMaterial {
+    #[default]
+    FullscreenUi,
+    HudWindow,
+    Menu,
+    Popover,
+    Sidebar,
+    Selection,
+    Titlebar,
+    HeaderView,
+    Tooltip,
+    UnderWindowBackground,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -445,8 +507,12 @@ impl Default for WindowConfig {
             title: "tron".into(),
             padding_x: 10,
             padding_y: 8,
+            center_grid: true,
             opacity: 1.0,
+            unfocused_opacity: 1.0,
+            unfocused_dim: 0.0,
             blur: false,
+            blur_material: BlurMaterial::FullscreenUi,
             decorations: true,
             vsync: false,
             columns: 100,
@@ -915,11 +981,30 @@ pub struct CursorConfig {
     pub blinking: Blinking,
     /// Time the cursor stays on and off while blinking.
     pub blink_interval_ms: u64,
+    /// Glide the cursor smoothly between cells.
+    pub smooth: bool,
+    /// Duration of smooth cursor glides in milliseconds. `0` snaps immediately.
+    pub smooth_ms: u64,
+    /// Fade the cursor smoothly while blinking instead of snapping on and off.
+    pub fade_blink: bool,
+    /// Override beam cursor width in logical pixels (minimum 1). Unset uses font stroke width.
+    pub beam_width: Option<u16>,
+    /// Override underline cursor height in logical pixels (minimum 1). Unset uses twice font stroke width.
+    pub underline_height: Option<u16>,
 }
 
 impl Default for CursorConfig {
     fn default() -> Self {
-        Self { shape: CursorShape::Block, blinking: Blinking::App, blink_interval_ms: 530 }
+        Self {
+            shape: CursorShape::Block,
+            blinking: Blinking::App,
+            blink_interval_ms: 530,
+            smooth: true,
+            smooth_ms: 70,
+            fade_blink: true,
+            beam_width: None,
+            underline_height: None,
+        }
     }
 }
 
@@ -940,11 +1025,24 @@ pub struct ScrollbackConfig {
     pub fade_edges: bool,
     /// Draw a subtle colored mark in the left margin for OSC 133 command exit codes.
     pub exit_marks: bool,
+    /// Draw a faint horizontal divider above each OSC 133 prompt line after command output. Off by default.
+    pub command_dividers: bool,
+    /// Tint the OSC 133 command block containing the active selection.
+    pub command_highlight: bool,
 }
 
 impl Default for ScrollbackConfig {
     fn default() -> Self {
-        Self { lines: 10_000, multiplier: 3.0, smooth: false, smooth_ms: 80, fade_edges: true, exit_marks: true }
+        Self {
+            lines: 10_000,
+            multiplier: 3.0,
+            smooth: false,
+            smooth_ms: 80,
+            fade_edges: true,
+            exit_marks: true,
+            command_dividers: false,
+            command_highlight: true,
+        }
     }
 }
 
@@ -1439,5 +1537,58 @@ mod tests {
         assert!(!cfg.harness.notify);
         assert_eq!(cfg.harness.themes.get("agy").map(String::as_str), Some("nord"));
         assert_eq!(cfg.harness.shaders.get("agy").map(Vec::as_slice), Some(&["crt.wgsl".to_owned()][..]));
+    }
+
+    #[test]
+    fn parses_visual_configs_and_theme_appearance_fallbacks() {
+        let cfg = Config::parse(
+            r#"
+            theme = "nord"
+            theme_light = "tron-light"
+
+            [font]
+            adjust_cell_width = 1.1
+            adjust_cell_height = 1.25
+
+            [window]
+            center_grid = false
+            unfocused_opacity = 0.85
+            unfocused_dim = 0.15
+            blur = true
+            blur_material = "hud-window"
+
+            [cursor]
+            smooth = false
+            smooth_ms = 120
+            fade_blink = false
+            beam_width = 3
+            underline_height = 2
+
+            [scrollback]
+            command_dividers = true
+            command_highlight = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.active_theme(Some(false)), Some("tron-light"));
+        assert_eq!(cfg.active_theme(Some(true)), Some("nord"));
+        assert_eq!(cfg.active_theme(None), Some("nord"));
+        assert_eq!(cfg.font.adjust_cell_width, 1.1);
+        assert_eq!(cfg.font.adjust_cell_height, 1.25);
+        assert!(!cfg.window.center_grid);
+        assert_eq!(cfg.window.unfocused_opacity, 0.85);
+        assert_eq!(cfg.window.unfocused_dim, 0.15);
+        assert_eq!(cfg.window.blur_material, BlurMaterial::HudWindow);
+        assert!(!cfg.cursor.smooth);
+        assert_eq!(cfg.cursor.smooth_ms, 120);
+        assert!(!cfg.cursor.fade_blink);
+        assert_eq!(cfg.cursor.beam_width, Some(3));
+        assert_eq!(cfg.cursor.underline_height, Some(2));
+        assert!(cfg.scrollback.command_dividers);
+        assert!(!cfg.scrollback.command_highlight);
+        assert!(!Config::default().scrollback.command_dividers);
+
+        assert!(Config::parse("[font]\nadjust_cell_width = 0.2").is_err());
+        assert!(Config::parse("[font]\nadjust_cell_height = 4.0").is_err());
     }
 }

@@ -328,3 +328,30 @@ fn osc7_host_matches_local_machine_only() {
     assert!(!is_local_host(Some("prod.example"), Some("dev.local")));
     assert!(!is_local_host(Some("prod"), None));
 }
+
+#[test]
+fn fade_blink_alpha_holds_fades_and_recovers() {
+    let interval = Duration::from_millis(500);
+    assert_eq!(fade_blink_alpha(Duration::from_millis(0), interval), 1.0);
+    assert_eq!(fade_blink_alpha(Duration::from_millis(300), interval), 1.0);
+    let mid_down = fade_blink_alpha(Duration::from_millis(550), interval);
+    assert!(mid_down > 0.0 && mid_down < 1.0, "mid_down={mid_down}");
+    assert_eq!(fade_blink_alpha(Duration::from_millis(750), interval), 0.0);
+    let mid_up = fade_blink_alpha(Duration::from_millis(900), interval);
+    assert!(mid_up > 0.0 && mid_up < 1.0, "mid_up={mid_up}");
+    assert_eq!(fade_blink_alpha(Duration::from_millis(1000), interval), 1.0);
+}
+
+#[test]
+fn cursor_reset_keys_and_pty_coalescing_distinguish_typing_from_redraws() {
+    assert!(is_cursor_reset_key(&Key::Named(NamedKey::Enter), b"\r"));
+    assert!(is_cursor_reset_key(&Key::Character("c".into()), &[0x03]));
+    assert!(is_cursor_reset_key(&Key::Character("d".into()), &[0x04]));
+    assert!(is_cursor_reset_key(&Key::Character("l".into()), &[0x0c]));
+    assert!(!is_cursor_reset_key(&Key::Character("a".into()), b"a"));
+
+    assert!(!should_coalesce_pty(b"a"));
+    assert!(!should_coalesce_pty(b"\xc3\xa9"));
+    assert!(should_coalesce_pty(b"\r\n"));
+    assert!(should_coalesce_pty(b"\x1b[?2004l\r\r\n"));
+}

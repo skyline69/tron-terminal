@@ -865,6 +865,35 @@ fn osc_133_records_exit_codes_in_snapshot() {
 }
 
 #[test]
+fn snapshot_command_marks_include_running_and_scrolled_blocks() {
+    let mut t = term(20, 3, b"\x1b]133;A\x07$ ls\r\n\x1b]133;C\x07a\r\nb\r\nc\r\nd\r\n");
+    let mut snap = crate::Snapshot::default();
+    t.snapshot(&mut snap);
+    assert!(snap.exit_marks.is_empty());
+    assert_eq!(snap.command_marks.len(), 1);
+    assert!(snap.command_marks[0].prompt < snap.top_line);
+}
+
+#[test]
+fn snapshot_tracks_prompt_drawing_between_osc_133_a_and_b() {
+    let mut t = term(20, 3, b"\x1b]133;A\x07$ ");
+    let mut snap = crate::Snapshot::default();
+    t.snapshot(&mut snap);
+    assert_eq!(snap.prompt_line, Some(0));
+    assert!(snap.prompt_drawing);
+
+    Parser::new().advance(&mut t, b"\x1b]133;B\x07");
+    t.snapshot(&mut snap);
+    assert_eq!(snap.prompt_line, Some(0));
+    assert!(!snap.prompt_drawing);
+
+    Parser::new().advance(&mut t, b"\x1b]133;C\x07");
+    t.snapshot(&mut snap);
+    assert_eq!(snap.prompt_line, None);
+    assert!(!snap.prompt_drawing);
+}
+
+#[test]
 fn visible_links_finds_osc8_urls_and_files_in_order() {
     let t = term(
         80,

@@ -67,8 +67,12 @@ pub struct Theme {
     pub cursor_text: Option<[u8; 3]>,
     pub selection_background: [u8; 3],
     pub selection_foreground: Option<[u8; 3]>,
-    /// Opacity of the default background. Fixed at creation.
+    /// Opacity of the default background.
     pub opacity: f32,
+    /// Opacity of the default background while unfocused.
+    pub unfocused_opacity: f32,
+    /// Content dimming blended toward background while unfocused (0.0 to 0.8).
+    pub unfocused_dim: f32,
     /// Draw bold text in ANSI colors 0-7 with the bright variant.
     pub bold_is_bright: bool,
     /// Minimum WCAG contrast ratio between foreground and background (1.0 disables).
@@ -82,6 +86,8 @@ impl Default for Theme {
             selection_background: [0x1f, 0x4a, 0x6b],
             selection_foreground: None,
             opacity: 1.0,
+            unfocused_opacity: 1.0,
+            unfocused_dim: 0.0,
             bold_is_bright: false,
             minimum_contrast: 1.0,
         }
@@ -358,6 +364,12 @@ pub struct Renderer {
     /// Space above the top padding covered by window decorations, such as a
     /// transparent macOS title bar. The cells' padding includes it at the top only.
     top_inset: f32,
+    /// Configured physical padding without `top_inset` or grid centering offset.
+    base_padding: [f32; 2],
+    /// Split remainder pixels evenly across opposite edges around the cell grid.
+    center_grid: bool,
+    /// Temporary snap override after submit/reset keys.
+    cursor_snap_forced: bool,
     /// What the terminal was last drawn into a shader chain's input texture with,
     /// see [`TerminalKey`]. `None` when it was drawn to the surface.
     drawn_terminal: Option<TerminalKey>,
@@ -483,6 +495,26 @@ fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], _opacity: f32) -> wgpu::Compos
 /// the output. The window server has to blend non-opaque layers, so it is only
 /// used while the background is translucent.
 #[cfg(target_os = "macos")]
+fn centered_padding(
+    width: u32,
+    height: u32,
+    metrics: CellMetrics,
+    base_padding: [f32; 2],
+    top_inset: f32,
+    center: bool,
+) -> [f32; 2] {
+    if !center {
+        return [base_padding[0], base_padding[1] + top_inset];
+    }
+    let usable_w = (width as f32 - 2.0 * base_padding[0]).max(0.0);
+    let usable_h = (height as f32 - 2.0 * base_padding[1] - top_inset).max(0.0);
+    let cols = ((usable_w / metrics.width as f32) as usize).max(1);
+    let rows = ((usable_h / metrics.height as f32) as usize).max(1);
+    let extra_x = ((usable_w - cols as f32 * metrics.width as f32) * 0.5).max(0.0).floor();
+    let extra_y = ((usable_h - rows as f32 * metrics.height as f32) * 0.5).max(0.0).floor();
+    [base_padding[0] + extra_x, base_padding[1] + top_inset + extra_y]
+}
+
 fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], opacity: f32) -> wgpu::CompositeAlphaMode {
     if opacity < 1.0 && modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
         wgpu::CompositeAlphaMode::PostMultiplied
@@ -548,7 +580,7 @@ impl Renderer {
         config.format = format;
         config.view_formats.clear();
         config.present_mode = present_mode(&caps.present_modes, false);
-        config.alpha_mode = alpha_mode(&caps.alpha_modes, theme.opacity);
+        config.alpha_mode = alpha_mode(&caps.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         // While a window resizes, a frame of the old size stays at the top left
@@ -560,7 +592,8 @@ impl Renderer {
         });
         log::debug!("gpu init: surface configured after {:?}", started.elapsed());
 
-        let cells = CellPipeline::new(&device, format, metrics, padding, cache);
+        let effective = centered_padding(config.width, config.height, metrics, padding, 0.0, true);
+        let cells = CellPipeline::new(&device, format, metrics, effective, cache);
         log::debug!("gpu init: cell pipeline after {:?}", started.elapsed());
         let images = ImagePipeline::new(&device, format, cache);
         log::debug!("gpu init: image pipeline after {:?}", started.elapsed());
@@ -576,6 +609,9 @@ impl Renderer {
 
         Ok(Self {
             top_inset: 0.0,
+            base_padding: padding,
+            center_grid: true,
+            cursor_snap_forced: false,
             drawn_terminal: None,
             presented: None,
             srgb_output: format.is_srgb(),
@@ -676,6 +712,30 @@ impl Renderer {
         self.cells.set_cursor_hidden(hidden);
     }
 
+    pub fn set_cursor_alpha(&mut self, alpha: f32) {
+        self.cells.set_cursor_alpha(alpha);
+    }
+
+    pub fn set_cursor_style(&mut self, smooth_ms: u32, beam_width: f32, underline_height: f32) {
+        self.cells.set_cursor_style(smooth_ms, beam_width, underline_height);
+    }
+
+    pub fn set_cursor_snap_forced(&mut self, forced: bool) {
+        self.cursor_snap_forced = forced;
+    }
+
+    pub fn set_center_grid(&mut self, enabled: bool) {
+        if enabled != self.center_grid {
+            self.center_grid = enabled;
+            self.cells.set_padding(self.effective_padding(self.cells.metrics()));
+        }
+    }
+
+    /// Physical pixel origin of cell `(0, 0)` including `top_inset` and grid centering.
+    pub fn content_origin(&self) -> [f32; 2] {
+        self.cells.padding()
+    }
+
     pub fn set_link_highlight(&mut self, highlight: Option<LinkHighlight>) {
         self.cells.set_link_highlight(highlight);
     }
@@ -748,8 +808,24 @@ impl Renderer {
         self.cells.set_exit_marks(enabled);
     }
 
-    pub fn set_search_highlights(&mut self, highlights: Vec<tron_core::SelectionRange>) {
-        self.cells.set_search_highlights(highlights);
+    pub fn set_command_dividers(&mut self, enabled: bool) {
+        self.cells.set_command_dividers(enabled);
+    }
+
+    pub fn set_command_highlight(&mut self, enabled: bool) {
+        self.cells.set_command_highlight(enabled);
+    }
+
+    pub fn set_search_highlights(
+        &mut self,
+        highlights: Vec<tron_core::SelectionRange>,
+        current: Option<tron_core::SelectionRange>,
+    ) {
+        self.cells.set_search_highlights(highlights, current);
+    }
+
+    pub fn trigger_jump_pulse(&mut self, line: i64, cols: Option<(usize, usize)>) {
+        self.cells.trigger_jump_pulse(line, cols);
     }
 
     pub fn set_secure_input(&mut self, active: bool, card: Option<(usize, usize, usize, usize)>) {
@@ -785,7 +861,19 @@ impl Renderer {
         self.configure_surface();
         self.post.resize(&self.device, width, height);
         self.startup.resize(&self.device, width, height);
+        self.cells.set_padding(self.effective_padding(self.cells.metrics()));
         self.cells.invalidate();
+    }
+
+    fn effective_padding(&self, metrics: CellMetrics) -> [f32; 2] {
+        centered_padding(
+            self.config.width,
+            self.config.height,
+            metrics,
+            self.base_padding,
+            self.top_inset,
+            self.center_grid,
+        )
     }
 
     fn configure_surface(&mut self) {
@@ -800,18 +888,17 @@ impl Renderer {
     /// Grid size in cells that fits the surface.
     pub fn grid_size(&self) -> (usize, usize) {
         let m = self.cells.metrics();
-        let padding = self.cells.padding();
-        let usable_w = (self.config.width as f32 - 2.0 * padding[0]).max(0.0);
-        // The top padding includes the inset; the bottom padding does not.
-        let usable_h = (self.config.height as f32 - 2.0 * padding[1] + self.top_inset).max(0.0);
+        let usable_w = (self.config.width as f32 - 2.0 * self.base_padding[0]).max(0.0);
+        let usable_h = (self.config.height as f32 - 2.0 * self.base_padding[1] - self.top_inset).max(0.0);
         (((usable_w / m.width as f32) as usize).max(1), ((usable_h / m.height as f32) as usize).max(1))
     }
 
     /// Sets the padding around the grid, and the extra space at the top covered by
     /// window decorations. Both in physical pixels.
     pub fn set_padding(&mut self, padding: [f32; 2], top_inset: f32) {
+        self.base_padding = padding;
         self.top_inset = top_inset;
-        self.cells.set_padding([padding[0], padding[1] + top_inset]);
+        self.cells.set_padding(self.effective_padding(self.cells.metrics()));
     }
 
     /// Viewport cell under a pixel position, clamped to the grid.
@@ -837,7 +924,9 @@ impl Renderer {
 
     /// Call after the font size, font or scale factor changed.
     pub fn set_metrics(&mut self, metrics: CellMetrics, padding: [f32; 2]) {
-        self.cells.set_metrics(&self.device, metrics, [padding[0], padding[1] + self.top_inset]);
+        self.base_padding = padding;
+        let effective = self.effective_padding(metrics);
+        self.cells.set_metrics(&self.device, metrics, effective);
         self.resized_at = self.started.elapsed().as_secs_f32();
     }
 
@@ -863,7 +952,7 @@ impl Renderer {
 
     pub fn set_theme(&mut self, theme: Theme) {
         if theme != self.theme {
-            let alpha_mode = alpha_mode(&self.alpha_modes, theme.opacity);
+            let alpha_mode = alpha_mode(&self.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
             if alpha_mode != self.config.alpha_mode {
                 self.config.alpha_mode = alpha_mode;
                 self.configure_surface();
@@ -957,7 +1046,10 @@ impl Renderer {
     /// a cursor shader until it drew its final image after the cursor moved, or
     /// glyphs fading in.
     pub fn has_smooth_animation(&self) -> bool {
-        self.startup.is_animated() || (self.post.uses_cursor_motion() && !self.cursor_settled) || self.cells.is_fading()
+        self.startup.is_animated()
+            || (self.post.uses_cursor_motion() && !self.cursor_settled)
+            || self.cells.is_fading()
+            || self.cells.is_animating()
     }
 
     /// Builds the frame from a terminal snapshot.
@@ -966,6 +1058,8 @@ impl Renderer {
         self.focused = focused;
         self.background = snapshot.palette.background;
         self.cells.set_clock(self.clock_ms());
+        let resized = self.started.elapsed().as_secs_f32() - self.resized_at < 0.3;
+        self.cells.set_cursor_snap(resized || self.cursor_snap_forced);
         self.cells.prepare(
             &self.device,
             &self.queue,
@@ -998,7 +1092,7 @@ impl Renderer {
         self.images.upload_instances(&self.device, &self.queue, viewport);
 
         let background = cells::to_rgba(self.background, self.srgb_output);
-        let alpha = self.theme.opacity.clamp(0.0, 1.0);
+        let alpha = if self.focused { self.theme.opacity } else { self.theme.unfocused_opacity }.clamp(0.0, 1.0);
         let clear = wgpu::Color {
             r: f64::from(background[0] * alpha),
             g: f64::from(background[1] * alpha),
@@ -1207,5 +1301,28 @@ impl Renderer {
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&rgba).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centered_padding_splits_remainder_evenly() {
+        let metrics = CellMetrics {
+            width: 10,
+            height: 20,
+            baseline: 16,
+            underline_position: 18,
+            underline_thickness: 1,
+            strikeout_position: 10,
+        };
+        // Usable width 109 fits 10 cols (100px) -> 9px remainder -> +4px on each side.
+        // Usable height 95 (after 30px top_inset + 20px padding) fits 4 rows (80px) -> 15px remainder -> +7px.
+        assert_eq!(centered_padding(129, 145, metrics, [10.0, 10.0], 30.0, true), [14.0, 47.0]);
+        assert_eq!(centered_padding(129, 145, metrics, [10.0, 10.0], 30.0, false), [10.0, 40.0]);
+        // Never goes below base padding when the surface is smaller than one cell.
+        assert_eq!(centered_padding(5, 5, metrics, [10.0, 10.0], 20.0, true), [10.0, 30.0]);
     }
 }

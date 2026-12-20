@@ -17,6 +17,9 @@
 # Theme from themes/<name>.toml, or a built-in one: tron, tron-light,
 # catppuccin-mocha, dracula, gruvbox-dark, nord, one-dark, rose-pine,
 # solarized-dark, tokyo-night.
+# Follow OS appearance changes automatically (each falls back to `theme`).
+# theme_light = "tron-light"
+# theme_dark = "tron"
 # theme = "tron-light"
 
 [font]
@@ -41,15 +44,28 @@ hinting = "auto"
 thicken = 0.0
 # Reorder rows with right-to-left text (Arabic, Hebrew) for display.
 bidi = true
+# Multipliers on the font's natural cell width (0.5 to 2.0) and line height (0.5 to 3.0).
+adjust_cell_width = 1.0
+adjust_cell_height = 1.0
 
 [window]
 title = "tron"
 padding_x = 10
 padding_y = 8
+# Split leftover pixels evenly across opposite edges around the cell grid.
+center_grid = true
 # Background opacity from 0.0 to 1.0.
 opacity = 1.0
-# Blur what is behind a translucent window (KDE Plasma).
+# Background opacity while the window is unfocused (0.0 to 1.0).
+unfocused_opacity = 1.0
+# Dim content slightly while unfocused (0.0 to 0.8), blended toward background.
+unfocused_dim = 0.0
+# Blur what is behind a translucent window on macOS (NSVisualEffectView) and
+# supporting Wayland compositors (KDE Plasma).
 blur = false
+# macOS blur material when blur = true: fullscreen-ui, hud-window, menu, popover,
+# sidebar, selection, titlebar, header-view, tooltip or under-window-background.
+blur_material = "fullscreen-ui"
 decorations = true
 # Wait for the display's refresh when presenting a frame. Off, tron paces frames
 # itself and input never waits on the display; on, the frame rate is capped to
@@ -78,6 +94,14 @@ shape = "block"
 # app: blink when the application asks for it. always or never override it.
 blinking = "app"
 blink_interval_ms = 530
+# Glide the cursor smoothly between cells.
+smooth = true
+smooth_ms = 70
+# Fade the cursor smoothly while blinking instead of snapping on and off.
+fade_blink = true
+# Optional stroke overrides in logical pixels. Unset uses font metrics.
+# beam_width = 2
+# underline_height = 2
 
 # Overrides applied on top of the theme.
 [colors]
@@ -109,6 +133,10 @@ smooth_ms = 80
 fade_edges = true
 # Draw a colored tick in the left margin for OSC 133 command exit codes.
 exit_marks = true
+# Draw a faint horizontal divider above each OSC 133 prompt line after command output.
+command_dividers = false
+# Tint the OSC 133 command block containing the active selection.
+command_highlight = true
 
 [shell]
 # program = "/usr/bin/fish"

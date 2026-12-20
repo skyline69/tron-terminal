@@ -533,17 +533,25 @@ impl Terminal {
         snapshot.extended.extend_from_slice(&self.extended.entries()[known..]);
         snapshot.selection = selection;
         snapshot.exit_marks.clear();
+        snapshot.command_marks.clear();
+        snapshot.prompt_line = if self.active == PRIMARY { self.prompt_line } else { None };
+        snapshot.prompt_drawing = self.active == PRIMARY && self.prompt_line.is_some() && self.prompt_end.is_none();
         if self.active == PRIMARY {
             let first = snapshot.top_line - 1;
             let last = snapshot.top_line + rows as i64 - 1;
+            let cursor_line = grid.screen_line(self.cursor.row);
             for mark in self.marks.iter().rev() {
-                if mark.prompt < first {
+                let block_end = mark.output_end.unwrap_or(cursor_line);
+                if block_end < first && mark.prompt < first {
                     break;
                 }
-                if mark.prompt <= last
-                    && let Some(code) = mark.exit_code
-                {
-                    snapshot.exit_marks.push((mark.prompt, code));
+                if mark.prompt <= last {
+                    snapshot.command_marks.push(*mark);
+                    if mark.prompt >= first
+                        && let Some(code) = mark.exit_code
+                    {
+                        snapshot.exit_marks.push((mark.prompt, code));
+                    }
                 }
             }
         }
@@ -864,6 +872,11 @@ impl Terminal {
     /// Prompts and command output marked by the shell, oldest first.
     pub fn command_marks(&self) -> impl DoubleEndedIterator<Item = &CommandMark> {
         self.marks.iter()
+    }
+
+    /// Absolute line number of the top viewport row.
+    pub fn top_line(&self) -> i64 {
+        self.grids[self.active].viewport_line(0)
     }
 
     /// Scrolls the viewport so the previous or next prompt is at the top.

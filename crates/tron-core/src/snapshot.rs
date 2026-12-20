@@ -11,7 +11,7 @@ use crate::graphics::{Image, Placement};
 use crate::grid::Row;
 use crate::palette::Palette;
 use crate::selection::SelectionRange;
-use crate::term::{CursorState, Modes};
+use crate::term::{CommandMark, CursorState, Modes};
 
 #[derive(Default)]
 pub struct Snapshot {
@@ -42,6 +42,12 @@ pub struct Snapshot {
     pub selection: Option<SelectionRange>,
     /// Completed OSC 133 command exit marks visible in the viewport: `(prompt_line, exit_code)`.
     pub exit_marks: Vec<(i64, i32)>,
+    /// OSC 133 command marks overlapping the viewport (including running or unexited prompts).
+    pub command_marks: Vec<CommandMark>,
+    /// Active prompt start line (`OSC 133;A` until `C`/`D`), if the shell is at a prompt.
+    pub prompt_line: Option<i64>,
+    /// True while the shell is drawing its prompt (between `OSC 133;A` and `OSC 133;B`).
+    pub prompt_drawing: bool,
     pub graphics_generation: u64,
     pub placements: Vec<Placement>,
     pub images: HashMap<u32, Image>,
