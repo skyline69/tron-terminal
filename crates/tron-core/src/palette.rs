@@ -114,18 +114,33 @@ pub fn parse_color_spec(spec: &[u8]) -> Option<[u8; 3]> {
         ]);
     }
     if let Some(hex) = spec.strip_prefix('#') {
-        if hex.is_empty() || hex.len() % 3 != 0 || hex.len() > 12 {
-            return None;
-        }
-        let digits = hex.len() / 3;
-        let mut out = [0u8; 3];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let value = u32::from_str_radix(&hex[i * digits..(i + 1) * digits], 16).ok()?;
-            *slot = if digits == 1 { (value * 17) as u8 } else { (value >> (4 * digits - 8)) as u8 };
-        }
-        return Some(out);
+        return parse_hex_color(hex.as_bytes());
     }
     parse_x11_name(spec)
+}
+
+/// Parses `#rgb`, `#rrggbb`, `#rrrgggbbb`, `#rrrrggggbbbb` (without leading `#`).
+/// Operates directly on raw bytes so non-ASCII input can never panic on UTF-8 char boundaries.
+fn parse_hex_color(hex: &[u8]) -> Option<[u8; 3]> {
+    if hex.is_empty() || !hex.len().is_multiple_of(3) || hex.len() > 12 {
+        return None;
+    }
+    let digits = hex.len() / 3;
+    let mut out = [0u8; 3];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut value = 0u32;
+        for &b in &hex[i * digits..(i + 1) * digits] {
+            let nibble = match b {
+                b'0'..=b'9' => u32::from(b - b'0'),
+                b'a'..=b'f' => u32::from(b - b'a' + 10),
+                b'A'..=b'F' => u32::from(b - b'A' + 10),
+                _ => return None,
+            };
+            value = (value << 4) | nibble;
+        }
+        *slot = if digits == 1 { (value * 17) as u8 } else { (value >> (4 * digits - 8)) as u8 };
+    }
+    Some(out)
 }
 
 fn parse_unit_float(s: &str) -> Option<f32> {
@@ -336,7 +351,24 @@ mod tests {
         assert_eq!(parse_color_spec(b"cmy:0/1/1"), Some([255, 0, 0]));
         assert_eq!(parse_color_spec(b"cmyk:0/1/1/0.5"), Some([128, 0, 0]));
         assert_eq!(parse_color_spec(b"notacolor"), None);
+        // Non-ASCII UTF-8 after `#` with byte length divisible by 3 must not panic on char boundary slice.
+        assert_eq!(parse_color_spec("#éa".as_bytes()), None);
         assert_eq!(format_color_spec([255, 0, 128]), "rgb:ffff/0000/8080");
         assert!(X11_COLORS.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `parse_hex_color` never panics or overflows on ANY arbitrary 0..=12 byte input.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn parse_hex_color_never_panics() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 12);
+        let _ = parse_hex_color(&buf[..len]);
     }
 }

@@ -21,3 +21,6 @@ miniz_oxide.workspace = true
 gif.workspace = true
 zune-jpeg.workspace = true
 rustix.workspace = true
+
+[dev-dependencies]
+proptest = "1"

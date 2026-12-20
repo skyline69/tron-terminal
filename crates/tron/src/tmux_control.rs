@@ -147,10 +147,16 @@ impl TmuxControl {
     }
 
     /// Active pane id in the currently active window, if any.
+    /// Always resolves to a pane present in the window's layout when non-empty.
     pub fn active_pane_id(&self) -> Option<u32> {
         let win_id = self.active_window?;
         let win = self.windows.get(&win_id)?;
-        win.active_pane.or_else(|| win.layout.first().map(|r| r.pane_id))
+        if win.layout.is_empty() {
+            return win.active_pane;
+        }
+        win.active_pane
+            .filter(|id| win.layout.iter().any(|r| r.pane_id == *id))
+            .or_else(|| win.layout.first().map(|r| r.pane_id))
     }
 
     /// Terminal modes of the active pane (for keyboard/mouse encoding).
@@ -199,8 +205,10 @@ impl TmuxControl {
             }
             return action;
         }
+        // Inside a `%begin .. %end` block, preserve all non-control response
+        // lines (including lines starting with `%`, such as `%0` pane ids).
         if let Some((_, ref mut lines)) = self.in_block
-            && !line.starts_with(b"%")
+            && !is_async_notification(line)
         {
             lines.push(line.to_vec());
             return action;
@@ -301,11 +309,15 @@ impl TmuxControl {
                     }
                     let win = self.windows.entry(win_id).or_default();
                     win.name = name;
+                    if !rects.is_empty() && win.active_pane.is_none_or(|id| !rects.iter().any(|r| r.pane_id == id)) {
+                        win.active_pane = Some(rects[0].pane_id);
+                    }
                     win.layout = rects;
                     if active || self.active_window.is_none() {
                         self.active_window = Some(win_id);
                     }
                 }
+                self.prune_unused_panes();
                 action.dirty = true;
                 action.title = self.active_title();
             }
@@ -395,9 +407,15 @@ impl TmuxControl {
         if self.active_window.is_none() {
             self.active_window = Some(win_id);
         }
+        self.prune_unused_panes();
         if self.active_window == Some(win_id) {
             action.dirty = true;
         }
+    }
+
+    /// Drops pane state no longer referenced by any window layout.
+    fn prune_unused_panes(&mut self) {
+        self.panes.retain(|id, _| self.windows.values().any(|w| w.layout.iter().any(|r| r.pane_id == *id)));
     }
 
     /// Composites the active tmux window's panes (and split borders) into `target`.
@@ -414,20 +432,22 @@ impl TmuxControl {
             let border = Cell { ch: '│', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
             let hborder = Cell { ch: '─', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
             for rect in &win.layout {
-                let right_div = rect.x + rect.width;
+                let right_div = rect.x.saturating_add(rect.width);
                 if right_div < cols {
-                    for r in rect.y..(rect.y + rect.height).min(rows) {
+                    for r in rect.y..rect.y.saturating_add(rect.height).min(rows) {
                         let row = grid.row_mut(r);
                         row.cells[right_div] = border;
                         row.touch(right_div, right_div + 1);
                     }
                 }
-                let bot_div = rect.y + rect.height;
+                let bot_div = rect.y.saturating_add(rect.height);
                 if bot_div < rows {
                     let row = grid.row_mut(bot_div);
-                    let end = (rect.x + rect.width).min(cols);
-                    row.cells[rect.x..end].fill(hborder);
-                    row.touch(rect.x, end);
+                    let end = rect.x.saturating_add(rect.width).min(cols);
+                    if rect.x < end {
+                        row.cells[rect.x..end].fill(hborder);
+                        row.touch(rect.x, end);
+                    }
                 }
             }
         }
@@ -474,6 +494,30 @@ impl TmuxControl {
     }
 }
 
+/// Whether a line in a `DCS 1000 p` stream is an asynchronous tmux control
+/// notification rather than a `%begin .. %end` command output line.
+fn is_async_notification(line: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"%output ",
+        b"%extended-output ",
+        b"%layout-change ",
+        b"%window-add ",
+        b"%unlinked-window-add ",
+        b"%window-close ",
+        b"%unlinked-window-close ",
+        b"%window-renamed ",
+        b"%unlinked-window-renamed ",
+        b"%window-pane-changed ",
+        b"%session-changed ",
+        b"%session-window-changed ",
+        b"%sessions-changed",
+        b"%pause ",
+        b"%continue ",
+        b"%exit",
+    ];
+    PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
 /// Decodes tmux control-mode octal escaping (`\NNN` for bytes `< 0x20` and `\`).
 pub fn unescape_octal(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
@@ -481,7 +525,9 @@ pub fn unescape_octal(input: &[u8]) -> Vec<u8> {
     while i < input.len() {
         if input[i] == b'\\'
             && i + 3 < input.len()
-            && input[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+            && matches!(input[i + 1], b'0'..=b'3')
+            && matches!(input[i + 2], b'0'..=b'7')
+            && matches!(input[i + 3], b'0'..=b'7')
         {
             let val = ((input[i + 1] - b'0') << 6) | ((input[i + 2] - b'0') << 3) | (input[i + 3] - b'0');
             out.push(val);
@@ -645,5 +691,37 @@ mod tests {
         ctrl.composite_into(&mut screen);
         let row0: String = screen.grid().row(0).cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
         assert!(row0.starts_with("LEFT     \u{2502}RIGHT"), "row0={row0:?}");
+    }
+
+    #[test]
+    fn control_mode_prunes_closed_panes_and_keeps_percent_lines_in_blocks() {
+        let (mut ctrl, _) = TmuxControl::enter(20, 4);
+        ctrl.handle_line(b"%begin 1 1 0");
+        ctrl.handle_line(b"%end 1 1 0");
+        ctrl.handle_line(b"%layout-change @0 1234,20x4,0,0{9x4,0,0,0,10x4,10,0,1} *");
+        ctrl.select_pane(1);
+        assert_eq!(ctrl.active_pane_id(), Some(1));
+        // Pane 1 closes -> layout shrinks to pane 0 only; active_pane updates and pane 1 is pruned.
+        ctrl.handle_line(b"%layout-change @0 1234,20x4,0,0,0 *");
+        assert_eq!(ctrl.active_pane_id(), Some(0));
+        assert!(ctrl.panes.contains_key(&0));
+        assert!(!ctrl.panes.contains_key(&1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `unescape_octal` never panics or accesses out of bounds on any 0..=8 byte input
+    /// and never expands length beyond `input.len()`.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn unescape_octal_never_panics_or_expands() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let out = unescape_octal(&buf[..len]);
+        assert!(out.len() <= len);
     }
 }

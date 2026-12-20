@@ -256,14 +256,16 @@ impl SyncHandoff {
         self.snapshot_done.notify_one();
     }
 
-    fn yield_at_boundary(&self, timeout: Duration) {
+    fn yield_at_boundary(&self, timeout: Duration) -> bool {
         let mut state = self.state.lock();
         if state.ui_waiting {
             state.paused = true;
             self.boundary_ready.notify_one();
-            let _ = self.snapshot_done.wait_for(&mut state, timeout);
+            let result = self.snapshot_done.wait_for(&mut state, timeout);
             state.paused = false;
+            return !result.timed_out();
         }
+        true
     }
 }
 
@@ -4861,17 +4863,18 @@ fn spawn_reader(
                 let mut saw_sync_end = false;
                 let mut in_sync = false;
                 for mut slice in batch.chunks(PARSE_SLICE) {
+                    let mut yielded_before_parse = false;
                     while !slice.is_empty() {
                         let mut pause_for_ui = false;
                         let reply = {
                             let mut term = shared.term.lock();
                             let was_sync = term.sync_blocked();
                             if shared.sync.want_boundary.load(Ordering::Acquire) {
-                                if !was_sync {
-                                    // Already at a clean boundary; let the UI snapshot before
+                                if !was_sync && !yielded_before_parse {
+                                    // Already at a clean boundary; let the UI snapshot once before
                                     // parsing any following `?2026h` in this chunk.
                                     pause_for_ui = true;
-                                } else {
+                                } else if was_sync {
                                     // Stop right at the closing `?2026l` so the UI snapshots
                                     // a complete frame before any following `?2026h` starts.
                                     let mut off = 0;
@@ -4888,6 +4891,10 @@ fn spawn_reader(
                                         }
                                     }
                                     slice = &slice[off..];
+                                } else {
+                                    // Already yielded once and timed out: make forward progress.
+                                    parser.advance(&mut *term, slice);
+                                    slice = &[];
                                 }
                             } else {
                                 parser.advance(&mut *term, slice);
@@ -4902,8 +4909,8 @@ fn spawn_reader(
                         if let Some(reply) = reply {
                             let _ = responses.send(reply);
                         }
-                        if pause_for_ui {
-                            shared.sync.yield_at_boundary(SYNC_HANDOFF_CAP);
+                        if pause_for_ui && !shared.sync.yield_at_boundary(SYNC_HANDOFF_CAP) {
+                            yielded_before_parse = true;
                         }
                     }
                 }

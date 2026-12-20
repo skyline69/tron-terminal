@@ -1719,11 +1719,6 @@ impl Terminal {
 
     // ----- writing ------------------------------------------------------------
 
-    /// Clears the other half of wide characters cut by writing `width` cells at `col`.
-    fn clear_wide_overlap(&mut self, row: usize, col: usize, width: usize) {
-        repair_wide(self.grids[self.active].row_mut(row), col, width);
-    }
-
     fn translate(&mut self, c: char) -> char {
         let slot = self.single_shift.take().unwrap_or(self.active_charset);
         match self.charsets[slot] {
@@ -1949,9 +1944,14 @@ impl Terminal {
             if autowrap {
                 let (row, col) = (self.cursor.row, self.cursor.col);
                 let blank = self.blank();
+                let in_h_margin = self.has_h_margins() && col == self.scroll_right;
                 let grid = &mut self.grids[self.active];
                 grid.erase(row, col..cols, blank);
-                grid.row_mut(row).cells[cols - 1].flags.insert(Flags::WIDE_SPACER);
+                if cols == grid.cols() && !in_h_margin {
+                    let line = grid.row_mut(row);
+                    line.touch(cols - 1, cols);
+                    line.cells[cols - 1].flags.insert(Flags::WIDE_SPACER);
+                }
                 self.wrap();
             } else {
                 self.cursor.col = cols - 2;
@@ -2139,7 +2139,6 @@ impl Terminal {
         };
         self.erase_images(row..row + 1, col..right + 1);
         let blank = self.blank();
-        self.clear_wide_overlap(row, col, 1);
         self.grids[self.active].row_mut(row).insert_cells_in(col, right, n, blank);
         self.cursor.pending_wrap = false;
     }
@@ -2153,7 +2152,6 @@ impl Terminal {
         };
         let blank = self.blank();
         self.erase_images(row..row + 1, col..right + 1);
-        self.clear_wide_overlap(row, col, (col + n).min(right + 1) - col);
         self.grids[self.active].row_mut(row).delete_cells_in(col, right, n, blank);
         self.cursor.pending_wrap = false;
     }
@@ -2345,6 +2343,11 @@ impl Terminal {
             {
                 *last = Cell::BLANK;
             }
+            if cells.last().is_some_and(|c| c.flags.contains(Flags::WIDE_SPACER))
+                && (cells.len() < 2 || !cells[cells.len() - 2].flags.contains(Flags::WIDE))
+            {
+                *cells.last_mut().expect("non-empty") = Cell::BLANK;
+            }
             let line = grid.row_mut(dst_top + dy);
             repair_wide(line, dst_left, width);
             line.touch(dst_left, dst_left + width);
@@ -2363,6 +2366,7 @@ impl Terminal {
             let start = if rect_mode || r == top { left } else { 0 };
             let end = if rect_mode || r == bottom { right } else { cols - 1 };
             let line = grid.row_mut(r);
+            line.mark_occupied(end + 1);
             for cell in &mut line.cells[start..=end] {
                 for &attr in &attrs {
                     if reverse {

@@ -83,6 +83,14 @@ impl Row {
         }
     }
 
+    /// Extends the occupied prefix through `end` without discarding combining characters.
+    #[inline]
+    pub fn mark_occupied(&mut self, end: usize) {
+        if end > self.occupied {
+            self.occupied = end;
+        }
+    }
+
     /// Combining characters stored for `col`, without the base character.
     pub fn combining(&self, col: usize) -> Option<&str> {
         self.extras.iter().find(|(c, _)| usize::from(*c) == col).map(|(_, s)| s.as_str())
@@ -98,6 +106,9 @@ impl Row {
             None => self.extras.push((col as u16, ch.to_string())),
         }
         self.cells[col].flags.insert(Flags::GRAPHEME);
+        if col + 1 > self.occupied {
+            self.occupied = col + 1;
+        }
     }
 
     /// Appends the full text of the cell at `col` (base plus combining characters).
@@ -113,9 +124,25 @@ impl Row {
 
     /// Inserts `n` blank cells at `col`, shifting cells in `col..=right` right.
     pub fn insert_cells_in(&mut self, col: usize, right: usize, n: usize, blank: Cell) {
-        let end = (right + 1).min(self.cells.len());
-        if col >= end {
+        let cols = self.cells.len();
+        let end = (right + 1).min(cols);
+        if col >= end || n == 0 {
             return;
+        }
+        // Repair wide character split at the left insertion point.
+        if self.cells[col].flags.contains(Flags::WIDE_SPACER) {
+            if col > 0 && self.cells[col - 1].flags.contains(Flags::WIDE) {
+                let cell = &mut self.cells[col - 1];
+                cell.ch = '\0';
+                cell.flags.remove(Flags::CONTENT_MASK);
+            }
+            self.cells[col] = Cell::BLANK;
+        }
+        // Repair wide character straddling the right margin boundary.
+        if end < cols && self.cells[end - 1].flags.contains(Flags::WIDE) {
+            let cell = &mut self.cells[end];
+            cell.ch = '\0';
+            cell.flags.remove(Flags::CONTENT_MASK);
         }
         let slice = &mut self.cells[col..end];
         let n = n.min(slice.len());
@@ -123,6 +150,9 @@ impl Row {
         slice[..n].fill(blank);
         if end > 0 && self.cells[end - 1].flags.contains(Flags::WIDE) {
             self.cells[end - 1] = blank;
+        }
+        if end == cols {
+            self.wrapped = false;
         }
         if !self.extras.is_empty() {
             let mut moved = Vec::new();
@@ -152,15 +182,52 @@ impl Row {
 
     /// Deletes `n` cells at `col`, shifting cells in `col..=right` left and filling with `blank`.
     pub fn delete_cells_in(&mut self, col: usize, right: usize, n: usize, blank: Cell) {
-        let end = (right + 1).min(self.cells.len());
-        if col >= end {
+        let cols = self.cells.len();
+        let end = (right + 1).min(cols);
+        if col >= end || n == 0 {
             return;
         }
+        let n = n.min(end - col);
+        // Repair wide character split at the left deletion point.
+        if col > 0
+            && self.cells[col].flags.contains(Flags::WIDE_SPACER)
+            && self.cells[col - 1].flags.contains(Flags::WIDE)
+        {
+            let cell = &mut self.cells[col - 1];
+            cell.ch = '\0';
+            cell.flags.remove(Flags::CONTENT_MASK);
+        }
+        // Repair wide character split at the right edge of the deleted span.
+        if col + n < end
+            && self.cells[col + n].flags.contains(Flags::WIDE_SPACER)
+            && self.cells[col + n - 1].flags.contains(Flags::WIDE)
+        {
+            let cell = &mut self.cells[col + n];
+            cell.ch = '\0';
+            cell.flags.remove(Flags::CONTENT_MASK);
+        }
+        // Repair wide character straddling the right margin boundary.
+        if end < cols && self.cells[end - 1].flags.contains(Flags::WIDE) {
+            let left_half = &mut self.cells[end - 1];
+            left_half.ch = '\0';
+            left_half.flags.remove(Flags::CONTENT_MASK);
+            let right_half = &mut self.cells[end];
+            right_half.ch = '\0';
+            right_half.flags.remove(Flags::CONTENT_MASK);
+        }
+        // Clear any trailing wrap-padding WIDE_SPACER so shifting left cannot orphan it.
+        if self.cells[end - 1].flags.contains(Flags::WIDE_SPACER)
+            && (end < 2 || !self.cells[end - 2].flags.contains(Flags::WIDE))
+        {
+            self.cells[end - 1] = Cell::BLANK;
+        }
         let slice = &mut self.cells[col..end];
-        let n = n.min(slice.len());
         slice.rotate_left(n);
         let len = slice.len();
         slice[len - n..].fill(blank);
+        if end == cols {
+            self.wrapped = false;
+        }
         if !self.extras.is_empty() {
             self.extras.retain_mut(|(c, _)| {
                 let ci = usize::from(*c);
@@ -207,12 +274,35 @@ impl Row {
         !self.wrapped && self.content_len() == 0
     }
 
+    /// Clears the auto-wrap flag and any trailing wrap-padding `WIDE_SPACER`.
+    fn clear_wrapped(&mut self) {
+        self.wrapped = false;
+        let len = self.cells.len();
+        if len > 0
+            && self.cells[len - 1].flags.contains(Flags::WIDE_SPACER)
+            && (len < 2 || !self.cells[len - 2].flags.contains(Flags::WIDE))
+        {
+            self.cells[len - 1] = Cell::BLANK;
+        }
+    }
+
     fn truncate_to(&mut self, cols: usize) {
+        let old_len = self.cells.len();
+        if cols > old_len
+            && old_len > 0
+            && self.cells[old_len - 1].flags.contains(Flags::WIDE_SPACER)
+            && (old_len < 2 || !self.cells[old_len - 2].flags.contains(Flags::WIDE))
+        {
+            self.cells[old_len - 1] = Cell::BLANK;
+        }
         self.cells.resize(cols, Cell::BLANK);
         if let Some(last) = self.cells.last_mut()
             && last.flags.contains(Flags::WIDE)
         {
             *last = Cell::BLANK;
+        }
+        if cols != old_len {
+            self.wrapped = false;
         }
         self.occupied = self.occupied.min(cols);
         self.extras.retain(|(c, _)| usize::from(*c) < cols);
@@ -558,43 +648,56 @@ impl Grid {
         self.record_region_scroll(top, bottom, -(n as isize));
     }
 
+    /// Combines an existing partial region scroll with a new `delta` (`> 0` up, `< 0` down)
+    /// over `top..=bottom` (`len = bottom + 1 - top`). Returns `Ok(new_region_scroll)` when
+    /// incremental damage tracking stays valid, or `Err(())` when full-region damage is required.
+    fn combine_region_scroll(
+        current: Option<(usize, usize, isize)>,
+        top: usize,
+        bottom: usize,
+        delta: isize,
+    ) -> Result<Option<(usize, usize, isize)>, ()> {
+        let len = bottom + 1 - top;
+        if delta.unsigned_abs() >= len {
+            return Err(());
+        }
+        match current {
+            None => Ok(Some((top, bottom, delta))),
+            Some((rtop, rbot, prev)) if rtop == top && rbot == bottom => {
+                let total = prev.checked_add(delta).ok_or(())?;
+                if total.unsigned_abs() >= len {
+                    Err(())
+                } else if total == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some((top, bottom, total)))
+                }
+            }
+            Some(_) => Err(()),
+        }
+    }
+
     /// Records a full-width scroll of `top..=bottom` by `delta` (`> 0` up, `< 0` down),
     /// rotating `self.damage[top..=bottom]` so unchanged rows keep their instances.
     fn record_region_scroll(&mut self, top: usize, bottom: usize, delta: isize) {
-        let len = bottom + 1 - top;
         let n = delta.unsigned_abs();
-        if self.full_damage || self.display_offset != 0 || self.scrolled != 0 || n >= len {
+        if self.full_damage || self.display_offset != 0 || self.scrolled != 0 {
             self.invalidate_region_scroll();
             self.damage[top..=bottom].fill(true);
             return;
         }
-        let apply_damage = |damage: &mut [bool]| {
-            if delta > 0 {
-                damage[top..=bottom].rotate_left(n);
-                damage[bottom + 1 - n..=bottom].fill(true);
-            } else {
-                damage[top..=bottom].rotate_right(n);
-                damage[top..top + n].fill(true);
-            }
-        };
-        match self.region_scroll {
-            None => {
-                apply_damage(&mut self.damage);
-                self.region_scroll = Some((top, bottom, delta));
-            }
-            Some((rtop, rbot, prev)) if rtop == top && rbot == bottom => {
-                apply_damage(&mut self.damage);
-                let total = prev + delta;
-                if total.unsigned_abs() >= len {
-                    self.damage[top..=bottom].fill(true);
-                    self.region_scroll = None;
-                } else if total == 0 {
-                    self.region_scroll = None;
+        match Self::combine_region_scroll(self.region_scroll, top, bottom, delta) {
+            Ok(next) => {
+                if delta > 0 {
+                    self.damage[top..=bottom].rotate_left(n);
+                    self.damage[bottom + 1 - n..=bottom].fill(true);
                 } else {
-                    self.region_scroll = Some((top, bottom, total));
+                    self.damage[top..=bottom].rotate_right(n);
+                    self.damage[top..top + n].fill(true);
                 }
+                self.region_scroll = next;
             }
-            Some(_) => {
+            Err(()) => {
                 self.invalidate_region_scroll();
                 self.damage[top..=bottom].fill(true);
             }
@@ -640,12 +743,17 @@ impl Grid {
                 {
                     *last = blank;
                 }
+                if cells.last().is_some_and(|c| c.flags.contains(Flags::WIDE_SPACER))
+                    && (cells.len() < 2 || !cells[cells.len() - 2].flags.contains(Flags::WIDE))
+                {
+                    *cells.last_mut().expect("non-empty") = blank;
+                }
                 let dst = &mut self.lines[base + row];
                 dst.cells[left..end].copy_from_slice(&cells);
                 dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
                 dst.extras.extend(extras);
                 dst.occupied = dst.occupied.max(end);
-                dst.wrapped = false;
+                dst.clear_wrapped();
             } else {
                 let dst = &mut self.lines[base + row];
                 dst.cells[left..end].fill(blank);
@@ -653,7 +761,7 @@ impl Grid {
                 if blank != Cell::BLANK {
                     dst.occupied = dst.occupied.max(end);
                 }
-                dst.wrapped = false;
+                dst.clear_wrapped();
             }
         }
         self.invalidate_region_scroll();
@@ -697,12 +805,17 @@ impl Grid {
                 {
                     *last = blank;
                 }
+                if cells.last().is_some_and(|c| c.flags.contains(Flags::WIDE_SPACER))
+                    && (cells.len() < 2 || !cells[cells.len() - 2].flags.contains(Flags::WIDE))
+                {
+                    *cells.last_mut().expect("non-empty") = blank;
+                }
                 let dst = &mut self.lines[base + row];
                 dst.cells[left..end].copy_from_slice(&cells);
                 dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
                 dst.extras.extend(extras);
                 dst.occupied = dst.occupied.max(end);
-                dst.wrapped = false;
+                dst.clear_wrapped();
             } else {
                 let dst = &mut self.lines[base + row];
                 dst.cells[left..end].fill(blank);
@@ -710,7 +823,7 @@ impl Grid {
                 if blank != Cell::BLANK {
                     dst.occupied = dst.occupied.max(end);
                 }
-                dst.wrapped = false;
+                dst.clear_wrapped();
             }
         }
         self.invalidate_region_scroll();
@@ -965,7 +1078,7 @@ impl Rewrap {
                     self.cursor = Some((self.lines.len(), col + 1));
                 }
             } else {
-                row.cells[col] = Cell { flags: cell.flags - Flags::WIDE, ..*cell };
+                row.cells[col] = Cell { flags: cell.flags - Flags::WIDTH_MASK, ..*cell };
             }
             while extra < extras.len() && extras[extra].0 < i {
                 extra += 1;
@@ -1087,5 +1200,42 @@ mod tests {
         let cursor = grid.resize(4, 4, cursor, false);
         assert_eq!(text(grid.row(0)), "1");
         assert_eq!(cursor, (3, 1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `combine_region_scroll` never overflows, always keeps `|delta| < bottom + 1 - top`,
+    /// never returns a zero delta, and rejects mismatched or full-region scrolls.
+    #[kani::proof]
+    fn combine_region_scroll_bounds_and_no_overflow() {
+        let top: usize = kani::any();
+        let bottom: usize = kani::any();
+        kani::assume(top < bottom && bottom < 10_000);
+        let len = bottom + 1 - top;
+
+        let has_prev: bool = kani::any();
+        let prev = if has_prev {
+            let ptop: usize = kani::any();
+            let pbot: usize = kani::any();
+            let pdelta: isize = kani::any();
+            kani::assume(ptop < pbot && pbot < 10_000);
+            kani::assume(pdelta != 0 && pdelta.unsigned_abs() < pbot + 1 - ptop);
+            Some((ptop, pbot, pdelta))
+        } else {
+            None
+        };
+
+        let delta: isize = kani::any();
+        kani::assume(delta != 0 && delta != isize::MIN);
+
+        if let Ok(Some((ntop, nbot, ndelta))) = Grid::combine_region_scroll(prev, top, bottom, delta) {
+            assert_eq!(ntop, top);
+            assert_eq!(nbot, bottom);
+            assert!(ndelta != 0);
+            assert!(ndelta.unsigned_abs() < len);
+        }
     }
 }

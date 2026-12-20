@@ -760,8 +760,9 @@ mod tests {
     #[test]
     fn block_scans_match_byte_scans() {
         let mut seed: u32 = 0x9e37_79b9;
+        let reps = if cfg!(miri) { 2 } else { 200 };
         for len in 0..80 {
-            for _ in 0..200 {
+            for _ in 0..reps {
                 let bytes: Vec<u8> = (0..len)
                     .map(|_| {
                         seed ^= seed << 13;
@@ -955,5 +956,64 @@ mod tests {
     #[test]
     fn can_aborts_sequence() {
         assert_eq!(parse(b"\x1b[12\x18x"), vec![Action::Exec(0x18), Action::Print("x".into())]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    struct Sink;
+    impl Perform for Sink {
+        fn print(&mut self, _c: char) {}
+        fn execute(&mut self, _byte: u8) {}
+        fn csi_dispatch(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: u8) {}
+        fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {}
+    }
+
+    /// Proves the VT parser state machine never panics or overflows on ANY
+    /// symbolic transition from ANY parser state (Ground, Escape, EscapeIntermediate,
+    /// CsiEntry, CsiParam, CsiIntermediate, CsiIgnore, OscString, DcsEntry, DcsParam,
+    /// DcsPassthrough, SosPmString, ApcString) for ALL 256 input bytes.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn parser_never_panics_on_arbitrary_bytes() {
+        let state_idx: u8 = kani::any();
+        kani::assume(state_idx < 13);
+        let state = match state_idx {
+            0 => State::Ground,
+            1 => State::Escape,
+            2 => State::EscapeIntermediate,
+            3 => State::CsiEntry,
+            4 => State::CsiParam,
+            5 => State::CsiIntermediate,
+            6 => State::CsiIgnore,
+            7 => State::OscString,
+            8 => State::DcsEntry,
+            9 => State::DcsParam,
+            10 => State::DcsPassthrough,
+            11 => State::SosPmString,
+            _ => State::ApcString,
+        };
+        let b: u8 = kani::any();
+        let mut parser = Parser::new();
+        parser.state = state;
+        let mut sink = Sink;
+        parser.byte(&mut sink, b);
+    }
+
+    /// Proves `Params::push` preserves length bounds without panicking.
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn params_push_stays_in_bounds() {
+        let mut params = Params::default();
+        let count: usize = kani::any();
+        kani::assume(count <= MAX_PARAMS + 3);
+        for _ in 0..count {
+            let val: u16 = kani::any();
+            let sub: bool = kani::any();
+            let _ = params.push(val, sub);
+        }
+        assert!(params.len() <= MAX_PARAMS);
     }
 }

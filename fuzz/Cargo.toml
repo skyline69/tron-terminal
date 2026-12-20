@@ -18,5 +18,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sixel"
+path = "fuzz_targets/sixel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graphics"
+path = "fuzz_targets/graphics.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

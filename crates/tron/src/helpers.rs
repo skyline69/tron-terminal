@@ -826,3 +826,32 @@ pub(crate) fn window_icon() -> Option<Icon> {
     rgba.truncate(info.buffer_size());
     RgbaIcon::new(rgba, info.width, info.height).ok().map(Icon::from)
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `dominant_scroll_axis` never emits both axes simultaneously for any finite input.
+    #[kani::proof]
+    fn dominant_scroll_axis_is_orthogonal() {
+        let dx: f32 = kani::any();
+        let dy: f32 = kani::any();
+        kani::assume(dx.is_finite() && dy.is_finite());
+        let (ox, oy) = dominant_scroll_axis(dx, dy);
+        assert!(ox == 0.0 || oy == 0.0);
+    }
+
+    /// Proves `accumulate_mouse_wheel` always caps burst count to `1..=MAX_MOUSE_WHEEL_BURST`.
+    #[kani::proof]
+    fn accumulate_mouse_wheel_is_bounded() {
+        let mut acc: f32 = kani::any();
+        let delta: f32 = kani::any();
+        let precise: bool = kani::any();
+        kani::assume(acc.is_finite() && acc.abs() < 1.0);
+        kani::assume(delta.is_finite() && delta.abs() <= 1000.0);
+        if let Some((dir, count)) = accumulate_mouse_wheel(&mut acc, delta, precise) {
+            assert!(dir == 1 || dir == -1);
+            assert!((1..=MAX_MOUSE_WHEEL_BURST).contains(&count));
+        }
+    }
+}

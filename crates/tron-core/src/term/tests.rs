@@ -292,7 +292,8 @@ fn fast_paths_match_character_by_character_printing() {
         "λ",
     ];
     let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
-    for round in 0..300 {
+    let rounds = if cfg!(miri) { 3 } else { 300 };
+    for round in 0..rounds {
         let cols = 3 + round % 9;
         let mut fast = Terminal::new(cols, 4, 50);
         let mut slow = Terminal::new(cols, 4, 50);
@@ -367,7 +368,8 @@ fn random_sequences_and_resizes_do_not_panic() {
         seed ^= seed << 17;
         seed
     };
-    for _ in 0..200 {
+    let rounds = if cfg!(miri) { 3 } else { 200 };
+    for _ in 0..rounds {
         let mut t = Terminal::new(10 + (next() % 30) as usize, 3 + (next() % 8) as usize, 20);
         let mut parser = Parser::new();
         for _ in 0..80 {

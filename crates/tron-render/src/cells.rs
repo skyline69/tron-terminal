@@ -1037,17 +1037,7 @@ impl CellPipeline {
                     self.dirty[slot] = true;
                 }
             }
-            self.last_cursor = self.last_cursor.and_then(|(row, col)| {
-                if (top..=bottom).contains(&row) {
-                    if delta > 0 {
-                        row.checked_sub(rshift).filter(|&r| r >= top).map(|r| (r, col))
-                    } else {
-                        row.checked_add(rshift).filter(|&r| r <= bottom).map(|r| (r, col))
-                    }
-                } else {
-                    Some((row, col))
-                }
-            });
+            self.last_cursor = shift_cursor_in_region(self.last_cursor, top, bottom, delta);
             self.cursor_snap_scroll = true;
         }
     }
@@ -1575,7 +1565,7 @@ impl CellPipeline {
 
     /// Slot of row `y`.
     fn slot(&self, y: usize) -> usize {
-        1 + (y + self.ring) % self.rows.len()
+        ring_slot(self.rows.len(), self.ring, y)
     }
 
     /// Appends the quads of `slot` in `region`, cut where the slot's row hangs over
@@ -2357,6 +2347,35 @@ fn create_bind_group(
     })
 }
 
+/// Computes the GPU buffer slot (`1..=rows`) for visible row `y` in the ring buffer.
+#[inline]
+fn ring_slot(rows: usize, ring: usize, y: usize) -> usize {
+    1 + (y + ring) % rows
+}
+
+/// Shifts a tracked cursor position across a partial vertical scroll region
+/// `(top..=bottom, delta)` without underflow or overflow.
+#[inline]
+fn shift_cursor_in_region(
+    cursor: Option<(usize, usize)>,
+    top: usize,
+    bottom: usize,
+    delta: isize,
+) -> Option<(usize, usize)> {
+    let rshift = delta.unsigned_abs();
+    cursor.and_then(|(row, col)| {
+        if (top..=bottom).contains(&row) {
+            if delta > 0 {
+                row.checked_sub(rshift).filter(|&r| r >= top).map(|r| (r, col))
+            } else {
+                row.checked_add(rshift).filter(|&r| r <= bottom).map(|r| (r, col))
+            }
+        } else {
+            Some((row, col))
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2479,5 +2498,60 @@ mod tests {
         assert!(glide(1, false, 0, Some((10, 5)), (4, 50)));
         // Burst rewrite on the cursor row snaps.
         assert!(glide(1, true, 0, Some((10, 0)), (10, 27)));
+    }
+
+    #[test]
+    fn row_key_hashes_bytes_without_ub() {
+        let empty = Row::new(0);
+        let a = row("hello");
+        let mut b = row("hello");
+        b.push_combining(1, '\u{0301}');
+        assert_ne!(row_key(&empty, None), row_key(&a, None));
+        assert_ne!(row_key(&a, None), row_key(&a, Some(0)));
+        assert_ne!(row_key(&a, None), row_key(&b, None));
+        assert_eq!(row_key(&a, Some(2)), row_key(&row("hello"), Some(2)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `shift_cursor_in_region` never panics or overflows for ANY
+    /// `(row, col, top, bottom, delta)` and always preserves region bounds.
+    #[kani::proof]
+    fn shift_cursor_in_region_never_overflows() {
+        let row: usize = kani::any();
+        let col: usize = kani::any();
+        let top: usize = kani::any();
+        let bottom: usize = kani::any();
+        let delta: isize = kani::any();
+        kani::assume(top < bottom);
+        if let Some((new_row, new_col)) = shift_cursor_in_region(Some((row, col)), top, bottom, delta) {
+            assert_eq!(new_col, col);
+            if (top..=bottom).contains(&row) {
+                assert!((top..=bottom).contains(&new_row));
+            } else {
+                assert_eq!(new_row, row);
+            }
+        }
+    }
+
+    /// Proves `ring_slot` is in `1..=rows` and injective across visible rows `0..rows`.
+    #[kani::proof]
+    fn ring_slot_is_bijective_and_in_bounds() {
+        let rows: usize = kani::any();
+        let ring: usize = kani::any();
+        let y1: usize = kani::any();
+        let y2: usize = kani::any();
+        kani::assume(rows > 0 && rows <= 512);
+        kani::assume(ring < rows && y1 < rows && y2 < rows);
+        let s1 = ring_slot(rows, ring, y1);
+        let s2 = ring_slot(rows, ring, y2);
+        assert!(s1 >= 1 && s1 <= rows);
+        assert!(s2 >= 1 && s2 <= rows);
+        if s1 == s2 {
+            assert_eq!(y1, y2);
+        }
     }
 }

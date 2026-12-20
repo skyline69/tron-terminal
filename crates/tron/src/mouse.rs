@@ -94,3 +94,29 @@ mod tests {
         assert_eq!(encode_pixels(NO_BUTTON, true, true, 1234, 567, none).unwrap(), b"\x1b[<35;1235;568M");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves legacy X10 `mouse::encode` never overflows `u8` for ANY button code
+    /// or coordinates and rejects codes `>= 128` that cannot fit X10 framing.
+    #[kani::proof]
+    fn legacy_mouse_encode_never_overflows() {
+        let code: u8 = kani::any();
+        let pressed: bool = kani::any();
+        let motion: bool = kani::any();
+        let row: usize = kani::any();
+        let col: usize = kani::any();
+        kani::assume(row <= 10_000 && col <= 10_000);
+        let out = encode(code, pressed, motion, row, col, ModifiersState::empty(), false);
+        if code >= 128 {
+            assert!(out.is_none());
+        } else if let Some(bytes) = out {
+            assert_eq!(bytes.len(), 6);
+            assert!(bytes[3] >= 32);
+            assert!(bytes[4] >= 33);
+            assert!(bytes[5] >= 33);
+        }
+    }
+}

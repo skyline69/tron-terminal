@@ -312,3 +312,17 @@ mod tests {
         assert_eq!(&rgba[..4], &[128, 0, 0, 255]);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `hls_to_rgb` never panics, overflows, or divides by zero for any `(h, l, s)`.
+    #[kani::proof]
+    fn hls_to_rgb_never_panics() {
+        let h: u32 = kani::any();
+        let l: u32 = kani::any();
+        let s: u32 = kani::any();
+        let _ = hls_to_rgb(h, l, s);
+    }
+}
