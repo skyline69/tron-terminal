@@ -19,6 +19,8 @@ use winit::event::{ElementState, KeyEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::icon::{Icon, RgbaIcon};
 use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(not(target_os = "macos"))]
+use winit::window::WindowAttributes;
 #[cfg(target_os = "macos")]
 use winit::window::WindowId;
 use winit::window::{Theme as WindowTheme, Window};
