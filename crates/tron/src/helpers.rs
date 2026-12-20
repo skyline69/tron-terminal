@@ -403,6 +403,19 @@ pub(crate) fn spawn_detached(mut command: Command) {
     }
 }
 
+/// Whether the event loop runs natively on Wayland, where `pre_present_notify`
+/// paces redraws to the compositor's frame callback.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_wayland(event_loop: &dyn ActiveEventLoop) -> bool {
+    use winit::platform::wayland::ActiveEventLoopExtWayland;
+    event_loop.is_wayland()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_wayland(_event_loop: &dyn ActiveEventLoop) -> bool {
+    false
+}
+
 /// Names the window after the desktop entry (Wayland app id, X11 `WM_CLASS`), so
 /// launchers, task bars and desktop search match windows to it and show its icon.
 #[cfg(not(target_os = "macos"))]

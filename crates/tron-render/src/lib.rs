@@ -1086,11 +1086,14 @@ impl Renderer {
         );
     }
 
-    /// Presents the prepared frame. Returns false when no frame was presented,
-    /// because the GPU is still drawing the previous one or the surface is not
-    /// ready; call again shortly. A frame identical to the one on screen is not
-    /// presented again, and counts as presented.
-    pub fn render(&mut self) -> bool {
+    /// Presents the prepared frame. `pre_present` runs immediately before
+    /// presenting to the surface, when a frame is actually committed (used by
+    /// winit on Wayland to request the compositor's next frame callback).
+    /// Returns false when no frame was presented, because the GPU is still
+    /// drawing the previous one or the surface is not ready; call again
+    /// shortly. A frame identical to the one on screen is not presented again,
+    /// and counts as presented.
+    pub fn render(&mut self, pre_present: impl FnOnce()) -> bool {
         let viewport = [self.config.width as f32, self.config.height as f32];
         self.cells.set_clock(self.clock_ms());
         let cells_changed = self.cells.upload(&self.device, &self.queue);
@@ -1263,6 +1266,7 @@ impl Renderer {
                 Err(error) => log::error!("frame capture failed: {error}"),
             }
         }
+        pre_present();
         self.queue.present(frame);
         self.presented = Some(presented);
         if reconfigure {

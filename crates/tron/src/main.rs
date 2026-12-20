@@ -800,6 +800,11 @@ struct Session {
     last_wheel_report: Option<Instant>,
     /// Last `(cols, rows, cell_width, cell_height)` sent via `TIOCSWINSZ`.
     last_pty_size: (usize, usize, u32, u32),
+    /// Latest surface size from `SurfaceResized`, applied once per drawn frame
+    /// so rapid interactive resizes do not thrash the swapchain or PTY.
+    pending_size: Option<PhysicalSize<u32>>,
+    /// True on Wayland, where `pre_present_notify` gates redraws on frame callbacks.
+    wayland: bool,
     smooth: SmoothScroll,
     edge_fade: EdgeFade,
     /// The inspector window following this one, while it is open.
@@ -1044,6 +1049,8 @@ impl App {
             scroll_x_accumulator: 0.0,
             last_wheel_report: None,
             last_pty_size: (cols, rows, metrics.width, metrics.height),
+            pending_size: None,
+            wayland: is_wayland(event_loop),
             smooth: SmoothScroll::default(),
             edge_fade: EdgeFade::default(),
             inspector: None,
@@ -1592,9 +1599,8 @@ impl App {
                 }
             }
             WindowEvent::SurfaceResized(size) => {
-                session.renderer.resize(size.width, size.height);
-                session.update_top_inset();
-                session.resize_grid();
+                session.pending_size = Some(size);
+                session.window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 session.scale_factor = scale_factor;
@@ -2414,7 +2420,11 @@ impl Session {
         // Mouse motion, hover and other input can ask for frames faster than the
         // display shows them. One that comes clearly early waits for its turn.
         let now = Instant::now();
-        if too_early(now, self.next_frame, self.frame_interval) {
+        // On Wayland, `pre_present_notify` already gates `RedrawRequested` on
+        // the compositor's frame callback, so a pending resize redraw should
+        // commit immediately instead of waiting on a software timer.
+        let bypass_pacing = self.wayland && self.pending_size.is_some();
+        if !bypass_pacing && too_early(now, self.next_frame, self.frame_interval) {
             log::trace!(
                 target: "tron::scroll",
                 "redraw early wait={:.2}ms",
@@ -2423,6 +2433,7 @@ impl Session {
             self.wake_at = Some(self.wake_at.map_or(self.next_frame, |at| at.min(self.next_frame)));
             return;
         }
+        self.apply_pending_resize();
         #[cfg(target_os = "macos")]
         {
             self.update_represented_directory();
@@ -2582,7 +2593,7 @@ impl Session {
             self.capture_requested = true;
         }
         let t_rend = Instant::now();
-        let presented = self.renderer.render();
+        let presented = self.renderer.render(|| self.window.pre_present_notify());
         let rend_ms = t_rend.elapsed().as_secs_f64() * 1000.0;
         if !presented {
             wake_at(now + GPU_BUSY_POLL);
@@ -2696,7 +2707,20 @@ impl Session {
         }
     }
 
+    /// Applies the latest coalesced surface resize once right before drawing.
+    fn apply_pending_resize(&mut self) {
+        let Some(size) = self.pending_size.take() else { return };
+        self.renderer.resize(size.width, size.height);
+        self.update_top_inset();
+        self.resize_grid_now();
+    }
+
     fn resize_grid(&mut self) {
+        self.resize_grid_now();
+        self.window.request_redraw();
+    }
+
+    fn resize_grid_now(&mut self) {
         let (cols, rows) = self.renderer.grid_size();
         let metrics = self.fonts.metrics();
         let changed = {
@@ -2732,7 +2756,6 @@ impl Session {
         {
             self.update_overlays();
         }
-        self.window.request_redraw();
     }
 
     fn set_font_size(&mut self, size: f32) {
@@ -3340,6 +3363,7 @@ impl Session {
         self.snapshot = Snapshot::default();
         self.apply_config(config, paths);
         // The window may have been resized meanwhile.
+        self.apply_pending_resize();
         self.resize_grid();
         self.program_title = None;
         let home = std::env::home_dir();
@@ -3504,8 +3528,10 @@ impl Session {
         let padding = padding(self.settings.padding, self.scale_factor);
         self.renderer =
             pollster::block_on(Renderer::new(self.window.clone(), size.width, size.height, metrics, padding, theme))?;
+        self.pending_size = None;
         self.renderer.set_center_grid(config.window.center_grid);
         self.renderer.set_padding(padding, self.top_inset);
+        self.resize_grid_now();
         let proxy = proxy.clone();
         self.renderer.set_shader_notify(move || proxy.wake_up());
         // The new renderer has no pipelines: request the shaders again.

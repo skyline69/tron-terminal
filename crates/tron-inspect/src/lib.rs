@@ -56,6 +56,7 @@ pub struct Inspector {
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    needs_configure: bool,
     painter: egui_wgpu::Renderer,
     context: egui::Context,
     input: input::Input,
@@ -96,6 +97,7 @@ impl Inspector {
             queue: queue.clone(),
             surface,
             config,
+            needs_configure: false,
             painter,
             context,
             input: input::Input::default(),
@@ -130,9 +132,12 @@ impl Inspector {
         match event {
             WindowEvent::CloseRequested => outcome.close = true,
             WindowEvent::SurfaceResized(size) => {
-                self.config.width = size.width.max(1);
-                self.config.height = size.height.max(1);
-                self.surface.configure(&self.device, &self.config);
+                let (width, height) = (size.width.max(1), size.height.max(1));
+                if width != self.config.width || height != self.config.height {
+                    self.config.width = width;
+                    self.config.height = height;
+                    self.needs_configure = true;
+                }
                 outcome.redraw = true;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -201,6 +206,10 @@ impl Inspector {
     }
 
     fn paint(&mut self, jobs: &[egui::ClippedPrimitive], pixels_per_point: f32) {
+        if self.needs_configure {
+            self.surface.configure(&self.device, &self.config);
+            self.needs_configure = false;
+        }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
