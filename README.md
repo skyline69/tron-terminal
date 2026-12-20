@@ -327,14 +327,24 @@ preexec() { print -n '\e]133;C\e\\' }
 ## Notifications
 
 Applications can show desktop notifications with OSC 9, OSC 777 (`notify`)
-and kitty's OSC 99. tron runs `notify-send` for them (`osascript` on macOS),
-by default only while its window is unfocused:
+and kitty's OSC 99. On Linux, tron runs `notify-send`. On macOS, `tron.app`
+sends native `UNUserNotificationCenter` banners (with tron's icon and
+click-to-focus for the originating window); bare binaries outside a `.app`
+bundle (such as `target/debug/tron`) fall back to `osascript`. Use
+`cargo xtask macos-bundle --run` to test native banners from a dev build.
+
+By default, notifications show only while the window is unfocused. Coding
+agent harnesses also notify once per turn via explicit OSC notifications,
+OSC 9;4 progress completion, unfocused bells, or output going quiet after
+working (`[harness] idle_notify`, `idle_seconds`, and `notify_on`). Exit
+notices fire only when the harness process group actually exits, never on
+tmux pane switches or detaches.
 
 ```sh
 printf '\e]777;notify;Build;finished\e\\'
 ```
 
-See `[notifications]` in the example config.
+See `[notifications]` and `[harness]` in the example config.
 
 ## Updates
 
@@ -368,12 +378,20 @@ Flatpak, Homebrew and cargo installs are updated the way they were installed.
 
 tron sets `TERM=xterm-tron`. Remote hosts rarely have that terminfo entry,
 so tron puts an `ssh` wrapper first in the shell's `PATH`. Before the first
-interactive session to a host, the wrapper copies the entry to
-`~/.terminfo` there with `tic`, then opens the session over the same
-connection, so you authenticate once. Hosts that have the entry are
-remembered in `ssh-terminfo-hosts` in the data directory. Hosts without
-`tic`, and non-interactive uses like `scp` or `ssh host command`, get
-`TERM=xterm-256color`. Nothing in `~/.ssh/config` changes.
+interactive session (or `ssh -t host command`), the wrapper copies the entry
+to `~/.terminfo` there with `tic` over a short, user-owned `ControlPath`
+socket, then opens the session over the same connection so you authenticate
+once. Hosts that have the entry are remembered in `ssh-terminfo-hosts` in the
+data directory; stale per-user entries are refreshed when the terminfo hash
+changes without shadowing system-wide entries. Forwarding flags (`-L`, `-R`,
+`-D`) are omitted from the probe connection, and `RemoteCommand` /
+`RequestTTY no` sessions, hosts without `tic`, and non-interactive uses like
+`scp` or `ssh host command` get `TERM=xterm-256color`. Nothing in
+`~/.ssh/config` changes.
+
+Remote `OSC 7` directory reports keep their hostname so remote paths never
+hijack local `New Window`, the macOS proxy icon, or relative `file:line` links,
+and stale remote paths clear when returning to the local shell.
 
 Other tools that carry `TERM` elsewhere, like `docker exec` or `sudo` into a
 minimal system, still need the entry copied, or `term = "xterm-256color"`
@@ -385,18 +403,24 @@ infocmp -x xterm-tron | ssh host 'mkdir -p ~/.terminfo && tic -x -o ~/.terminfo 
 
 ## tmux
 
-tmux resets the cursor of `xterm-*` terminals to a block, whatever the
-terminfo entry says, so the cursor could stay a block after Neovim exits. A
-`tmux` wrapper in the shell's `PATH` sets this override before tmux attaches
-the window, so resets give back the configured cursor:
+tron's `xterm-tron` terminfo entry and `XTGETTCAP` replies advertise true
+color, Sixel, styled and colored underlines, strikethrough, overline, OSC 8
+hyperlinks, OSC 9;4 progress bars, OSC 12 cursor color, OSC 52 clipboard
+(up to 4 MiB, unpadded or wrapped base64), synchronized output, `DECSLRM`
+margins (`mode 69`), `DECFRA` rectangle fill, and `modifyOtherKeys`.
+
+A `tmux` wrapper in the shell's `PATH` injects both the cursor reset override
+and `terminal-features` (on tmux 3.2+) before tmux attaches the window:
 
 ```tmux
 set -as terminal-overrides ',xterm-tron:Se=\E[0 q'
+set -as terminal-features ',xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:margins:osc7:overline:progressbar:rectfill:sixel:strikethrough:sync:title:usstyle'
 ```
 
-tmux reads overrides only when a client attaches, so clients attached before
-this, or started outside tron's shell, need the line in `~/.tmux.conf`, then
-a new attach.
+tmux reads these options only when a client attaches, so clients attached
+before this, or started outside tron's shell, need the lines in `~/.tmux.conf`,
+then a new attach. For `OSC 9`, `OSC 99`, and `OSC 777` notifications from
+inside tmux panes, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
 
 ## Performance
 

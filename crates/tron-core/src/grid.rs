@@ -111,42 +111,79 @@ impl Row {
         }
     }
 
+    /// Inserts `n` blank cells at `col`, shifting cells in `col..=right` right.
+    pub fn insert_cells_in(&mut self, col: usize, right: usize, n: usize, blank: Cell) {
+        let end = (right + 1).min(self.cells.len());
+        if col >= end {
+            return;
+        }
+        let slice = &mut self.cells[col..end];
+        let n = n.min(slice.len());
+        slice.rotate_right(n);
+        slice[..n].fill(blank);
+        if end > 0 && self.cells[end - 1].flags.contains(Flags::WIDE) {
+            self.cells[end - 1] = blank;
+        }
+        if !self.extras.is_empty() {
+            let mut moved = Vec::new();
+            self.extras.retain(|(c, s)| {
+                let ci = usize::from(*c);
+                if (col..end).contains(&ci) {
+                    if ci + n < end {
+                        moved.push(((ci + n) as u16, s.clone()));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            self.extras.extend(moved);
+        }
+        self.occupied = self.occupied.max(end);
+    }
+
     /// Inserts `n` blank cells at `col`, shifting the rest right.
     pub fn insert_cells(&mut self, col: usize, n: usize, blank: Cell) {
         let len = self.cells.len();
-        let tail = &mut self.cells[col..];
-        let n = n.min(tail.len());
-        tail.rotate_right(n);
-        tail[..n].fill(blank);
-        if let Some(last) = self.cells.last_mut()
-            && last.flags.contains(Flags::WIDE)
-        {
-            *last = blank;
+        if len > 0 {
+            self.insert_cells_in(col, len - 1, n, blank);
         }
-        for (c, _) in &mut self.extras {
-            if usize::from(*c) >= col {
-                *c += n as u16;
-            }
+    }
+
+    /// Deletes `n` cells at `col`, shifting cells in `col..=right` left and filling with `blank`.
+    pub fn delete_cells_in(&mut self, col: usize, right: usize, n: usize, blank: Cell) {
+        let end = (right + 1).min(self.cells.len());
+        if col >= end {
+            return;
         }
-        self.extras.retain(|(c, _)| usize::from(*c) < len);
-        self.occupied = (self.occupied + n).min(len);
+        let slice = &mut self.cells[col..end];
+        let n = n.min(slice.len());
+        slice.rotate_left(n);
+        let len = slice.len();
+        slice[len - n..].fill(blank);
+        if !self.extras.is_empty() {
+            self.extras.retain_mut(|(c, _)| {
+                let ci = usize::from(*c);
+                if (col..col + n).contains(&ci) {
+                    false
+                } else {
+                    if ci >= col + n && ci < end {
+                        *c -= n as u16;
+                    }
+                    true
+                }
+            });
+        }
+        if blank != Cell::BLANK {
+            self.occupied = self.occupied.max(end);
+        }
     }
 
     /// Deletes `n` cells at `col`, shifting the rest left and filling with `blank`.
     pub fn delete_cells(&mut self, col: usize, n: usize, blank: Cell) {
-        let tail = &mut self.cells[col..];
-        let n = n.min(tail.len());
-        tail.rotate_left(n);
-        let len = tail.len();
-        tail[len - n..].fill(blank);
-        self.extras.retain(|(c, _)| !(col..col + n).contains(&usize::from(*c)));
-        for (c, _) in &mut self.extras {
-            if usize::from(*c) >= col + n {
-                *c -= n as u16;
-            }
-        }
-        if blank != Cell::BLANK {
-            self.occupied = self.cells.len();
+        let len = self.cells.len();
+        if len > 0 {
+            self.delete_cells_in(col, len - 1, n, blank);
         }
     }
 
@@ -494,6 +531,117 @@ impl Grid {
             self.lines.insert(base + top, row);
         }
         self.damage[top..=bottom].fill(true);
+    }
+
+    /// Scrolls cells inside `(top..=bottom, left..=right)` up by `n`.
+    /// Does not push partial-width lines to scrollback.
+    pub fn scroll_up_region(&mut self, top: usize, bottom: usize, left: usize, right: usize, n: usize, blank: Cell) {
+        let width = self.cols;
+        let right = right.min(width.saturating_sub(1));
+        if left == 0 && right + 1 == width {
+            self.scroll_up(top, bottom, n, blank, false);
+            return;
+        }
+        if left >= right || top > bottom {
+            return;
+        }
+        let n = n.min(bottom + 1 - top);
+        if n == 0 {
+            return;
+        }
+        let base = self.base();
+        let end = right + 1;
+        for row in top..=bottom {
+            self.repair_region_edges(base + row, left, end);
+            if row + n <= bottom {
+                let (cells, extras) = {
+                    let src = &self.lines[base + row + n];
+                    let cells = src.cells[left..end].to_vec();
+                    let extras: Vec<(u16, String)> =
+                        src.extras.iter().filter(|(c, _)| (left..end).contains(&usize::from(*c))).cloned().collect();
+                    (cells, extras)
+                };
+                let dst = &mut self.lines[base + row];
+                dst.cells[left..end].copy_from_slice(&cells);
+                dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+                dst.extras.extend(extras);
+                dst.occupied = dst.occupied.max(end);
+                dst.wrapped = false;
+            } else {
+                let dst = &mut self.lines[base + row];
+                dst.cells[left..end].fill(blank);
+                dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+                if blank != Cell::BLANK {
+                    dst.occupied = dst.occupied.max(end);
+                }
+                dst.wrapped = false;
+            }
+        }
+        self.damage[top..=bottom].fill(true);
+    }
+
+    /// Scrolls cells inside `(top..=bottom, left..=right)` down by `n`.
+    pub fn scroll_down_region(&mut self, top: usize, bottom: usize, left: usize, right: usize, n: usize, blank: Cell) {
+        let width = self.cols;
+        let right = right.min(width.saturating_sub(1));
+        if left == 0 && right + 1 == width {
+            self.scroll_down(top, bottom, n, blank);
+            return;
+        }
+        if left >= right || top > bottom {
+            return;
+        }
+        let n = n.min(bottom + 1 - top);
+        if n == 0 {
+            return;
+        }
+        let base = self.base();
+        let end = right + 1;
+        for row in (top..=bottom).rev() {
+            self.repair_region_edges(base + row, left, end);
+            if row >= top + n {
+                let (cells, extras) = {
+                    let src = &self.lines[base + row - n];
+                    let cells = src.cells[left..end].to_vec();
+                    let extras: Vec<(u16, String)> =
+                        src.extras.iter().filter(|(c, _)| (left..end).contains(&usize::from(*c))).cloned().collect();
+                    (cells, extras)
+                };
+                let dst = &mut self.lines[base + row];
+                dst.cells[left..end].copy_from_slice(&cells);
+                dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+                dst.extras.extend(extras);
+                dst.occupied = dst.occupied.max(end);
+                dst.wrapped = false;
+            } else {
+                let dst = &mut self.lines[base + row];
+                dst.cells[left..end].fill(blank);
+                dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+                if blank != Cell::BLANK {
+                    dst.occupied = dst.occupied.max(end);
+                }
+                dst.wrapped = false;
+            }
+        }
+        self.damage[top..=bottom].fill(true);
+    }
+
+    fn repair_region_edges(&mut self, abs_index: usize, start: usize, end: usize) {
+        let width = self.cols;
+        let line = &mut self.lines[abs_index];
+        if start > 0
+            && line.cells[start].flags.contains(Flags::WIDE_SPACER)
+            && line.cells[start - 1].flags.contains(Flags::WIDE)
+        {
+            let cell = &mut line.cells[start - 1];
+            cell.ch = '\0';
+            cell.flags.remove(Flags::CONTENT_MASK);
+        }
+        if end < width && line.cells[end - 1].flags.contains(Flags::WIDE) {
+            let cell = &mut line.cells[end];
+            cell.ch = '\0';
+            cell.flags.remove(Flags::CONTENT_MASK);
+        }
     }
 
     /// Fills `cols` of `row` with `blank`, repairing split wide characters.

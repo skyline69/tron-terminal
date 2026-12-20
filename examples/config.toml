@@ -184,8 +184,17 @@ line = true
 fade_in = false
 # How long the fade-in takes in milliseconds when fade_in is true. 0 shows at once.
 fade_in_ms = 150
-# Notify when a coding agent exits while the window is unfocused.
+# Notify when a coding agent finishes a turn, rings the bell while unfocused,
+# finishes progress reporting, or exits.
 notify = true
+# Fire a turn-finished notification when output goes quiet after working.
+idle_notify = true
+# Quiet seconds before an idle turn notification fires (minimum 1).
+idle_seconds = 4
+# Optional per-agent notification overrides:
+# [harness.notify_on]
+# claude = true
+# agy = true
 # Colors by command name. Overrides the brand colors and adds other harnesses.
 # [harness.colors]
 # claude = "#d97757"

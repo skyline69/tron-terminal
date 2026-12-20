@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use parking_lot::Mutex;
 use tron_config::HarnessConfig;
 use winit::event_loop::EventLoopProxy;
 
-/// How long output must stay quiet after a harness turn before notifying.
+/// Default quiet period after a harness turn before notifying.
 pub const TURN_IDLE: Duration = Duration::from_secs(4);
 /// Minimum delay after submitting a prompt before output starts a turn (skips key echo).
 const SUBMIT_ECHO_GRACE: Duration = Duration::from_millis(500);
@@ -23,6 +24,8 @@ const BURST_WINDOW: Duration = Duration::from_secs(3);
 const MIN_UNPROMPTED_BYTES: u64 = 2048;
 /// Cooldown after a harness bell notification to avoid rapid repeats.
 const BELL_COOLDOWN: Duration = Duration::from_secs(5);
+/// Programs that run commands on another host or container.
+const REMOTE_COMMANDS: &[&str] = &["ssh", "mosh", "mosh-client", "et", "docker", "podman"];
 
 /// How often the watcher looks at what runs in the window.
 const POLL: Duration = Duration::from_millis(500);
@@ -94,9 +97,56 @@ pub struct Harness {
     pub starting: bool,
 }
 
+/// Identifies a harness either run directly or passed as a remote command to `ssh`.
+fn identify_or_ssh(args: &[String], names: &[String]) -> Option<String> {
+    if let Some(found) = identify(args, names) {
+        return Some(found);
+    }
+    let first = command_name(args.first()?);
+    if first != "ssh" {
+        return None;
+    }
+    let remote = ssh_remote_command(&args[1..])?;
+    identify(remote, names)
+}
+
+/// Slice of arguments starting at the remote command in an `ssh` invocation.
+fn ssh_remote_command(args: &[String]) -> Option<&[String]> {
+    let mut dest = false;
+    let mut ended = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if dest && (ended || !arg.starts_with('-') || arg == "-") {
+            return Some(&args[i..]);
+        }
+        if !ended && arg == "--" {
+            ended = true;
+            i += 1;
+            continue;
+        }
+        if !ended && arg.starts_with('-') && arg != "-" {
+            let mut chars = arg[1..].chars();
+            let mut takes_next = false;
+            while let Some(flag) = chars.next() {
+                if "BDEFIJLOPQRSWbceilmopw".contains(flag) {
+                    if chars.as_str().is_empty() {
+                        takes_next = true;
+                    }
+                    break;
+                }
+            }
+            i += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        dest = true;
+        i += 1;
+    }
+    None
+}
+
 /// Tracks whether the active coding agent harness is working on a turn and
 /// deduplicates notifications across explicit OSC, progress bar, bell and idle signals.
-#[derive(Default)]
 pub struct TurnState {
     harness: Option<String>,
     submitted_at: Option<Instant>,
@@ -106,9 +156,30 @@ pub struct TurnState {
     burst_bytes: u64,
     notified: bool,
     last_bell_notify: Option<Instant>,
+    idle_timeout: Duration,
+}
+
+impl Default for TurnState {
+    fn default() -> Self {
+        Self {
+            harness: None,
+            submitted_at: None,
+            work_started: None,
+            last_output: None,
+            burst_started: None,
+            burst_bytes: 0,
+            notified: false,
+            last_bell_notify: None,
+            idle_timeout: TURN_IDLE,
+        }
+    }
 }
 
 impl TurnState {
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.idle_timeout = timeout.max(Duration::from_secs(1));
+    }
+
     pub fn set_harness(&mut self, name: Option<&str>) {
         if self.harness.as_deref() == name {
             return;
@@ -123,7 +194,7 @@ impl TurnState {
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
-        self.last_output.filter(|_| self.work_started.is_some() && !self.notified).map(|last| last + TURN_IDLE)
+        self.last_output.filter(|_| self.work_started.is_some() && !self.notified).map(|last| last + self.idle_timeout)
     }
 
     pub fn on_key(&mut self, now: Instant, is_submit: bool) {
@@ -177,7 +248,7 @@ impl TurnState {
 
     pub fn poll_idle(&mut self, now: Instant) -> Option<String> {
         let (started, last) = (self.work_started?, self.last_output?);
-        if self.harness.is_none() || now.saturating_duration_since(last) < TURN_IDLE {
+        if self.harness.is_none() || now.saturating_duration_since(last) < self.idle_timeout {
             return None;
         }
         let notify = !self.notified && last.saturating_duration_since(started) >= MIN_WORK_DURATION;
@@ -224,11 +295,13 @@ impl TurnState {
     }
 }
 
-/// What a window's terminal runs: the harness found last, and the names to look for.
+/// What a window's terminal runs: the harness found last, the names to look for,
+/// and whether a remote session (`ssh`, `mosh`, `docker`, ...) is in the foreground.
 #[derive(Default)]
 pub struct Watch {
     names: Mutex<Vec<String>>,
     found: Mutex<Option<Harness>>,
+    remote: AtomicBool,
 }
 
 impl Watch {
@@ -239,6 +312,11 @@ impl Watch {
     /// The harness running now.
     pub fn found(&self) -> Option<Harness> {
         self.found.lock().clone()
+    }
+
+    /// Whether the foreground command is a remote session such as `ssh`.
+    pub fn in_remote(&self) -> bool {
+        self.remote.load(Ordering::Acquire)
     }
 }
 
@@ -252,16 +330,20 @@ pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy
             thread::sleep(POLL);
             let Some(watch) = watch.upgrade() else { break };
             let names = watch.names.lock().clone();
-            let found = find(&tty, shell, &names);
+            let (found, remote) = find(&tty, shell, &names);
+            let remote_changed = watch.remote.swap(remote, Ordering::AcqRel) != remote;
             let mut current = watch.found.lock();
             let key = |harness: &Harness| (harness.name.clone(), harness.group);
-            if current.as_ref().map(key) != found {
+            let harness_changed = current.as_ref().map(key) != found;
+            if harness_changed {
                 *current = found.map(|(name, group)| Harness {
                     starting: tron_pty::process_age(group).is_some_and(|age| age < STARTING),
                     name,
                     group,
                 });
-                drop(current);
+            }
+            drop(current);
+            if harness_changed || remote_changed {
                 proxy.wake_up();
             }
         }
@@ -273,20 +355,23 @@ pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy
 
 /// The harness in the foreground of the terminal of `shell`, whose device is
 /// `tty`, or in tmux's active pane when the foreground is a tmux client, with its
-/// process group.
-fn find(tty: &Path, shell: u32, names: &[String]) -> Option<(String, u32)> {
-    let group = tron_pty::terminal_foreground(shell)?;
-    let args = tron_pty::process_args(group)?;
-    if command_name(args.first()?) == "tmux" {
+/// process group, plus whether a remote command is in the foreground.
+fn find(tty: &Path, shell: u32, names: &[String]) -> (Option<(String, u32)>, bool) {
+    let Some(group) = tron_pty::terminal_foreground(shell) else { return (None, false) };
+    let Some(args) = tron_pty::process_args(group) else { return (None, false) };
+    let Some(program) = args.first().map(|arg| command_name(arg)) else { return (None, false) };
+    if program == "tmux" {
         let found = in_tmux(group, &args, tty, names);
         log::debug!("harness watch: tmux client {group} {args:?}: {found:?}");
         return found;
     }
-    identify(&args, names).map(|name| (name, group))
+    let remote = REMOTE_COMMANDS.contains(&program);
+    (identify_or_ssh(&args, names).map(|name| (name, group)), remote)
 }
 
-/// The harness in the active pane of the tmux client `client`, attached to `tty`.
-fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String]) -> Option<(String, u32)> {
+/// The harness in the active pane of the tmux client `client`, attached to `tty`,
+/// plus whether that pane's foreground command is remote.
+fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String]) -> (Option<(String, u32)>, bool) {
     let program = tron_pty::process_path(client).unwrap_or_else(|| PathBuf::from("tmux"));
     let mut command = Command::new(program);
     // The client's server socket, when its command line still shows it.
@@ -305,23 +390,29 @@ fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String]) -> Option
         Some(dir) => command.env("TMUX_TMPDIR", dir),
         None => command.env_remove("TMUX_TMPDIR"),
     };
-    let output = command
+    let output = match command
         .args(["display-message", "-p", "-c"])
         .arg(tty)
         .arg("#{pane_pid}")
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .ok()?;
+    {
+        Ok(output) => output,
+        Err(_) => return (None, false),
+    };
     if !output.status.success() {
         log::debug!("harness watch: tmux display-message failed: {}", String::from_utf8_lossy(&output.stderr).trim());
-        return None;
+        return (None, false);
     }
-    let pane_shell = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
-    let group = tron_pty::terminal_foreground(pane_shell)?;
-    let pane_args = tron_pty::process_args(group)?;
+    let Some(pane_shell) = String::from_utf8_lossy(&output.stdout).trim().parse().ok() else {
+        return (None, false);
+    };
+    let Some(group) = tron_pty::terminal_foreground(pane_shell) else { return (None, false) };
+    let Some(pane_args) = tron_pty::process_args(group) else { return (None, false) };
+    let remote = pane_args.first().is_some_and(|arg| REMOTE_COMMANDS.contains(&command_name(arg)));
     log::debug!("harness watch: tmux pane shell {pane_shell}, foreground {group} {pane_args:?}");
-    identify(&pane_args, names).map(|name| (name, group))
+    (identify_or_ssh(&pane_args, names).map(|name| (name, group)), remote)
 }
 
 #[cfg(test)]
@@ -454,5 +545,15 @@ mod tests {
         assert_eq!(state.on_bell(t2 + Duration::from_secs(1), false).as_deref(), Some("claude"));
         state.on_key(t2 + Duration::from_secs(2), true);
         assert!(state.on_bell(t2 + Duration::from_secs(3), false).is_none());
+    }
+
+    #[test]
+    fn identifies_harnesses_run_over_ssh() {
+        let names = known();
+        assert_eq!(identify_or_ssh(&args("ssh -t -p 2222 user@host agy --resume"), &names).as_deref(), Some("agy"));
+        assert_eq!(identify_or_ssh(&args("ssh -oForwardAgent=no host claude"), &names).as_deref(), Some("claude"));
+        assert_eq!(identify_or_ssh(&args("ssh host -- codex"), &names).as_deref(), Some("codex"));
+        assert_eq!(identify_or_ssh(&args("ssh host ls -la"), &names), None);
+        assert_eq!(identify_or_ssh(&args("ssh host"), &names), None);
     }
 }

@@ -824,8 +824,14 @@ pub struct HarnessConfig {
     /// How long new text the harness writes takes to fade in, in milliseconds.
     /// Used when `fade_in` is true; 0 shows it at once.
     pub fade_in_ms: u64,
-    /// Send a desktop notification when a harness exits while the window is unfocused.
+    /// Send desktop notifications for harness exits, turns, bells, and progress completion.
     pub notify: bool,
+    /// Notify when a harness turn goes idle after working output.
+    pub idle_notify: bool,
+    /// Quiet seconds required before an idle turn notification fires (minimum 1).
+    pub idle_seconds: u64,
+    /// Optional per-harness notification override (`claude = false`).
+    pub notify_on: BTreeMap<String, bool>,
     /// Line colors by command name. Adds harnesses and overrides the brand colors.
     pub colors: BTreeMap<String, Rgb>,
     /// Theme override by command name, applied while that harness runs.
@@ -841,6 +847,9 @@ impl Default for HarnessConfig {
             fade_in: false,
             fade_in_ms: 150,
             notify: true,
+            idle_notify: true,
+            idle_seconds: 4,
+            notify_on: BTreeMap::new(),
             colors: BTreeMap::new(),
             themes: BTreeMap::new(),
             shaders: BTreeMap::new(),
@@ -867,6 +876,16 @@ impl HarnessConfig {
             .get(name)
             .map(|color| color.to_array())
             .or_else(|| KNOWN_HARNESSES.iter().find(|(known, _)| *known == name).map(|(_, color)| *color))
+    }
+
+    /// Whether notifications are enabled for harness `name`.
+    pub fn should_notify(&self, name: &str) -> bool {
+        self.notify && self.notify_on.get(name).copied().unwrap_or(true)
+    }
+
+    /// Idle quiet window before a finished harness turn notifies.
+    pub fn idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.idle_seconds.max(1))
     }
 }
 

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::rc::{Rc, Weak};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -22,6 +22,7 @@ use objc2_user_notifications::{
 };
 use tron_config::OptionAsAlt as Setting;
 use winit::event::Modifiers;
+use winit::event_loop::EventLoopProxy;
 use winit::keyboard::ModifiersKeyState;
 use winit::platform::macos::{OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -175,9 +176,31 @@ const AUTH_PENDING: u8 = 1;
 const AUTH_GRANTED: u8 = 2;
 const AUTH_DENIED: u8 = 3;
 const MAX_PENDING_NOTIFICATIONS: usize = 16;
+const MAX_TRACKED_NOTIFICATIONS: usize = 64;
 
 static AUTH_STATE: AtomicU8 = AtomicU8::new(AUTH_UNKNOWN);
-static PENDING_NOTIFICATIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static PENDING_NOTIFICATIONS: Mutex<Vec<(String, String, Option<u64>)>> = Mutex::new(Vec::new());
+static NOTIFICATION_WINDOWS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static ACTIVATED_WINDOWS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static NOTIFICATION_PROXY: OnceLock<EventLoopProxy> = OnceLock::new();
+
+/// Brings tron to the foreground after a user clicks a notification banner.
+pub fn activate_app() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        #[allow(deprecated)]
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+}
+
+/// Registers the event loop proxy used to wake tron when a notification banner is clicked.
+pub fn install_notification_proxy(proxy: EventLoopProxy) {
+    let _ = NOTIFICATION_PROXY.set(proxy);
+}
+
+/// Window identifiers whose notification banners were clicked since the last call.
+pub fn take_activated_windows() -> Vec<u64> {
+    std::mem::take(&mut *ACTIVATED_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner))
+}
 
 thread_local! {
     /// `UNUserNotificationCenter` does not retain its delegate, so keep it alive here.
@@ -213,9 +236,21 @@ define_class!(
         fn did_receive_notification_response(
             &self,
             _center: &UNUserNotificationCenter,
-            _response: &UNNotificationResponse,
+            response: &UNNotificationResponse,
             completion_handler: &DynBlock<dyn Fn()>,
         ) {
+            let id = response.notification().request().identifier().to_string();
+            let window = NOTIFICATION_WINDOWS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                .and_then(|map| map.remove(&id));
+            if let Some(window_id) = window {
+                ACTIVATED_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner).push(window_id);
+                if let Some(proxy) = NOTIFICATION_PROXY.get() {
+                    proxy.wake_up();
+                }
+            }
             completion_handler.call(());
         }
     }
@@ -236,12 +271,22 @@ pub fn in_app_bundle() -> bool {
     NSBundle::mainBundle().bundleIdentifier().is_some()
 }
 
-fn post_native(title: &str, body: &str) {
+fn post_native(title: &str, body: &str, window_id: Option<u64>) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
     let id = NSUUID::UUID().UUIDString();
+    if let Some(window_id) = window_id {
+        let mut guard = NOTIFICATION_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= MAX_TRACKED_NOTIFICATIONS
+            && let Some(stale) = map.keys().next().cloned()
+        {
+            map.remove(&stale);
+        }
+        map.insert(id.to_string(), window_id);
+    }
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
     let completion = RcBlock::new(|error: *mut NSError| {
         if !error.is_null() {
@@ -253,7 +298,7 @@ fn post_native(title: &str, body: &str) {
     center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
 }
 
-fn send_native(title: &str, body: &str) {
+fn send_native(title: &str, body: &str, window_id: Option<u64>) {
     if let Some(mtm) = MainThreadMarker::new() {
         NOTIFICATION_DELEGATE.with_borrow_mut(|slot| {
             if slot.is_none() {
@@ -265,19 +310,19 @@ fn send_native(title: &str, body: &str) {
         });
     }
     match AUTH_STATE.load(Ordering::Acquire) {
-        AUTH_GRANTED => post_native(title, body),
+        AUTH_GRANTED => post_native(title, body, window_id),
         AUTH_DENIED => {}
         AUTH_PENDING => {
             if let Ok(mut pending) = PENDING_NOTIFICATIONS.lock()
                 && pending.len() < MAX_PENDING_NOTIFICATIONS
             {
-                pending.push((title.to_owned(), body.to_owned()));
+                pending.push((title.to_owned(), body.to_owned(), window_id));
             }
         }
         _ => {
             if AUTH_STATE.compare_exchange(AUTH_UNKNOWN, AUTH_PENDING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 if let Ok(mut pending) = PENDING_NOTIFICATIONS.lock() {
-                    pending.push((title.to_owned(), body.to_owned()));
+                    pending.push((title.to_owned(), body.to_owned(), window_id));
                 }
                 let center = UNUserNotificationCenter::currentNotificationCenter();
                 let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
@@ -290,8 +335,8 @@ fn send_native(title: &str, body: &str) {
                     let queued = PENDING_NOTIFICATIONS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
                     if granted.as_bool() {
                         AUTH_STATE.store(AUTH_GRANTED, Ordering::Release);
-                        for (title, body) in queued {
-                            post_native(&title, &body);
+                        for (title, body, window_id) in queued {
+                            post_native(&title, &body, window_id);
                         }
                     } else {
                         AUTH_STATE.store(AUTH_DENIED, Ordering::Release);
@@ -299,7 +344,7 @@ fn send_native(title: &str, body: &str) {
                 });
                 center.requestAuthorizationWithOptions_completionHandler(options, &completion);
             } else {
-                send_native(title, body);
+                send_native(title, body, window_id);
             }
         }
     }
@@ -308,9 +353,9 @@ fn send_native(title: &str, body: &str) {
 /// Sends a native Notification Center banner when running inside `tron.app`
 /// with the default `osascript` command. Returns a fallback command when
 /// running as a bare binary (no bundle identifier) or using a custom command.
-pub fn notify(program: &str, title: &str, body: &str) -> Option<Command> {
+pub fn notify(program: &str, title: &str, body: &str, window_id: Option<u64>) -> Option<Command> {
     if program == "osascript" && in_app_bundle() {
-        send_native(title, body);
+        send_native(title, body, window_id);
         return None;
     }
     Some(notification(program, title, body))
@@ -344,9 +389,9 @@ mod tests {
     #[test]
     fn falls_back_to_osascript_outside_app_bundle() {
         assert!(!in_app_bundle());
-        let cmd = notify("osascript", "Title", "Body").expect("bare binary uses fallback");
+        let cmd = notify("osascript", "Title", "Body", Some(7)).expect("bare binary uses fallback");
         assert_eq!(cmd.get_program(), "osascript");
-        let custom = notify("terminal-notifier", "Title", "Body").expect("custom command preserved");
+        let custom = notify("terminal-notifier", "Title", "Body", None).expect("custom command preserved");
         assert_eq!(custom.get_program(), "terminal-notifier");
     }
 }

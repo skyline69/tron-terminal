@@ -4,6 +4,7 @@ mod accessibility;
 mod cli;
 mod clipboard;
 mod harness;
+mod helpers;
 mod input;
 mod launcher;
 #[cfg(target_os = "macos")]
@@ -18,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -32,8 +33,7 @@ use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy};
-use winit::icon::{Icon, RgbaIcon};
-use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{
     ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Theme as WindowTheme, UserAttentionType, Window,
     WindowAttributes, WindowId,
@@ -46,15 +46,16 @@ use tron_core::{
     CursorShape, FileLink, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchCase, SearchMatch,
     SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, TermEvent, Terminal,
 };
-use tron_font::{CellMetrics, FontSystem};
+use tron_font::FontSystem;
 use tron_inspect::Inspector;
-use tron_pty::{Pty, SpawnOptions, WindowSize};
+use tron_pty::{Pty, SpawnOptions};
 use tron_render::{
     BackgroundImageData, BackgroundImageFit, GlowLine, Gpu, LinkHighlight, Overlay, PostShader, Renderer, Scrollbar,
     Streak, Theme,
 };
 
 use clipboard::Clipboard;
+use helpers::*;
 
 /// Delay before re-checking a frame held back by synchronized output.
 const SYNC_POLL: Duration = Duration::from_millis(8);
@@ -72,7 +73,7 @@ const CONFIG_ERROR_TIME: Duration = Duration::from_secs(15);
 /// Duration of the visual bell flash.
 const FLASH: Duration = Duration::from_millis(150);
 /// Frame rate of continuous shader animations while the window has no focus.
-const UNFOCUSED_FPS: u32 = 10;
+pub(crate) const UNFOCUSED_FPS: u32 = 10;
 /// How long the overlay scrollbar stays after scrolling stops, and how long it fades.
 const SCROLLBAR_VISIBLE: Duration = Duration::from_millis(900);
 const SCROLLBAR_FADE: Duration = Duration::from_millis(250);
@@ -150,6 +151,8 @@ fn main() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    macos::install_notification_proxy(proxy.clone());
     let update_found = Arc::new(Mutex::new(None));
     if config.updates.check
         && std::env::var_os("TRON_SCREENSHOT").is_none()
@@ -667,6 +670,8 @@ struct Session {
     harness_turn: harness::TurnState,
     harness_read_bytes: u64,
     harness_notify_at: Option<Instant>,
+    /// Whether the last harness-watch poll saw a remote command (`ssh`, `mosh`, `docker`, ...).
+    harness_remote: bool,
     /// Whether the terminal is waiting for hidden line input (password prompt).
     password_prompt: bool,
     /// Animated expansion (0.0..=1.0) of the secure input glow bar.
@@ -907,6 +912,7 @@ impl App {
             harness_turn: harness::TurnState::default(),
             harness_read_bytes: 0,
             harness_notify_at: None,
+            harness_remote: false,
             password_prompt: false,
             secure_line_span: 0.0,
             secure_line_anim: None,
@@ -1190,7 +1196,8 @@ impl ApplicationHandler for App {
                 if session.harness_notify_at.is_some_and(|at| at <= now) {
                     session.harness_notify_at = None;
                     if let Some(name) = session.harness_turn.poll_idle(now)
-                        && session.harness_config.notify
+                        && session.harness_config.idle_notify
+                        && session.harness_config.should_notify(&name)
                     {
                         session.notify(&format!("{name} finished"), "Ready for input.", None);
                     }
@@ -1222,6 +1229,14 @@ impl ApplicationHandler for App {
         for command in menu::take_commands() {
             self.run_menu_command(command);
         }
+        #[cfg(target_os = "macos")]
+        for raw in macos::take_activated_windows() {
+            if let Some((&id, session)) = self.sessions.iter().find(|&(&id, _)| window_key(id) == raw) {
+                self.active = Some(id);
+                macos::activate_app();
+                session.window.focus_window();
+            }
+        }
         let mut closed = Vec::new();
         let mut previews = Vec::new();
         for (&id, session) in &mut self.sessions {
@@ -1234,10 +1249,18 @@ impl ApplicationHandler for App {
             if session.update_harness() && self.preview.is_none() {
                 session.apply_appearance(&self.config, self.paths.as_ref());
             }
+            let in_remote = session.harness_watch.in_remote();
+            if session.harness_remote && !in_remote {
+                let mut term = session.shared.term.lock();
+                if !is_local_host(term.cwd_host(), tron_pty::hostname()) {
+                    term.clear_cwd();
+                }
+            }
+            session.harness_remote = in_remote;
             let total_read = session.shared.read_bytes.load(Ordering::Relaxed);
             let read_delta = total_read.saturating_sub(session.harness_read_bytes);
             session.harness_read_bytes = total_read;
-            if read_delta > 0 {
+            if read_delta > 0 && session.harness_config.idle_notify {
                 session.harness_notify_at = session.harness_turn.on_output(Instant::now(), read_delta);
             }
             session.update_password_prompt();
@@ -1678,6 +1701,10 @@ impl Session {
         self.note_activity();
         self.harness_watch.set_names(harness::names(&config.harness));
         self.harness_config = config.harness.clone();
+        self.harness_turn.set_idle_timeout(config.harness.idle_timeout());
+        if !config.harness.idle_notify {
+            self.harness_notify_at = None;
+        }
         if let Some(found) = &self.harness_line.harness {
             self.harness_line.color = harness::color(&found.name, &config.harness).unwrap_or(self.harness_line.color);
         }
@@ -2001,7 +2028,9 @@ impl Session {
             spawn_detached(command);
         }
         #[cfg(target_os = "macos")]
-        if let Some(command) = macos::notify(&self.settings.notify_command, title, body) {
+        if let Some(command) =
+            macos::notify(&self.settings.notify_command, title, body, Some(window_key(self.window.id())))
+        {
             spawn_detached(command);
         }
     }
@@ -2029,9 +2058,11 @@ impl Session {
                     if matches!(self.settings.bell, Bell::Visual | Bell::Both) {
                         self.flash_until = Some(Instant::now() + FLASH);
                     }
-                    if self.harness_config.notify && !self.focused {
+                    if !self.focused {
                         let recent_key = self.last_key.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
-                        if let Some(name) = self.harness_turn.on_bell(Instant::now(), recent_key) {
+                        if let Some(name) = self.harness_turn.on_bell(Instant::now(), recent_key)
+                            && self.harness_config.should_notify(&name)
+                        {
                             self.harness_notify_at = None;
                             self.notify(&format!("{name} needs attention"), "Waiting in the terminal.", None);
                         }
@@ -2070,8 +2101,8 @@ impl Session {
                     self.renderer.set_progress(progress);
                     if was_active
                         && progress == Progress::Hidden
-                        && self.harness_config.notify
                         && let Some(name) = self.harness_turn.on_progress_done()
+                        && self.harness_config.should_notify(&name)
                     {
                         self.harness_notify_at = None;
                         self.notify(&format!("{name} finished"), "Ready for input.", None);
@@ -3482,16 +3513,27 @@ impl Session {
             }
             (MouseButton::Left, false) => {
                 self.mouse.selecting = false;
-                let text = {
+                let (text, prompt_move) = {
                     let mut term = self.shared.term.lock();
                     if self.mouse.pending_click {
                         term.set_selection(None);
-                        None
+                        let point = term.viewport_point(row, col);
+                        let delta = term.prompt_click_delta(point.line, point.col);
+                        let app_cursor = term.modes().contains(Modes::APP_CURSOR);
+                        (None, delta.map(|d| (d, app_cursor)))
                     } else {
-                        term.selection_text()
+                        (term.selection_text(), None)
                     }
                 };
-                if let Some(text) = text
+                if let Some((delta, app_cursor)) = prompt_move {
+                    let seq: &[u8] = match (delta < 0, app_cursor) {
+                        (true, true) => b"\x1bOD",
+                        (true, false) => b"\x1b[D",
+                        (false, true) => b"\x1bOC",
+                        (false, false) => b"\x1b[C",
+                    };
+                    self.send(seq.repeat(delta.unsigned_abs()));
+                } else if let Some(text) = text
                     && self.settings.copy_on_select
                 {
                     self.clipboard.store(true, text);
@@ -3770,7 +3812,7 @@ impl Session {
         let next_name = found.as_ref().map(|h| h.name.clone());
         if let Some(prev) = &self.harness_line.harness
             && found.is_none()
-            && self.harness_config.notify
+            && self.harness_config.should_notify(&prev.name)
             && !self.harness_turn.was_notified()
             && !tron_pty::process_group_alive(prev.group)
         {
@@ -4376,1055 +4418,5 @@ fn spawn_reader(
     Ok(())
 }
 
-/// A press of `key` with no modifiers, as winit would report it, for bindings
-/// that send a key.
-fn unmodified_key(key: &BindKey) -> Option<KeyEvent> {
-    let (logical, physical, text) = match key {
-        BindKey::Char(c) => (Key::Character(c.to_string().into()), KeyCode::Space, Some(c.to_string())),
-        BindKey::Named(name) => {
-            let (named, code) = match name.as_str() {
-                "enter" => (NamedKey::Enter, KeyCode::Enter),
-                "tab" => (NamedKey::Tab, KeyCode::Tab),
-                "backspace" => (NamedKey::Backspace, KeyCode::Backspace),
-                "escape" => (NamedKey::Escape, KeyCode::Escape),
-                "insert" => (NamedKey::Insert, KeyCode::Insert),
-                "delete" => (NamedKey::Delete, KeyCode::Delete),
-                "home" => (NamedKey::Home, KeyCode::Home),
-                "end" => (NamedKey::End, KeyCode::End),
-                "page_up" => (NamedKey::PageUp, KeyCode::PageUp),
-                "page_down" => (NamedKey::PageDown, KeyCode::PageDown),
-                "up" => (NamedKey::ArrowUp, KeyCode::ArrowUp),
-                "down" => (NamedKey::ArrowDown, KeyCode::ArrowDown),
-                "left" => (NamedKey::ArrowLeft, KeyCode::ArrowLeft),
-                "right" => (NamedKey::ArrowRight, KeyCode::ArrowRight),
-                _ => return None,
-            };
-            (Key::Named(named), code, None)
-        }
-    };
-    Some(KeyEvent {
-        physical_key: PhysicalKey::Code(physical),
-        logical_key: logical.clone(),
-        text: text.as_deref().map(Into::into),
-        location: KeyLocation::Standard,
-        state: ElementState::Pressed,
-        repeat: false,
-        text_with_all_modifiers: text.as_deref().map(Into::into),
-        key_without_modifiers: logical,
-    })
-}
-
-fn bind_key(key: &Key) -> Option<BindKey> {
-    match key {
-        Key::Character(text) => {
-            let mut chars = text.chars();
-            let c = chars.next()?;
-            chars.next().is_none().then(|| BindKey::Char(c.to_lowercase().next().unwrap_or(c)))
-        }
-        Key::Named(named) => {
-            let function = match named {
-                NamedKey::F1 => Some(1),
-                NamedKey::F2 => Some(2),
-                NamedKey::F3 => Some(3),
-                NamedKey::F4 => Some(4),
-                NamedKey::F5 => Some(5),
-                NamedKey::F6 => Some(6),
-                NamedKey::F7 => Some(7),
-                NamedKey::F8 => Some(8),
-                NamedKey::F9 => Some(9),
-                NamedKey::F10 => Some(10),
-                NamedKey::F11 => Some(11),
-                NamedKey::F12 => Some(12),
-                _ => None,
-            };
-            if let Some(n) = function {
-                return Some(BindKey::Named(format!("f{n}")));
-            }
-            let name = match named {
-                NamedKey::Enter => "enter",
-                NamedKey::Tab => "tab",
-                NamedKey::Backspace => "backspace",
-                NamedKey::Escape => "escape",
-                NamedKey::Insert => "insert",
-                NamedKey::Delete => "delete",
-                NamedKey::Home => "home",
-                NamedKey::End => "end",
-                NamedKey::PageUp => "page_up",
-                NamedKey::PageDown => "page_down",
-                NamedKey::ArrowUp => "up",
-                NamedKey::ArrowDown => "down",
-                NamedKey::ArrowLeft => "left",
-                NamedKey::ArrowRight => "right",
-                _ => return None,
-            };
-            Some(BindKey::Named(name.to_owned()))
-        }
-        _ => None,
-    }
-}
-
-/// Text inserted for dropped data: shell-quoted file paths, or plain text.
-fn dropped_text(value: &dyn TypedData) -> Option<String> {
-    match value.type_().hint() {
-        Some(TypeHint::UriList) => {
-            let uris = value.try_as_uris().ok()?;
-            let items = match uris.iter().map(|uri| file_uri_path(uri)).collect::<Option<Vec<_>>>() {
-                Some(paths) if !paths.is_empty() => paths,
-                _ => uris,
-            };
-            Some(items.iter().map(|item| shell_quote(item)).collect::<Vec<_>>().join(" "))
-        }
-        _ => value.try_as_string().ok(),
-    }
-}
-
-/// Whether an OSC 7 hostname refers to this machine.
-fn is_local_host(host: Option<&str>, local_hostname: Option<&str>) -> bool {
-    let Some(host) = host.filter(|h| !h.is_empty()) else { return true };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let Some(local) = local_hostname.filter(|h| !h.is_empty()) else { return false };
-    let host_short = host.split('.').next().unwrap_or(host);
-    let local_short = local.split('.').next().unwrap_or(local);
-    host.eq_ignore_ascii_case(local) || host_short.eq_ignore_ascii_case(local_short)
-}
-
-/// Local path of a `file:` URI with an empty or `localhost` host, `%XX`
-/// escapes decoded. `None` for other URIs.
-fn file_uri_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
-    path.starts_with('/').then(|| percent_decode(path))
-}
-
-/// Quotes `text` for POSIX shells: single quotes, with `'` written as `'\''`.
-fn save_temp_png(bytes: &[u8]) -> io::Result<PathBuf> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("tron-paste-{stamp}-{seq}.png"));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-    file.write_all(bytes)?;
-    Ok(path)
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-/// Pointer for a CSS cursor name, or one of the common X cursor names. `None`
-/// for the default or unknown names.
-fn pointer_icon(name: &str) -> Option<CursorIcon> {
-    let css = match name {
-        "left_ptr" | "arrow" | "top_left_arrow" => "default",
-        "hand" | "hand1" | "hand2" | "pointing_hand" => "pointer",
-        "xterm" | "ibeam" => "text",
-        "watch" => "wait",
-        "fleur" => "move",
-        "sb_h_double_arrow" => "ew-resize",
-        "sb_v_double_arrow" => "ns-resize",
-        other => other,
-    };
-    css.parse().ok()
-}
-
-/// A random hex token from the kernel, or from the clock when that fails.
-fn random_token() -> String {
-    let mut bytes = [0u8; 16];
-    if File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).is_err() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        bytes = (nanos ^ u128::from(std::process::id()) << 64).to_le_bytes();
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// How a clicked `path:line[:col]` file link should be launched.
-#[derive(Debug, PartialEq, Eq)]
-enum EditorLaunch {
-    /// GUI editor or OS opener spawned detached.
-    Detached(Vec<String>),
-    /// Terminal editor opened in a new tron window.
-    Terminal(Vec<String>),
-}
-
-/// Resolves a file link path to an absolute path, expanding `~/` and joining
-/// relative paths onto `cwd`. Returns `None` when a relative or `~/` path has no base.
-fn resolve_file_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return Some(home?.join(rest));
-    }
-    let path = Path::new(raw);
-    if path.is_absolute() { Some(path.to_path_buf()) } else { Some(cwd?.join(path)) }
-}
-
-/// Splits a command string into argv words, honoring single quotes, double quotes
-/// and backslash escapes outside single quotes.
-fn split_command_words(input: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_word = false;
-    let mut quote = None;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if c == '\'' {
-                    quote = None;
-                } else {
-                    current.push(c);
-                }
-            }
-            Some('"') => {
-                if c == '"' {
-                    quote = None;
-                } else if c == '\\'
-                    && matches!(chars.peek(), Some('"' | '\\'))
-                    && let Some(escaped) = chars.next()
-                {
-                    current.push(escaped);
-                } else {
-                    current.push(c);
-                }
-            }
-            Some(_) => unreachable!(),
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    in_word = true;
-                }
-                '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                        in_word = true;
-                    }
-                }
-                c if c.is_ascii_whitespace() => {
-                    if in_word {
-                        words.push(std::mem::take(&mut current));
-                        in_word = false;
-                    }
-                }
-                _ => {
-                    current.push(c);
-                    in_word = true;
-                }
-            },
-        }
-    }
-    if in_word {
-        words.push(current);
-    }
-    words
-}
-
-/// Builds the command to open `path` at `line` (and optional `col`) with `editor`,
-/// or falls back to `open_command` with the bare file path when no editor is set.
-fn file_editor_command(
-    editor: Option<&str>,
-    open_command: &str,
-    path: &Path,
-    line: u32,
-    col: Option<u32>,
-) -> EditorLaunch {
-    let path_str = path.to_string_lossy().into_owned();
-    let Some(mut words) = editor.map(split_command_words).filter(|w| !w.is_empty()) else {
-        return EditorLaunch::Detached(vec![open_command.to_owned(), path_str]);
-    };
-    let name =
-        Path::new(&words[0]).file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-    let is_tui = matches!(
-        name.as_str(),
-        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "micro" | "kak" | "joe" | "jed" | "pico" | "mg" | "fresh"
-    ) || (name == "emacs"
-        && words[1..].iter().any(|a| matches!(a.as_str(), "-nw" | "--no-window-system")))
-        || (name == "emacsclient" && words[1..].iter().any(|a| matches!(a.as_str(), "-t" | "-nw" | "--tty")));
-
-    let has_template = words[1..].iter().any(|a| a.contains("{path}") || a.contains("{line}") || a.contains("{col}"));
-    if has_template {
-        let line_s = line.to_string();
-        let col_s = col.unwrap_or(1).to_string();
-        let mut had_path = false;
-        for arg in &mut words[1..] {
-            if arg.contains("{path}") {
-                had_path = true;
-            }
-            *arg = arg.replace("{path}", &path_str).replace("{line}", &line_s).replace("{col}", &col_s);
-        }
-        if !had_path {
-            words.push(path_str);
-        }
-    } else {
-        let colon = match col {
-            Some(c) => format!("{path_str}:{line}:{c}"),
-            None => format!("{path_str}:{line}"),
-        };
-        match name.as_str() {
-            "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "antigravity" => {
-                if !words[1..].iter().any(|a| matches!(a.as_str(), "--goto" | "-g")) {
-                    words.push("--goto".into());
-                }
-                words.push(colon);
-            }
-            "zed" | "zeditor" | "subl" | "sublime_text" | "mate" | "fleet" | "hx" | "helix" | "micro" | "fresh" => {
-                words.push(colon);
-            }
-            "nvim" | "vim" | "gvim" | "mvim" | "neovide" => {
-                words.push(match col {
-                    Some(c) => format!("+call cursor({line},{c})"),
-                    None => format!("+{line}"),
-                });
-                words.push("--".into());
-                words.push(path_str);
-            }
-            "vi" | "joe" | "jed" | "pico" | "mg" => {
-                words.push(format!("+{line}"));
-                words.push(path_str);
-            }
-            "nano" => {
-                words.push(match col {
-                    Some(c) => format!("+{line},{c}"),
-                    None => format!("+{line}"),
-                });
-                words.push("--".into());
-                words.push(path_str);
-            }
-            "kak" => {
-                words.push(match col {
-                    Some(c) => format!("+{line}:{c}"),
-                    None => format!("+{line}"),
-                });
-                words.push("--".into());
-                words.push(path_str);
-            }
-            "emacs" | "emacsclient" => {
-                words.push(match col {
-                    Some(c) => format!("+{line}:{c}"),
-                    None => format!("+{line}"),
-                });
-                words.push(path_str);
-            }
-            "kate" => {
-                words.push("-l".into());
-                words.push(line.to_string());
-                if let Some(c) = col {
-                    words.push("-c".into());
-                    words.push(c.to_string());
-                }
-                words.push(path_str);
-            }
-            "idea" | "goland" | "pycharm" | "rustrover" | "clion" | "webstorm" | "rubymine" | "phpstorm" | "rider"
-            | "datagrip" | "studio" => {
-                words.push("--line".into());
-                words.push(line.to_string());
-                if let Some(c) = col {
-                    words.push("--column".into());
-                    words.push(c.to_string());
-                }
-                words.push(path_str);
-            }
-            _ => words.push(path_str),
-        }
-    }
-    if is_tui { EditorLaunch::Terminal(words) } else { EditorLaunch::Detached(words) }
-}
-
-/// Runs a program without waiting for it, reaping it on a helper thread.
-fn spawn_detached(mut command: Command) {
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    match command.spawn() {
-        Ok(mut child) => {
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(error) => log::error!("failed to run {:?}: {error}", command.get_program()),
-    }
-}
-
-/// Names the window after the desktop entry (Wayland app id, X11 `WM_CLASS`), so
-/// launchers, task bars and desktop search match windows to it and show its icon.
-#[cfg(not(target_os = "macos"))]
-fn with_app_id(attributes: WindowAttributes, event_loop: &dyn ActiveEventLoop) -> WindowAttributes {
-    use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
-    use winit::platform::x11::{ActiveEventLoopExtX11, WindowAttributesX11};
-    const APP_ID: &str = "dev.tron.Terminal";
-    if event_loop.is_wayland() {
-        attributes.with_platform_attributes(Box::new(WindowAttributesWayland::default().with_name(APP_ID, "tron")))
-    } else if event_loop.is_x11() {
-        attributes.with_platform_attributes(Box::new(WindowAttributesX11::default().with_name(APP_ID, "tron")))
-    } else {
-        attributes
-    }
-}
-
-/// Decodes `%XX` escapes in paths reported through OSC 7 or dropped as `file:` URIs.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Some(value) =
-                std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(value);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn resolve_config_path(raw: &str, paths: Option<&Paths>) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    let path = PathBuf::from(raw);
-    match paths {
-        Some(paths) if path.is_relative() => paths.config_dir.join(path),
-        _ => path,
-    }
-}
-
-/// Light or dark window decorations for a background color, so the title text
-/// contrasts with the terminal drawn under a transparent title bar.
-fn window_theme([r, g, b]: [u8; 3]) -> WindowTheme {
-    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
-    if luma < 128.0 { WindowTheme::Dark } else { WindowTheme::Light }
-}
-
-/// Physical pixels at the top of the surface covered by window decorations: the
-/// transparent macOS title bar (see `macos::window_attributes`), zero elsewhere
-/// and in full screen.
-fn top_inset(window: &dyn Window) -> f32 {
-    window.safe_area().top as f32
-}
-
-fn padding(padding: (u16, u16), scale_factor: f64) -> [f32; 2] {
-    let scale = scale_factor as f32;
-    [f32::from(padding.0) * scale, f32::from(padding.1) * scale]
-}
-
-/// `[shader] pause_after` in seconds, 0 for never.
-fn pause_after(seconds: u32) -> Option<Duration> {
-    (seconds > 0).then(|| Duration::from_secs(u64::from(seconds)))
-}
-
-/// Time between frames of continuous shader animations: the display's rate for
-/// `fps` 0, otherwise `fps` frames per second, at most [`UNFOCUSED_FPS`] without
-/// focus, and never faster than the display.
-fn animation_interval(fps: u32, focused: bool, frame_interval: Duration) -> Duration {
-    let fps = match (fps, focused) {
-        (0, _) => return frame_interval,
-        (fps, true) => fps,
-        (fps, false) => fps.min(UNFOCUSED_FPS),
-    };
-    Duration::from_secs_f64(1.0 / f64::from(fps)).max(frame_interval)
-}
-
-/// The overlay scrollbar thumb's top and height for a track from `track.0` to
-/// `track.1`: as tall as the visible share of the history, at least `min_height`,
-/// and at the bottom when the view shows the newest lines. `None` without history.
-/// The window title: the one a program set, else `directory` with the home
-/// directory written as `~`, else `default`, the `title` setting.
-fn window_title(program: Option<&str>, directory: Option<&Path>, home: Option<&Path>, default: &str) -> String {
-    if let Some(title) = program {
-        return title.to_owned();
-    }
-    let Some(directory) = directory else { return default.to_owned() };
-    match home.and_then(|home| directory.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => directory.display().to_string(),
-    }
-}
-
-/// How much of the distance left a smooth scroll covers in `elapsed` seconds, when
-/// it settles in `settle`. The same share of what is left every second, so the ease
-/// looks the same at any frame rate; five time constants land within a percent of
-/// the target. A settle time of zero follows the input without easing.
-fn ease_step(elapsed: f32, settle: f32) -> f32 {
-    if settle <= 0.0 || elapsed <= 0.0 {
-        return 1.0;
-    }
-    (1.0 - (-elapsed * 5.0 / settle).exp()).clamp(0.0, 1.0)
-}
-
-/// Default size of the inspector window in logical pixels.
-const INSPECTOR_SIZE: (u32, u32) = (1000, 720);
-
-/// How many frame and throughput samples the inspector graphs keep.
-const INSPECT_SAMPLES: usize = tron_inspect::HISTORY;
-
-/// How long one throughput sample covers, whatever rate the window draws at.
-const INSPECT_SAMPLE: Duration = Duration::from_millis(100);
-
-/// How many key presses the inspector lists.
-const INSPECT_KEYS: usize = 24;
-
-/// Longer than this between frames is the window resting, not a slow frame.
-const IDLE_FRAME_MS: f32 = 250.0;
-
-fn push_sample(samples: &mut VecDeque<f32>, value: f32) {
-    if samples.len() == INSPECT_SAMPLES {
-        samples.pop_front();
-    }
-    samples.push_back(value);
-}
-
-fn push_key(keys: &mut VecDeque<tron_inspect::KeyRecord>, key: tron_inspect::KeyRecord) {
-    if keys.len() == INSPECT_KEYS {
-        keys.pop_front();
-    }
-    keys.push_back(key);
-}
-
-/// Modifier keys held, as a binding would be written.
-fn held_modifiers(modifiers: ModifiersState, hyper: bool) -> String {
-    let held = [
-        (modifiers.control_key(), "ctrl"),
-        (modifiers.alt_key(), "alt"),
-        (modifiers.shift_key(), "shift"),
-        (modifiers.meta_key(), "super"),
-        (hyper, "hyper"),
-    ];
-    held.iter().filter(|(held, _)| *held).map(|(_, name)| *name).collect::<Vec<_>>().join("+")
-}
-
-/// Bytes as they would be written in a configuration file.
-fn escape_bytes(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|&byte| match byte {
-            0x1b => "\\e".to_owned(),
-            b'\r' => "\\r".to_owned(),
-            b'\n' => "\\n".to_owned(),
-            b'\t' => "\\t".to_owned(),
-            0x20..=0x7e => (byte as char).to_string(),
-            _ => format!("\\x{byte:02x}"),
-        })
-        .collect()
-}
-
-/// What the application reads of the mouse.
-fn mouse_reporting_name(modes: Modes) -> &'static str {
-    match modes {
-        _ if modes.contains(Modes::MOUSE_ANY) => "any event",
-        _ if modes.contains(Modes::MOUSE_BUTTON) => "buttons and drags",
-        _ if modes.contains(Modes::MOUSE_NORMAL) => "buttons",
-        _ if modes.contains(Modes::MOUSE_X10) => "presses (X10)",
-        _ => "off",
-    }
-}
-
-/// The modes the inspector lists, with what each one does.
-fn modes_report(modes: Modes) -> Vec<tron_inspect::Mode> {
-    const LISTED: &[(Modes, &str, &str)] = &[
-        (Modes::AUTOWRAP, "autowrap", "Text continues on the next line at the right edge (DECAWM)"),
-        (Modes::ORIGIN, "origin", "Cursor addressing is relative to the scroll region (DECOM)"),
-        (Modes::INSERT, "insert", "Printed characters push the rest of the line right (IRM)"),
-        (Modes::LINEFEED_NEWLINE, "newline", "A line feed also returns to column one (LNM)"),
-        (Modes::CURSOR_VISIBLE, "cursor", "The cursor is shown (DECTCEM)"),
-        (Modes::CURSOR_BLINK, "cursor blink", "The application asked the cursor to blink"),
-        (Modes::APP_CURSOR, "app cursor", "Arrow keys send application sequences (DECCKM)"),
-        (Modes::APP_KEYPAD, "app keypad", "The keypad sends application sequences (DECNKM)"),
-        (Modes::BRACKETED_PASTE, "bracketed paste", "Pasted text is wrapped in markers"),
-        (Modes::FOCUS_EVENTS, "focus events", "Focus and blur are reported to the application"),
-        (Modes::ALTERNATE_SCROLL, "alternate scroll", "The wheel sends arrow keys on the alternate screen"),
-        (Modes::MOUSE_SGR, "mouse SGR", "Mouse reports use the SGR encoding (1006)"),
-        (Modes::MOUSE_SGR_PIXELS, "mouse pixels", "Mouse reports carry pixels instead of cells (1016)"),
-        (Modes::SYNC_OUTPUT, "synchronized", "Output is held until the application ends the update (2026)"),
-        (Modes::REVERSE_VIDEO, "reverse video", "Foreground and background are swapped (DECSCNM)"),
-        (Modes::GRAPHEME_CLUSTERS, "grapheme clusters", "Width is measured per cluster (2027)"),
-        (Modes::COLOR_SCHEME_UPDATES, "color scheme", "Light and dark changes are reported (2031)"),
-        (Modes::ALLOW_COLUMN_SWITCH, "column switch", "DECCOLM may change the column count (40)"),
-    ];
-    LISTED.iter().map(|&(flag, name, help)| tron_inspect::Mode { name, help, on: modes.contains(flag) }).collect()
-}
-
-/// The command running in the window, the shell itself when nothing else runs.
-fn foreground_command(pty: &Pty) -> String {
-    let pid = tron_pty::terminal_foreground(pty.child_id()).unwrap_or_else(|| pty.child_id());
-    tron_pty::process_args(pid)
-        .filter(|args| !args.is_empty())
-        .map(|args| args.join(" "))
-        .unwrap_or_else(|| "shell".to_owned())
-}
-
-fn scrollbar_thumb(
-    track: (f32, f32),
-    rows: usize,
-    scrollback: usize,
-    offset: f32,
-    min_height: f32,
-) -> Option<(f32, f32)> {
-    if scrollback == 0 {
-        return None;
-    }
-    let length = (track.1 - track.0).max(0.0);
-    let height = (length * rows as f32 / (rows + scrollback) as f32).max(min_height).min(length);
-    let position = 1.0 - offset.clamp(0.0, scrollback as f32) / scrollback as f32;
-    Some((track.0 + (length - height) * position, height))
-}
-
-/// Highest refresh rate any connected monitor supports, in hertz.
-fn max_refresh_rate(event_loop: &dyn ActiveEventLoop) -> Option<u32> {
-    event_loop
-        .available_monitors()
-        .flat_map(|monitor| monitor.video_modes().chain(monitor.current_video_mode()))
-        .filter_map(|mode| mode.refresh_rate_millihertz())
-        .map(|millihertz| millihertz.get().div_ceil(1000))
-        .max()
-}
-
-/// One frame of the display the window is on. Wayland does not tell a surface
-/// which output it is on until it is mapped, and winit reports none, so the
-/// fastest connected monitor stands in: too fast only costs frames the
-/// compositor drops, while too slow caps the window below its display.
-/// [`Session::learn_frame_interval`] corrects it from the frames that follow.
-fn frame_interval(window: &dyn Window, fastest: Option<u32>) -> Duration {
-    let from_monitor = window
-        .current_monitor()
-        .and_then(|monitor| monitor.current_video_mode())
-        .and_then(|mode| mode.refresh_rate_millihertz())
-        .map(|mhz| Duration::from_secs_f64(1000.0 / f64::from(mhz.get())));
-    let from_fastest = fastest.filter(|hertz| *hertz > 0).map(|hertz| Duration::from_secs_f64(1.0 / f64::from(hertz)));
-    from_monitor.or(from_fastest).unwrap_or(Duration::from_micros(16_667))
-}
-
-/// Milliseconds between frames, from the shortest to the longest a display is
-/// likely to have: 240 Hz to 24 Hz.
-const FRAME_GAP_RANGE: std::ops::Range<f32> = 4.0..42.0;
-
-/// Whether a frame asked for now would be drawn before the display can show it.
-/// Half a frame of slack keeps the jitter of compositor-paced redraws from pushing
-/// every other frame to the next display refresh, while a mouse reporting a
-/// thousand times a second still waits its turn.
-fn too_early(now: Instant, next_frame: Instant, interval: Duration) -> bool {
-    next_frame.saturating_duration_since(now) > interval / 2
-}
-
-/// How far back the frame rate is measured: the frames of the last second.
-const FRAME_RATE_WINDOW: Duration = Duration::from_secs(1);
-
-/// The rate the window is drawing at, from the middle frame of the last second.
-/// None while it drew nothing in that second.
-///
-/// The middle one, not the average: a window that wakes for one frame after
-/// resting carries a gap far longer than the others, and an average of it drifts
-/// down frame by frame as the quicker ones age out of the second.
-fn frame_rate(frames: &VecDeque<(Instant, f32)>, now: Instant) -> Option<f32> {
-    let mut recent: Vec<f32> = frames
-        .iter()
-        .filter(|(at, _)| now.saturating_duration_since(*at) <= FRAME_RATE_WINDOW)
-        .map(|&(_, ms)| ms)
-        .filter(|ms| *ms > 0.0)
-        .collect();
-    if recent.is_empty() {
-        return None;
-    }
-    recent.sort_by(f32::total_cmp);
-    Some(1000.0 / recent[recent.len() / 2])
-}
-
-/// How far the frames must differ before the window believes it was moved to
-/// another display: 144 Hz to 120 Hz is 1.2, and jitter never reaches it.
-const SLOWER_DISPLAY: f32 = 1.2;
-
-/// How long the learned rate holds before the fastest monitor's is tried again.
-/// A window that did not move is drawn a little ahead of its display for the
-/// frames that takes, so this is rare.
-const FRAME_PROBE: Duration = Duration::from_secs(30);
-
-/// Gaps kept to learn the display's rate from, about a second of drawing.
-const FRAME_GAPS: usize = 60;
-
-/// The rate the window is really drawn at, from the quickest of the gaps between
-/// its frames. Returns none until enough of them arrived.
-///
-/// Wayland delivers a redraw when the compositor is ready for the next frame, so
-/// the gaps between frames drawn one after another are the display's, whichever
-/// monitor the window was moved to. Gaps outside [`FRAME_GAP_RANGE`] are a window
-/// that rested or a display slower than any of these, and are left out.
-///
-/// The tenth quickest, not the middle one: a window is never drawn faster than
-/// the rate it learned, so every gap carries the slack of the frame before it.
-/// Learning from the middle would add that slack to the rate each time and creep
-/// toward drawing once a second.
-fn learned_frame_interval(gaps: &VecDeque<f32>) -> Option<Duration> {
-    let mut drawn: Vec<f32> = gaps.iter().copied().filter(|gap| FRAME_GAP_RANGE.contains(gap)).collect();
-    if drawn.len() < FRAME_GAPS / 2 {
-        return None;
-    }
-    drawn.sort_by(f32::total_cmp);
-    Some(Duration::from_secs_f32(drawn[drawn.len() / 10] / 1000.0))
-}
-
-fn window_size(cols: usize, rows: usize, metrics: CellMetrics) -> WindowSize {
-    let clamp = |v: usize| v.min(usize::from(u16::MAX)) as u16;
-    WindowSize {
-        cols: clamp(cols),
-        rows: clamp(rows),
-        cell_width: clamp(metrics.width as usize),
-        cell_height: clamp(metrics.height as usize),
-    }
-}
-
-/// The app icon, for compositors that take it from the window, like KDE Plasma
-/// on Wayland and X11 window managers. Others find it through the desktop entry.
-fn window_icon() -> Option<Icon> {
-    const PNG: &[u8] = include_bytes!("../../../dist/dev.tron.Terminal.png");
-    let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
-    let mut rgba = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut rgba).ok()?;
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    rgba.truncate(info.buffer_size());
-    RgbaIcon::new(rgba, info.width, info.height).ok().map(Icon::from)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_bindings_send_unmodified_keys() {
-        let encode = |name: &str, modes| {
-            input::encode(&unmodified_key(&BindKey::Named(name.into())).unwrap(), input::Mods::default(), modes)
-        };
-        assert_eq!(encode("home", input::KeyModes::default()).as_deref(), Some(&b"\x1b[H"[..]));
-        assert_eq!(encode("end", input::KeyModes::default()).as_deref(), Some(&b"\x1b[F"[..]));
-        let app_cursor = input::KeyModes { app_cursor: true, ..input::KeyModes::default() };
-        assert_eq!(encode("home", app_cursor).as_deref(), Some(&b"\x1bOH"[..]));
-        assert!(unmodified_key(&BindKey::Named("f13".into())).is_none());
-    }
-
-    #[test]
-    fn window_icon_decodes() {
-        assert!(window_icon().is_some());
-    }
-
-    #[test]
-    fn harness_sweep_runs_from_the_center_past_the_sides() {
-        let (half, tail) = (500.0, 150.0);
-        assert_eq!(sweep_head(Duration::ZERO, half, tail), Some(0.0));
-        let middle = sweep_head(HARNESS_SWEEP / 2, half, tail).unwrap();
-        assert!(middle > half / 2.0 && middle < half + tail, "eases out: {middle}");
-        let late = sweep_head(HARNESS_SWEEP.mul_f32(0.99), half, tail).unwrap();
-        assert!(late - tail > half * 0.95, "the tail has nearly left the window: {late}");
-        assert_eq!(sweep_head(HARNESS_SWEEP, half, tail), None);
-    }
-
-    #[test]
-    fn window_title_prefers_the_program_then_the_folder() {
-        let home = Some(Path::new("/Users/efe"));
-        let projects = Some(Path::new("/Users/efe/Programming"));
-        assert_eq!(window_title(Some("vim"), projects, home, "tron"), "vim");
-        assert_eq!(window_title(None, projects, home, "tron"), "~/Programming");
-        assert_eq!(window_title(None, home, home, "tron"), "~");
-        assert_eq!(window_title(None, Some(Path::new("/tmp")), home, "tron"), "/tmp");
-        assert_eq!(window_title(None, None, home, "tron"), "tron");
-    }
-
-    #[test]
-    fn edge_fades_ease_in_and_out_over_their_duration() {
-        let start = Instant::now();
-        let mut fade = EdgeFade::default();
-        assert!(fade.step(start, [true, false]), "the first frame starts the fade");
-        assert_eq!(fade.strength, [0.0, 0.0]);
-        assert!(fade.step(start + EDGE_FADE / 2, [true, false]));
-        assert!((fade.strength[0] - 0.5).abs() < 1e-3, "halfway after half the time");
-        assert!(!fade.step(start + EDGE_FADE * 2, [true, false]), "arrived");
-        assert_eq!(fade.strength, [1.0, 0.0]);
-        // A long rest does not count toward the next change.
-        let later = start + Duration::from_secs(60);
-        assert!(fade.step(later, [false, true]));
-        assert_eq!(fade.strength, [1.0, 0.0]);
-        assert!(!fade.step(later + EDGE_FADE, [false, true]));
-        assert_eq!(fade.strength, [0.0, 1.0]);
-    }
-
-    #[test]
-    fn a_smooth_scroll_eases_the_same_way_at_any_frame_rate() {
-        assert_eq!(ease_step(0.016, 0.0), 1.0, "no settle time, no easing");
-        assert_eq!(ease_step(0.0, 0.08), 1.0, "no time passed on the first frame");
-        assert!(ease_step(0.08, 0.08) > 0.99, "settled after the settle time");
-        // Two half frames cover as much as one whole one.
-        let (half, whole) = (ease_step(0.008, 0.08), ease_step(0.016, 0.08));
-        assert!(((1.0 - (1.0 - half) * (1.0 - half)) - whole).abs() < 1e-6);
-    }
-
-    #[test]
-    fn frames_asked_for_faster_than_the_display_wait() {
-        let interval = Duration::from_micros(6944);
-        let now = Instant::now();
-        // A mouse that reports a thousand times a second asks for frames between two.
-        assert!(too_early(now, now + interval, interval), "a frame one interval early waits");
-        assert!(too_early(now, now + interval * 3 / 4, interval));
-        // Jitter around a compositor-paced redraw still draws.
-        assert!(!too_early(now, now + interval / 4, interval));
-        assert!(!too_early(now, now, interval));
-        assert!(!too_early(now + interval, now, interval), "a late frame draws at once");
-    }
-
-    #[test]
-    fn the_frame_rate_is_of_the_last_second_only() {
-        let now = Instant::now();
-        let frames = |samples: &[(f32, f32)]| {
-            samples
-                .iter()
-                .map(|&(seconds_ago, ms)| (now - Duration::from_secs_f32(seconds_ago), ms))
-                .collect::<VecDeque<(Instant, f32)>>()
-        };
-        // Frames drawn quickly a minute ago say nothing about now.
-        let stale = frames(&[(60.0, 6.9), (59.9, 6.9), (0.5, 100.0)]);
-        let rate = frame_rate(&stale, now).expect("one frame in the last second");
-        assert!((rate - 10.0).abs() < 0.1, "{rate} frames a second");
-        assert_eq!(frame_rate(&frames(&[(30.0, 6.9)]), now), None, "a window that has not drawn");
-        let steady = frames(&[(0.3, 6.94), (0.2, 6.94), (0.1, 6.94)]);
-        assert!((frame_rate(&steady, now).unwrap() - 144.0).abs() < 1.0);
-    }
-
-    /// The rate held steady while the window drew, whatever it did before.
-    #[test]
-    fn waking_after_a_rest_does_not_drag_the_frame_rate_down() {
-        let now = Instant::now();
-        let frames = |samples: &[(f32, f32)]| {
-            samples
-                .iter()
-                .map(|&(seconds_ago, ms)| (now - Duration::from_secs_f32(seconds_ago), ms))
-                .collect::<VecDeque<(Instant, f32)>>()
-        };
-        // The first frame after a rest waited 240 ms; the ones after it did not.
-        let mut samples = vec![(0.9, 240.0)];
-        samples.extend((1..40).map(|frame| (0.9 - frame as f32 * 0.00694, 6.94)));
-        let woken = frame_rate(&frames(&samples), now).expect("frames in the last second");
-        assert!((woken - 144.0).abs() < 1.0, "{woken} frames a second");
-        // And as the quick frames age out of the second, it does not drift.
-        let later = frame_rate(&frames(&samples[..8]), now).expect("frames in the last second");
-        assert!((later - 144.0).abs() < 1.0, "{later} frames a second");
-    }
-
-    /// What [`Session::learn_frame_interval`] does with a measurement.
-    fn believed(measured: Duration, current: Duration, fastest: Duration) -> Duration {
-        let measured = measured.max(fastest);
-        let changed = measured > current.mul_f32(SLOWER_DISPLAY) || measured.mul_f32(SLOWER_DISPLAY) < current;
-        match changed {
-            true => measured,
-            false => current,
-        }
-    }
-
-    #[test]
-    fn the_rate_follows_the_display_the_window_was_moved_to() {
-        let (fast, slow) = (Duration::from_micros(6944), Duration::from_micros(16667));
-        // Frames of the 60 Hz display it was moved to.
-        assert_eq!(believed(slow, fast, fast), slow);
-        // And back again.
-        assert_eq!(believed(fast, slow, fast), fast);
-        // Two frames delivered together do not make the display quicker than it is.
-        assert_eq!(believed(Duration::from_micros(4000), fast, fast), fast);
-        // Nor does the slack of a frame make it slower.
-        assert_eq!(believed(Duration::from_micros(7400), fast, fast), fast);
-    }
-
-    /// The rate a window is capped at must not creep upward from its own slack.
-    #[test]
-    fn the_learned_rate_does_not_drift_away_from_the_display() {
-        // Frames drawn at 144 Hz, each a little late, as a compositor delivers them.
-        let jittery: VecDeque<f32> = (0..FRAME_GAPS).map(|frame| 6.94 + (frame % 7) as f32 * 0.12).collect();
-        let learned = learned_frame_interval(&jittery).expect("enough frames").as_secs_f32() * 1000.0;
-        assert!(learned < 7.2, "learned {learned:.2} ms from frames of 6.94 ms and slack");
-
-        // Learning again from the frames that rate produces must not raise it.
-        let again: VecDeque<f32> = (0..FRAME_GAPS).map(|frame| learned + (frame % 7) as f32 * 0.12).collect();
-        let twice = learned_frame_interval(&again).expect("enough frames").as_secs_f32() * 1000.0;
-        assert!(twice - learned < 0.2, "{learned:.2} ms became {twice:.2} ms");
-    }
-
-    #[test]
-    fn the_frame_rate_is_learned_from_the_gaps_between_frames() {
-        let gaps = |values: &[f32]| values.iter().copied().collect::<VecDeque<f32>>();
-        assert_eq!(learned_frame_interval(&gaps(&[6.9; 10])), None, "too few frames to tell");
-        let fast = learned_frame_interval(&gaps(&[6.94; FRAME_GAPS])).expect("a display of 144 Hz");
-        assert!((fast.as_secs_f32() * 1000.0 - 6.94).abs() < 0.01);
-        // Frames the window rested between say nothing about the display.
-        let mut mixed = vec![16.6; 40];
-        mixed.extend([400.0, 900.0, 3000.0]);
-        let slow = learned_frame_interval(&gaps(&mixed)).expect("a display of 60 Hz");
-        assert!((slow.as_secs_f32() * 1000.0 - 16.6).abs() < 0.01);
-        assert_eq!(learned_frame_interval(&gaps(&[500.0; FRAME_GAPS])), None, "a window that only rested");
-    }
-
-    #[test]
-    fn the_fastest_monitor_stands_in_when_the_window_has_no_monitor() {
-        // Only the fallback is testable without a window; see `frame_interval`.
-        let from_fastest = |hertz: Option<u32>| {
-            hertz.filter(|hertz| *hertz > 0).map(|hertz| Duration::from_secs_f64(1.0 / f64::from(hertz)))
-        };
-        assert_eq!(from_fastest(Some(144)), Some(Duration::from_secs_f64(1.0 / 144.0)));
-        assert_eq!(from_fastest(Some(0)), None);
-        assert_eq!(from_fastest(None), None);
-    }
-
-    #[test]
-    fn scrollbar_thumb_follows_the_view() {
-        assert_eq!(scrollbar_thumb((0.0, 100.0), 10, 0, 0.0, 5.0), None, "no history, no scrollbar");
-        assert_eq!(scrollbar_thumb((0.0, 100.0), 10, 90, 0.0, 5.0), Some((90.0, 10.0)), "newest lines at the bottom");
-        assert_eq!(scrollbar_thumb((0.0, 100.0), 10, 90, 90.0, 5.0), Some((0.0, 10.0)), "oldest lines at the top");
-        assert_eq!(scrollbar_thumb((20.0, 120.0), 10, 90, 45.0, 5.0), Some((65.0, 10.0)));
-        assert_eq!(scrollbar_thumb((0.0, 100.0), 10, 100_000, 0.0, 20.0).map(|(_, height)| height), Some(20.0));
-    }
-
-    #[test]
-    fn animations_slow_down_without_focus() {
-        let display = Duration::from_micros(16_667);
-        assert_eq!(animation_interval(30, true, display), Duration::from_secs_f64(1.0 / 30.0));
-        assert_eq!(animation_interval(0, true, display), display, "0 follows the display");
-        assert_eq!(animation_interval(240, true, display), display, "never faster than the display");
-        assert_eq!(animation_interval(30, false, display), Duration::from_millis(100));
-        assert_eq!(animation_interval(0, false, display), display, "no cap: no slowdown either");
-        assert_eq!(animation_interval(5, false, display), Duration::from_millis(200));
-    }
-
-    #[test]
-    fn decorations_contrast_with_the_background() {
-        assert_eq!(window_theme([0x0a, 0x0e, 0x14]), WindowTheme::Dark, "tron");
-        assert_eq!(window_theme([0xf4, 0xf7, 0xfa]), WindowTheme::Light, "tron-light");
-        assert_eq!(window_theme([0x1e, 0x1e, 0x2e]), WindowTheme::Dark, "catppuccin-mocha");
-        assert_eq!(window_theme([0xfd, 0xf6, 0xe3]), WindowTheme::Light, "solarized-light");
-    }
-
-    #[test]
-    fn pointer_names_map_to_icons() {
-        assert_eq!(pointer_icon("pointer"), Some(CursorIcon::Pointer));
-        assert_eq!(pointer_icon("hand2"), Some(CursorIcon::Pointer));
-        assert_eq!(pointer_icon("default"), Some(CursorIcon::Default));
-        assert_eq!(pointer_icon("not-allowed"), Some(CursorIcon::NotAllowed));
-        assert_eq!(pointer_icon(""), None);
-        assert_eq!(pointer_icon("sparkles"), None);
-    }
-
-    #[test]
-    fn dropped_paths_are_shell_quoted() {
-        assert_eq!(shell_quote("/tmp/a b.txt"), "'/tmp/a b.txt'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
-        assert_eq!(shell_quote(""), "''");
-    }
-
-    #[test]
-    fn save_temp_png_writes_private_unique_files() {
-        use std::os::unix::fs::PermissionsExt;
-        let payload = b"\x89PNG\r\n\x1a\nfake";
-        let first = save_temp_png(payload).unwrap();
-        let second = save_temp_png(payload).unwrap();
-        assert_ne!(first, second);
-        assert_eq!(std::fs::read(&first).unwrap(), payload);
-        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_file(first);
-        let _ = std::fs::remove_file(second);
-    }
-
-    #[test]
-    fn dropped_file_uris_become_paths() {
-        assert_eq!(file_uri_path("file:///tmp/a%20b.txt").as_deref(), Some("/tmp/a b.txt"));
-        assert_eq!(file_uri_path("file://localhost/etc/hosts").as_deref(), Some("/etc/hosts"));
-        assert_eq!(file_uri_path("file://server/share/x"), None);
-        assert_eq!(file_uri_path("https://example.com/"), None);
-    }
-
-    #[test]
-    fn file_link_paths_resolve_relative_and_home() {
-        let cwd = Path::new("/work/repo");
-        let home = Path::new("/Users/me");
-        assert_eq!(
-            resolve_file_path("src/main.rs", Some(cwd), Some(home)),
-            Some(PathBuf::from("/work/repo/src/main.rs"))
-        );
-        assert_eq!(resolve_file_path("~/notes.md", Some(cwd), Some(home)), Some(PathBuf::from("/Users/me/notes.md")));
-        assert_eq!(resolve_file_path("/etc/hosts", None, None), Some(PathBuf::from("/etc/hosts")));
-        assert_eq!(resolve_file_path("src/main.rs", None, Some(home)), None);
-        assert_eq!(resolve_file_path("~/notes.md", Some(cwd), None), None);
-    }
-
-    #[test]
-    fn file_link_editors_build_gui_tui_template_and_fallback_commands() {
-        let path = Path::new("/work/src/main.rs");
-        assert_eq!(
-            file_editor_command(None, "open", path, 42, Some(5)),
-            EditorLaunch::Detached(vec!["open".into(), "/work/src/main.rs".into()])
-        );
-        assert_eq!(
-            file_editor_command(Some("code"), "open", path, 42, Some(5)),
-            EditorLaunch::Detached(vec!["code".into(), "--goto".into(), "/work/src/main.rs:42:5".into()])
-        );
-        assert_eq!(
-            file_editor_command(Some("/opt/homebrew/bin/nvim"), "open", path, 42, Some(5)),
-            EditorLaunch::Terminal(vec![
-                "/opt/homebrew/bin/nvim".into(),
-                "+call cursor(42,5)".into(),
-                "--".into(),
-                "/work/src/main.rs".into(),
-            ])
-        );
-        assert_eq!(
-            file_editor_command(Some("nvim"), "open", path, 42, None),
-            EditorLaunch::Terminal(vec!["nvim".into(), "+42".into(), "--".into(), "/work/src/main.rs".into()])
-        );
-        assert_eq!(
-            file_editor_command(Some("fresh"), "open", path, 42, Some(5)),
-            EditorLaunch::Terminal(vec!["fresh".into(), "/work/src/main.rs:42:5".into()])
-        );
-        assert_eq!(
-            file_editor_command(Some("hx"), "open", path, 42, None),
-            EditorLaunch::Terminal(vec!["hx".into(), "/work/src/main.rs:42".into()])
-        );
-        assert_eq!(
-            file_editor_command(Some("emacs -nw"), "open", path, 42, Some(5)),
-            EditorLaunch::Terminal(vec!["emacs".into(), "-nw".into(), "+42:5".into(), "/work/src/main.rs".into()])
-        );
-        assert_eq!(
-            file_editor_command(
-                Some("\"/Applications/My Editor.app/bin/ed\" --line {line} --col {col} {path}"),
-                "open",
-                path,
-                42,
-                None,
-            ),
-            EditorLaunch::Detached(vec![
-                "/Applications/My Editor.app/bin/ed".into(),
-                "--line".into(),
-                "42".into(),
-                "--col".into(),
-                "1".into(),
-                "/work/src/main.rs".into(),
-            ])
-        );
-        assert_eq!(
-            file_editor_command(Some("custom-ed"), "open", path, 42, Some(5)),
-            EditorLaunch::Detached(vec!["custom-ed".into(), "/work/src/main.rs".into()])
-        );
-    }
-
-    #[test]
-    fn osc7_host_matches_local_machine_only() {
-        assert!(is_local_host(None, Some("dev.local")));
-        assert!(is_local_host(Some(""), Some("dev.local")));
-        assert!(is_local_host(Some("localhost"), Some("dev.local")));
-        assert!(is_local_host(Some("LOCALHOST"), None));
-        assert!(is_local_host(Some("dev.local"), Some("dev.local")));
-        assert!(is_local_host(Some("DEV"), Some("dev.local")));
-        assert!(is_local_host(Some("dev.home"), Some("dev")));
-        assert!(!is_local_host(Some("prod.example"), Some("dev.local")));
-        assert!(!is_local_host(Some("prod"), None));
-    }
-}
+mod tests;

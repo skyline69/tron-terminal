@@ -71,7 +71,7 @@ case $version in
     [4-9].* | [1-9][0-9].* | 3.[2-9]* | 3.[1-9][0-9]*)
         has_features=1 ;;
 esac
-features='xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:osc7:overline:progressbar:sixel:strikethrough:sync:title:usstyle'
+features='xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:margins:osc7:overline:progressbar:rectfill:sixel:strikethrough:sync:title:usstyle'
 
 # Fixed indices, so attaching again replaces the entries instead of appending.
 i=0

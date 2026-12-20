@@ -355,6 +355,16 @@ esac
         assert!(control.len() - 2 + 40 + 17 <= 103, "ControlPath too long: {control}");
         std::fs::remove_dir_all(&long_fixture.root).unwrap();
 
+        // Forwarding flags (-L/-R/-D) are stripped from the probe, kept on the real session.
+        let fwd_fixture = Fixture::new("forwards", true);
+        let calls =
+            fwd_fixture.run(&["-L", "8080:localhost:8080", "-R9090:localhost:9090", "-D", "1080", "user@host"], true);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(!calls[1].contains("8080") && !calls[1].contains("9090") && !calls[1].contains("1080"), "{calls:?}");
+        assert!(calls[2].contains("-L 8080:localhost:8080") && calls[2].contains("-R9090:localhost:9090"), "{calls:?}");
+        assert!(calls[2].contains("-D 1080"), "{calls:?}");
+        std::fs::remove_dir_all(&fwd_fixture.root).unwrap();
+
         std::fs::remove_dir_all(&fixture.root).unwrap();
     }
 
@@ -433,7 +443,7 @@ esac
         };
         let run = |term: &str, args: &[&str]| run_ver(term, "tmux 3.8a", args);
         let set_override = r"set-option|-s|terminal-overrides[9173]|xterm-tron:Se=\E[0 q|;|";
-        let set_features = "set-option|-s|terminal-features[9173]|xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:osc7:overline:progressbar:sixel:strikethrough:sync:title:usstyle|;|";
+        let set_features = "set-option|-s|terminal-features[9173]|xterm-tron:256:RGB:bpaste:ccolour:clipboard:cstyle:extkeys:focus:hyperlinks:margins:osc7:overline:progressbar:rectfill:sixel:strikethrough:sync:title:usstyle|;|";
         let set = format!("{set_override}{set_features}");
         assert_eq!(run("xterm-tron", &[]), format!("{set}new-session|"));
         assert_eq!(run("xterm-tron", &["-L", "work", "a", "-t", "main"]), format!("-L|work|{set}a|-t|main|"));

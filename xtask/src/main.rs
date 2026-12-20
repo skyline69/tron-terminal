@@ -39,6 +39,18 @@ enum Task {
     /// Measure tron's speed
     #[command(subcommand)]
     Bench(Bench),
+    /// Build and ad-hoc sign a local macOS `tron.app` bundle for testing native features
+    MacosBundle {
+        /// Build with `--release`
+        #[arg(long)]
+        release: bool,
+        /// Open the resulting app bundle after building
+        #[arg(long)]
+        run: bool,
+        /// Output path for `tron.app` (defaults to `<target>/tron.app`)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -170,7 +182,71 @@ fn main() -> Result<()> {
         Task::Bench(Bench::Cells { args }) => {
             cargo(&["bench", "-p", "tron-render", "--features", "bench", "--bench", "cells", "--"], &args)
         }
+        Task::MacosBundle { release, run, out } => macos_bundle(release, run, out),
     }
+}
+
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root().join("target"), PathBuf::from)
+}
+
+fn workspace_version() -> Result<String> {
+    let manifest = fs::read_to_string(root().join("Cargo.toml"))?;
+    let mut in_pkg = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_pkg = trimmed == "[workspace.package]";
+        } else if in_pkg
+            && let Some(rest) = trimmed.strip_prefix("version")
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+        {
+            return Ok(rhs.trim().trim_matches('"').to_owned());
+        }
+    }
+    bail!("cannot find version in Cargo.toml")
+}
+
+fn macos_bundle(release: bool, run: bool, out: Option<PathBuf>) -> Result<()> {
+    ensure!(cfg!(target_os = "macos"), "macos-bundle requires macOS");
+    let mut build_args = vec!["build", "-p", "tron"];
+    if release {
+        build_args.push("--release");
+    }
+    cargo(&build_args, &[])?;
+    let profile = if release { "release" } else { "debug" };
+    let target = target_dir();
+    let binary = target.join(profile).join("tron");
+    ensure!(binary.is_file(), "built binary not found at {}", binary.display());
+
+    let app = out.unwrap_or_else(|| target.join("tron.app"));
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&macos)?;
+    fs::create_dir_all(&resources)?;
+    fs::copy(&binary, macos.join("tron"))?;
+
+    let version = workspace_version()?;
+    let plist = fs::read_to_string(root().join("dist/macos/Info.plist"))?.replace("@VERSION@", &version);
+    fs::write(contents.join("Info.plist"), plist)?;
+
+    let icns = root().join("dist/macos/Icon.icns");
+    if icns.is_file() {
+        fs::copy(icns, resources.join("Icon.icns"))?;
+    }
+    let sign = Command::new("codesign").args(["--force", "--sign", "-"]).arg(&app).status();
+    if let Ok(status) = sign
+        && !status.success()
+    {
+        eprintln!("warning: ad-hoc codesign failed");
+    }
+    println!("Built {}", app.display());
+    if run {
+        let status = Command::new("open").arg(&app).status()?;
+        ensure!(status.success(), "open {} failed", app.display());
+    }
+    Ok(())
 }
 
 fn root() -> PathBuf {

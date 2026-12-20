@@ -151,9 +151,43 @@ socket=$(
 # shellcheck disable=SC2016
 remote='if [ ! -f "$HOME/.terminfo/x/xterm-tron" ] && [ ! -f "$HOME/.terminfo/78/xterm-tron" ] && infocmp xterm-tron >/dev/null 2>&1; then exit 0; fi; if ! command -v tic >/dev/null 2>&1 || ! mkdir -p "$HOME/.terminfo"; then infocmp xterm-tron >/dev/null 2>&1; exit $?; fi; f=$HOME/.terminfo/.xterm-tron.$$.src; cat >"$f" && tic -x -o "$HOME/.terminfo" "$f" >/dev/null 2>&1; rm -f "$f"; infocmp xterm-tron >/dev/null 2>&1'
 
-if printf '%s\n' "$entry" |
-    "$real" -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=5 -o RequestTTY=no "$@" "sh -c '$remote'" >/dev/null 2>&1
-then
+# Runs the terminfo install probe without -L/-R/-D forwarding flags so the
+# probe master does not bind ports ahead of the interactive session (which
+# causes duplicate-forward warnings or fails ExitOnForwardFailure=yes).
+probe_ssh() {
+    total=$#
+    skip=
+    ended=
+    i=0
+    while [ "$i" -lt "$total" ]; do
+        arg=$1
+        shift
+        i=$((i + 1))
+        if [ -n "$skip" ]; then
+            skip=
+            continue
+        fi
+        if [ -z "$ended" ] && [ "$arg" = -- ]; then
+            ended=1
+            set -- "$@" "$arg"
+            continue
+        fi
+        if [ -z "$ended" ]; then
+            case $arg in
+                -L | -R | -D)
+                    skip=1
+                    continue ;;
+                -L?* | -R?* | -D?*)
+                    continue ;;
+            esac
+        fi
+        set -- "$@" "$arg"
+    done
+    printf '%s\n' "$entry" |
+        "$real" -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=5 -o RequestTTY=no "$@" "sh -c '$remote'" >/dev/null 2>&1
+}
+
+if probe_ssh "$@"; then
     printf '%s\n' "$key" >>"$cache"
     exec "$real" -o "ControlPath=$socket" "$@"
 fi
