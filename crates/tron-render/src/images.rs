@@ -375,10 +375,7 @@ impl ImagePipeline {
                     .or_else(|| {
                         (tile.placement_id == 0)
                             .then(|| {
-                                snapshot
-                                    .placements
-                                    .iter()
-                                    .find(|p| p.virtual_placement && p.image_id == tile.image_id)
+                                snapshot.placements.iter().find(|p| p.virtual_placement && p.image_id == tile.image_id)
                             })
                             .flatten()
                     })

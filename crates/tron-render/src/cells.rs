@@ -3,8 +3,8 @@
 
 use foldhash::HashMap;
 use std::mem::size_of;
-use std::time::Instant;
 use std::ops::Range;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use tron_core::{
@@ -2292,9 +2292,7 @@ fn should_snap_cursor(
         let at_line_start = cell.1 == 0 || (scroll_left > 0 && cell.1 == scroll_left);
         // Line wrap/newline to col 0 or left margin (`scroll_left` in right-hand tmux splits),
         // diagonal pane-switch jump (row and col both jump), or burst rewrite on the cursor row.
-        (row_changed && at_line_start)
-            || (row_changed && col_delta > 2)
-            || (row_damaged && col_delta > 2)
+        (row_changed && at_line_start) || (row_changed && col_delta > 2) || (row_damaged && col_delta > 2)
     })
 }
 

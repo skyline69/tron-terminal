@@ -934,8 +934,7 @@ impl Terminal {
         let line = self.grids[PRIMARY].screen_line(self.cursor.row);
         let param_value = |key: &[u8]| -> Option<&[u8]> {
             rest.iter().find_map(|part| {
-                part.split(|&b| b == b':')
-                    .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix(b"=")))
+                part.split(|&b| b == b':').find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix(b"=")))
             })
         };
         match kind {
@@ -2257,8 +2256,7 @@ impl Terminal {
         };
         let top = (row_off + params.get_or(offset, 1) as usize - 1).min(max_row);
         let left = (col_off + params.get_or(offset + 1, 1) as usize - 1).min(max_col);
-        let bottom =
-            (row_off + params.get_or(offset + 2, (max_row - row_off + 1) as u16) as usize - 1).min(max_row);
+        let bottom = (row_off + params.get_or(offset + 2, (max_row - row_off + 1) as u16) as usize - 1).min(max_row);
         let right = (col_off + params.get_or(offset + 3, (max_col - col_off + 1) as u16) as usize - 1).min(max_col);
         (top <= bottom && left <= right).then_some((top, left, bottom, right))
     }
@@ -2279,11 +2277,8 @@ impl Terminal {
                 self.clear_multicells(r, left, right + 1 - left);
             }
         }
-        let fill = if ch == ' ' && self.cursor.pen == Cell::BLANK {
-            Cell::BLANK
-        } else {
-            Cell { ch, ..self.cursor.pen }
-        };
+        let fill =
+            if ch == ' ' && self.cursor.pen == Cell::BLANK { Cell::BLANK } else { Cell { ch, ..self.cursor.pen } };
         let grid = &mut self.grids[self.active];
         for r in top..=bottom {
             let line = grid.row_mut(r);
@@ -2884,10 +2879,8 @@ impl Terminal {
     fn pointer_shape_osc(&mut self, raw: &[u8], terminator: &str) {
         let Ok(spec) = std::str::from_utf8(raw) else { return };
         if let Some(query) = spec.strip_prefix('?') {
-            let results: Vec<&str> = query
-                .split(',')
-                .map(|name| if is_known_pointer_shape(name) { "1" } else { "0" })
-                .collect();
+            let results: Vec<&str> =
+                query.split(',').map(|name| if is_known_pointer_shape(name) { "1" } else { "0" }).collect();
             self.respond(format!("\x1b]22;{}{terminator}", results.join(",")).as_bytes());
             return;
         }
@@ -3171,10 +3164,7 @@ fn is_hangul_jamo_extend(c: char) -> bool {
 }
 
 fn is_indic_virama(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA
-    )
+    matches!(u32::from(c), 0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA)
 }
 
 fn is_indic_consonant(c: char) -> bool {
@@ -3299,9 +3289,7 @@ impl Perform for Terminal {
                 while let Some(c) = current {
                     let width = match char_width(c, amb) {
                         Some(width @ 1..=2)
-                            if !is_regional_indicator(c)
-                                && !is_skin_tone_modifier(c)
-                                && !is_hangul_jamo_extend(c) =>
+                            if !is_regional_indicator(c) && !is_skin_tone_modifier(c) && !is_hangul_jamo_extend(c) =>
                         {
                             width
                         }
@@ -3537,11 +3525,8 @@ impl Perform for Terminal {
             ([], b'n') => match mode(0) {
                 5 => self.respond(b"\x1b[0n"),
                 6 => {
-                    let (row_off, col_off) = if self.modes.contains(Modes::ORIGIN) {
-                        (self.scroll_top, self.scroll_left)
-                    } else {
-                        (0, 0)
-                    };
+                    let (row_off, col_off) =
+                        if self.modes.contains(Modes::ORIGIN) { (self.scroll_top, self.scroll_left) } else { (0, 0) };
                     let reply = format!(
                         "\x1b[{};{}R",
                         self.cursor.row.saturating_sub(row_off) + 1,
@@ -3624,11 +3609,8 @@ impl Perform for Terminal {
             }
             ([b'?'], b'n') => match mode(0) {
                 6 => {
-                    let (row_off, col_off) = if self.modes.contains(Modes::ORIGIN) {
-                        (self.scroll_top, self.scroll_left)
-                    } else {
-                        (0, 0)
-                    };
+                    let (row_off, col_off) =
+                        if self.modes.contains(Modes::ORIGIN) { (self.scroll_top, self.scroll_left) } else { (0, 0) };
                     let reply = format!(
                         "\x1b[?{};{}R",
                         self.cursor.row.saturating_sub(row_off) + 1,

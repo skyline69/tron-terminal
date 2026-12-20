@@ -55,8 +55,13 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         (-4isize..=4).prop_map(Op::ScrollDisplay),
         any::<bool>().prop_map(Op::AltScreen),
         (3usize..=10, 3usize..=10).prop_map(|(c, r)| Op::Resize(c, r)),
-        (0u8..=3, 1usize..=6, 1usize..=6, 1usize..=6, 1usize..=6)
-            .prop_map(|(k, t, l, b, r)| Op::Rect(k, t.min(b), l.min(r), t.max(b), l.max(r))),
+        (0u8..=3, 1usize..=6, 1usize..=6, 1usize..=6, 1usize..=6).prop_map(|(k, t, l, b, r)| Op::Rect(
+            k,
+            t.min(b),
+            l.min(r),
+            t.max(b),
+            l.max(r)
+        )),
         (1usize..=4).prop_map(Op::InsertChars),
         (1usize..=4).prop_map(Op::DeleteChars),
         (1usize..=4).prop_map(Op::EraseChars),
@@ -91,9 +96,7 @@ fn apply_op(term: &mut Terminal, parser: &mut Parser, op: &Op) {
         Op::DeleteChars(n) => parser.advance(term, format!("\x1b[{n}P").as_bytes()),
         Op::EraseChars(n) => parser.advance(term, format!("\x1b[{n}X").as_bytes()),
         Op::LeftRightMargins(None) => parser.advance(term, b"\x1b[?69l"),
-        Op::LeftRightMargins(Some((l, r))) => {
-            parser.advance(term, format!("\x1b[?69h\x1b[{l};{r}s").as_bytes())
-        }
+        Op::LeftRightMargins(Some((l, r))) => parser.advance(term, format!("\x1b[?69h\x1b[{l};{r}s").as_bytes()),
     }
 }
 
@@ -138,7 +141,11 @@ fn assert_snapshot_matches_grid(term: &Terminal, snap: &Snapshot) {
     for y in 0..grid.rows() {
         let expected = grid.visible_row(y);
         let actual = &snap.rows[y];
-        assert_eq!(actual.cells, expected.cells, "snapshot mismatch on row {y} (shift={}, rshift={:?})", snap.shift, snap.region_shift);
+        assert_eq!(
+            actual.cells, expected.cells,
+            "snapshot mismatch on row {y} (shift={}, rshift={:?})",
+            snap.shift, snap.region_shift
+        );
         assert_eq!(actual.line_size, expected.line_size, "line_size mismatch on row {y}");
     }
 }

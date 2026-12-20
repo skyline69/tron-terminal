@@ -3577,11 +3577,8 @@ impl Session {
                 _ => self.try_paste_image(),
             },
             ClipboardTarget::Osc52 { target, terminator } => {
-                let payload = if self.settings.osc52 == Osc52::CopyPaste {
-                    text.as_deref().unwrap_or_default()
-                } else {
-                    ""
-                };
+                let payload =
+                    if self.settings.osc52 == Osc52::CopyPaste { text.as_deref().unwrap_or_default() } else { "" };
                 let reply = {
                     let mut term = self.shared.term.lock();
                     term.clipboard_reply(&target, payload, terminator);
@@ -3720,7 +3717,9 @@ impl Session {
         col: usize,
     ) -> Option<Vec<u8>> {
         // X10 mode (DECSET 9): press only, no modifiers, no motion, no wheel.
-        if modes.contains(Modes::MOUSE_X10) && !modes.intersects(Modes::MOUSE_NORMAL | Modes::MOUSE_BUTTON | Modes::MOUSE_ANY) {
+        if modes.contains(Modes::MOUSE_X10)
+            && !modes.intersects(Modes::MOUSE_NORMAL | Modes::MOUSE_BUTTON | Modes::MOUSE_ANY)
+        {
             if !pressed || motion || code >= 3 {
                 return None;
             }

@@ -431,10 +431,7 @@ fn process_group_member(group: u32) -> Option<u32> {
         return None;
     }
     let count = (written as usize) / std::mem::size_of::<i32>();
-    pids[..count.min(pids.len())]
-        .iter()
-        .copied()
-        .find_map(|p| u32::try_from(p).ok().filter(|&p| p > 0 && p != group))
+    pids[..count.min(pids.len())].iter().copied().find_map(|p| u32::try_from(p).ok().filter(|&p| p > 0 && p != group))
 }
 
 #[cfg(target_os = "linux")]

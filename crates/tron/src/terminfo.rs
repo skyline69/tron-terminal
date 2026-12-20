@@ -370,15 +370,16 @@ esac
 
         // Forwarding flags (-L/-R/-D, including bundled) are stripped from the probe, kept on the real session.
         let fwd_fixture = Fixture::new("forwards", true);
-        let calls = fwd_fixture.run(
-            &["-4L", "8080:localhost:8080", "-R9090:localhost:9090", "-D", "1080", "user@host"],
-            true,
-        );
+        let calls =
+            fwd_fixture.run(&["-4L", "8080:localhost:8080", "-R9090:localhost:9090", "-D", "1080", "user@host"], true);
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(!calls[1].contains("8080") && !calls[1].contains("9090") && !calls[1].contains("1080"), "{calls:?}");
         assert!(calls[1].contains(" -4 "), "bundled non-forwarding flag preserved: {calls:?}");
         assert!(calls[1].contains("-o ClearAllForwardings=yes"), "{calls:?}");
-        assert!(calls[2].contains("-4L 8080:localhost:8080") && calls[2].contains("-R9090:localhost:9090"), "{calls:?}");
+        assert!(
+            calls[2].contains("-4L 8080:localhost:8080") && calls[2].contains("-R9090:localhost:9090"),
+            "{calls:?}"
+        );
         assert!(calls[2].contains("-D 1080"), "{calls:?}");
         std::fs::remove_dir_all(&fwd_fixture.root).unwrap();
 

@@ -1159,14 +1159,7 @@ impl Graphics {
 
     /// Moves and clips images inside a scroll region (`Iscrl` / `imagescroll`).
     /// `delta` is negative for scroll-up and positive for scroll-down.
-    pub fn scroll_region(
-        &mut self,
-        top: i64,
-        bottom: i64,
-        cols: std::ops::Range<usize>,
-        delta: i64,
-        alt_screen: bool,
-    ) {
+    pub fn scroll_region(&mut self, top: i64, bottom: i64, cols: std::ops::Range<usize>, delta: i64, alt_screen: bool) {
         if self.placements.is_empty() || delta == 0 || top > bottom {
             return;
         }

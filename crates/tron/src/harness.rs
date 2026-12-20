@@ -407,7 +407,13 @@ fn parse_tmux_pane_info(stdout: &str) -> Option<(u32, Option<PathBuf>, bool)> {
 
 /// The harness in the active pane of the tmux client `client`, attached to `tty`,
 /// plus whether that pane's foreground command is remote and whether it is in a mode.
-fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String], depth: usize) -> (Option<(String, u32)>, bool, bool) {
+fn in_tmux(
+    client: u32,
+    args: &[String],
+    tty: &Path,
+    names: &[String],
+    depth: usize,
+) -> (Option<(String, u32)>, bool, bool) {
     if depth >= MAX_TMUX_DEPTH {
         return (None, false, false);
     }
@@ -429,9 +435,7 @@ fn in_tmux(client: u32, args: &[String], tty: &Path, names: &[String], depth: us
     }
     // 2. Socket path embedded by `setproctitle("tmux: client (%s)", socket_path)`
     //    when BSD / Linux-libbsd overwrote argv.
-    if !explicit_socket
-        && let Some(sock) = args.first().and_then(|a| setproctitle_socket(a))
-    {
+    if !explicit_socket && let Some(sock) = args.first().and_then(|a| setproctitle_socket(a)) {
         command.arg("-S").arg(sock);
         explicit_socket = true;
     }
@@ -632,6 +636,9 @@ mod tests {
             parse_tmux_pane_info("4321\t/dev/ttys005\t1\n"),
             Some((4321, Some(PathBuf::from("/dev/ttys005")), true))
         );
-        assert_eq!(parse_tmux_pane_info("4321\t/dev/ttys005\t0"), Some((4321, Some(PathBuf::from("/dev/ttys005")), false)));
+        assert_eq!(
+            parse_tmux_pane_info("4321\t/dev/ttys005\t0"),
+            Some((4321, Some(PathBuf::from("/dev/ttys005")), false))
+        );
     }
 }

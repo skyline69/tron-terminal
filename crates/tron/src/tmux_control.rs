@@ -89,10 +89,10 @@ impl TmuxControl {
         // tmux emits an initial empty `%begin`/`%end` guard on entering control mode.
         control.pending.push_back(PendingCommand::Startup);
         let mut commands = Vec::new();
-        commands.push(control.queue_command(
-            PendingCommand::Other,
-            format!("refresh-client -C {},{}\n", control.cols, control.rows),
-        ));
+        commands.push(
+            control
+                .queue_command(PendingCommand::Other, format!("refresh-client -C {},{}\n", control.cols, control.rows)),
+        );
         commands.push(control.queue_command(
             PendingCommand::ListWindows,
             "list-windows -F \"#{window_id}\t#{window_active}\t#{window_layout}\t#{window_name}\"\n".into(),
@@ -220,7 +220,9 @@ impl TmuxControl {
             self.handle_output(rest, true, &mut action);
         } else if let Some(rest) = line.strip_prefix(b"%layout-change ") {
             self.handle_layout_change(rest, &mut action);
-        } else if let Some(rest) = line.strip_prefix(b"%window-add ").or_else(|| line.strip_prefix(b"%unlinked-window-add ")) {
+        } else if let Some(rest) =
+            line.strip_prefix(b"%window-add ").or_else(|| line.strip_prefix(b"%unlinked-window-add "))
+        {
             if let Some(win_id) = parse_id(rest, b'@') {
                 self.windows.entry(win_id).or_default();
                 if self.active_window.is_none() {
@@ -429,8 +431,10 @@ impl TmuxControl {
         }
         // Draw thin split dividers between panes where layout leaves 1-cell gaps.
         if win.layout.len() > 1 {
-            let border = Cell { ch: '│', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
-            let hborder = Cell { ch: '─', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
+            let border =
+                Cell { ch: '│', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
+            let hborder =
+                Cell { ch: '─', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
             for rect in &win.layout {
                 let right_div = rect.x.saturating_add(rect.width);
                 if right_div < cols {
@@ -645,10 +649,7 @@ mod tests {
 
     #[test]
     fn parses_single_and_nested_split_layouts() {
-        assert_eq!(
-            parse_layout("bb62,80x24,0,0,0"),
-            vec![PaneRect { pane_id: 0, x: 0, y: 0, width: 80, height: 24 }]
-        );
+        assert_eq!(parse_layout("bb62,80x24,0,0,0"), vec![PaneRect { pane_id: 0, x: 0, y: 0, width: 80, height: 24 }]);
         // Horizontal split with vertical sub-split on the right.
         let nested = parse_layout("a1b2,80x24,0,0{40x24,0,0,1,39x24,41,0[39x12,41,0,2,39x11,41,13,3]}");
         assert_eq!(
