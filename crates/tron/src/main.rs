@@ -1277,6 +1277,7 @@ impl ApplicationHandler for App {
             }
             let in_remote = session.harness_watch.in_remote();
             if session.harness_remote && !in_remote {
+                session.app_pointer = None;
                 let mut term = session.shared.term.lock();
                 if !is_local_host(term.cwd_host(), tron_pty::hostname()) {
                     term.clear_cwd();
@@ -3910,6 +3911,13 @@ impl Session {
             && !tron_pty::process_group_alive(prev.group)
         {
             self.notify(&format!("{} finished", prev.name), "Returned to the shell.", None);
+        }
+        if let Some(prev) = &self.harness_line.harness
+            && found.as_ref().is_none_or(|next| next.name != prev.name || next.group != prev.group)
+        {
+            // Clear a pointer shape left behind by a harness inside tmux, where
+            // tmux keeps mouse tracking enabled and does not reset OSC 22.
+            self.app_pointer = None;
         }
         if prev_name != next_name {
             self.harness_turn.set_harness(next_name.as_deref());

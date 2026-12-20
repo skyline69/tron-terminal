@@ -614,7 +614,31 @@ fn grapheme_cluster_mode_can_be_turned_off() {
 
 #[test]
 fn pointer_shape_requests_become_events() {
-    let mut t = term(10, 2, b"\x1b]22;pointer\x07\x1b]22;\x1b\\");
+    let mut t = term(10, 2, b"\x1b]22;pointer\x07\x1b]22;\x1b\\\x1b]22;pointer\x07\x1b]22\x07");
+    assert_eq!(
+        t.take_events(),
+        vec![
+            TermEvent::PointerShape("pointer".into()),
+            TermEvent::PointerShape(String::new()),
+            TermEvent::PointerShape("pointer".into()),
+            TermEvent::PointerShape(String::new()),
+        ]
+    );
+}
+
+#[test]
+fn pointer_shape_clears_on_alt_screen_exit_and_reset() {
+    let mut t = term(10, 2, b"\x1b[?1049h\x1b]22;pointer\x07\x1b[?1049l");
+    assert_eq!(
+        t.take_events(),
+        vec![TermEvent::PointerShape("pointer".into()), TermEvent::PointerShape(String::new())]
+    );
+
+    // Leaving alt screen or resetting with no pointer shape set emits nothing.
+    let mut t = term(10, 2, b"\x1b[?1049h\x1b[?1049l\x1bc");
+    assert!(t.take_events().is_empty());
+
+    let mut t = term(10, 2, b"\x1b]22;pointer\x07\x1bc");
     assert_eq!(
         t.take_events(),
         vec![TermEvent::PointerShape("pointer".into()), TermEvent::PointerShape(String::new())]

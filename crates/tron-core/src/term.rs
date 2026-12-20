@@ -315,6 +315,8 @@ pub struct Terminal {
     notification: Option<PendingNotification>,
     /// A progress report is shown: a new prompt or a reset hides it.
     progress_shown: bool,
+    /// A mouse pointer shape (`OSC 22`) is set: leaving the alternate screen or a reset clears it.
+    pointer_shape_set: bool,
     /// iTerm2 image arriving with `MultipartFile`, still base64 encoded.
     multipart_image: Option<(InlineImageArgs, Vec<u8>)>,
     /// Scaled text (OSC 66) was written, so writes must check for it.
@@ -376,6 +378,7 @@ impl Terminal {
             marks: VecDeque::new(),
             notification: None,
             progress_shown: false,
+            pointer_shape_set: false,
             multipart_image: None,
             multicell: false,
             keyboard: [Vec::new(), Vec::new()],
@@ -2042,6 +2045,10 @@ impl Terminal {
             if !alternate {
                 self.graphics.clear_alt_screen();
                 self.keyboard[ALTERNATE].clear();
+                if self.pointer_shape_set {
+                    self.pointer_shape_set = false;
+                    self.events.push(TermEvent::PointerShape(String::new()));
+                }
             }
         }
         if clear && alternate {
@@ -2093,10 +2100,14 @@ impl Terminal {
         let extended = std::mem::take(&mut self.extended);
         let events = std::mem::take(&mut self.events);
         let progress_shown = self.progress_shown;
+        let pointer_shape_set = self.pointer_shape_set;
         *self = Self::new(self.cols(), self.rows(), self.max_scrollback);
         self.events = events;
         if progress_shown {
             self.events.push(TermEvent::Progress(Progress::Hidden));
+        }
+        if pointer_shape_set {
+            self.events.push(TermEvent::PointerShape(String::new()));
         }
         self.extended = extended;
         self.default_cursor_shape = shape;
@@ -2991,7 +3002,12 @@ impl Perform for Terminal {
             [b"99", metadata, payload @ ..] => self.kitty_notification(metadata, &payload.join(&b';'), terminator),
             [b"1337", rest @ ..] => self.iterm2(&rest.join(&b';')),
             [b"66", metadata, text @ ..] => self.text_sizing(metadata, &text.join(&b';')),
+            [b"22"] => {
+                self.pointer_shape_set = false;
+                self.events.push(TermEvent::PointerShape(String::new()));
+            }
             [b"22", name] if name.len() <= 64 => {
+                self.pointer_shape_set = !name.is_empty();
                 self.events.push(TermEvent::PointerShape(String::from_utf8_lossy(name).into_owned()));
             }
             [b"7777", token, payload @ ..] => self.events.push(TermEvent::StartupScreen {
