@@ -275,10 +275,10 @@ theorem dominantAxis_suppresses_jitter (dx dy : Int)
 def capWheelBurst (whole : Nat) (maxBurst : Nat) : Nat :=
   Nat.min whole maxBurst
 
-/-- Mouse-wheel burst is unconditionally bounded by `MAX_MOUSE_WHEEL_BURST = 2`. -/
+/-- Mouse-wheel burst is unconditionally bounded by `MAX_MOUSE_WHEEL_BURST = 1`. -/
 theorem wheel_burst_bounded (whole : Nat) :
-    capWheelBurst whole 2 ≤ 2 :=
-  Nat.min_le_right whole 2
+    capWheelBurst whole 1 ≤ 1 :=
+  Nat.min_le_right whole 1
 
 end MouseWheel
 

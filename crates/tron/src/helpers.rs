@@ -510,9 +510,34 @@ pub(crate) fn should_coalesce_pty(batch: &[u8]) -> bool {
 pub(crate) const MOUSE_WHEEL_PIXEL_DIVISOR: f32 = 3.0;
 
 /// Maximum discrete mouse-wheel reports emitted from a single wheel event.
-/// Keeps tmux's output buffer below `TTY_BLOCK_START` (`cols * rows * 8`) during
-/// rapid trackpad momentum flicks so tmux never triggers its 100-200ms `TTY_BLOCK` backoff.
-pub(crate) const MAX_MOUSE_WHEEL_BURST: usize = 2;
+/// Kept at 1 so tmux's libevent loop flushes `tty->out` between scroll steps
+/// instead of stacking multiple redraws past `TTY_BLOCK_START`.
+pub(crate) const MAX_MOUSE_WHEEL_BURST: usize = 1;
+
+/// Minimum spacing between precise (trackpad) mouse-wheel reports sent to
+/// mouse-tracking apps. 60 Hz displays (~16.6 ms) emit every frame (300 lines/s
+/// in tmux), while 120 Hz trackpads and back-to-back finger/momentum transitions
+/// never double-fire into tmux's `TTY_BLOCK_START` threshold.
+pub(crate) const MOUSE_WHEEL_MIN_INTERVAL: Duration = Duration::from_millis(12);
+
+/// Returns whether a mouse-wheel report should be emitted now. Discrete notched
+/// wheels always emit; precise trackpad streams apply closed-loop backpressure
+/// while the app holds synchronized output (`?2026h`) and pace to at most one
+/// report per [`MOUSE_WHEEL_MIN_INTERVAL`].
+pub(crate) fn can_emit_mouse_wheel(
+    precise: bool,
+    sync_blocked: bool,
+    last_sent: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !precise {
+        return true;
+    }
+    if sync_blocked {
+        return false;
+    }
+    last_sent.is_none_or(|at| now.saturating_duration_since(at) >= MOUSE_WHEEL_MIN_INTERVAL)
+}
 
 /// Locks diagonal scroll deltas (such as macOS trackpad jitter) to the dominant
 /// axis so vertical swipes never emit spurious horizontal wheel events.

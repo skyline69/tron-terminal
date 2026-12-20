@@ -2135,6 +2135,7 @@ pub fn run<W: Write>(
     link.scene(SCENE);
     let mut last = Instant::now();
     let mut pointer_hand = false;
+    let mut pointer_used = false;
     let mut shader_running = true;
     let result = loop {
         let now = Instant::now();
@@ -2197,7 +2198,8 @@ pub fn run<W: Write>(
                 let hand = app.hover.is_some() || app.tour_link.is_some();
                 if hand != pointer_hand {
                     pointer_hand = hand;
-                    set_pointer(if hand { "pointer" } else { "default" });
+                    pointer_used = true;
+                    set_pointer(if hand { "pointer" } else { "" });
                 }
                 app.apply(command, content);
                 if std::mem::take(&mut app.commit_pending) {
@@ -2220,7 +2222,7 @@ pub fn run<W: Write>(
             }
         }
     };
-    if pointer_hand {
+    if pointer_used {
         set_pointer("");
     }
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);

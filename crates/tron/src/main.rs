@@ -108,7 +108,11 @@ const LINK_SCHEMES: [&str; 9] =
 use cli::Cli;
 
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::new().filter_level(log::LevelFilter::Warn).parse_env(env_logger::Env::default()).init();
+    env_logger::Builder::new()
+        .format_timestamp_millis()
+        .filter_level(log::LevelFilter::Warn)
+        .parse_env(env_logger::Env::default())
+        .init();
     let cli = <Cli as clap::Parser>::parse();
     match &cli.subcommand {
         Some(cli::Command::Completions { shell }) => {
@@ -306,6 +310,7 @@ struct Suspended {
     pty: Pty,
     shared: Arc<Shared>,
     input: mpsc::Sender<Vec<u8>>,
+    app_pointer: Option<CursorIcon>,
 }
 
 /// Where a window's terminal is and how its cells are laid out, for Look Up.
@@ -792,6 +797,7 @@ struct Session {
     screenshot: Option<(std::path::PathBuf, Instant)>,
     scroll_accumulator: f32,
     scroll_x_accumulator: f32,
+    last_wheel_report: Option<Instant>,
     /// Last `(cols, rows, cell_width, cell_height)` sent via `TIOCSWINSZ`.
     last_pty_size: (usize, usize, u32, u32),
     smooth: SmoothScroll,
@@ -1036,6 +1042,7 @@ impl App {
             font_size: config.font.size,
             scroll_accumulator: 0.0,
             scroll_x_accumulator: 0.0,
+            last_wheel_report: None,
             last_pty_size: (cols, rows, metrics.width, metrics.height),
             smooth: SmoothScroll::default(),
             edge_fade: EdgeFade::default(),
@@ -1727,15 +1734,32 @@ impl App {
                     session.scroll_accumulator = 0.0;
                     session.scroll_x_accumulator = 0.0;
                 }
-                let (dx, dy, precise) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x, y, false),
+                let (raw_x, raw_y, dx, dy, precise) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y, x, y, false),
                     MouseScrollDelta::PixelDelta(position) => {
                         let metrics = session.fonts.metrics();
-                        (position.x as f32 / metrics.width as f32, position.y as f32 / metrics.height as f32, true)
+                        let px = position.x as f32;
+                        let py = position.y as f32;
+                        (px, py, px / metrics.width as f32, py / metrics.height as f32, true)
                     }
                     _ => return,
                 };
-                let (dx, dy) = dominant_scroll_axis(dx, dy);
+                log::trace!(
+                    target: "tron::scroll",
+                    "wheel phase={phase:?} precise={precise} px=({raw_x:.1},{raw_y:.1}) cells=({dx:.2},{dy:.2}) pos={:.2} target={:.2}",
+                    session.smooth.position,
+                    session.smooth.target,
+                );
+                // Compare physical deltas before dividing by non-square cell metrics so
+                // diagonal vertical swipes are not misclassified as horizontal. Outside
+                // mouse-reporting apps horizontal scroll is unused, so always keep `dy`.
+                let modes = session.shared.term.lock().modes();
+                let (dx, dy) = if session.mouse_reporting(modes) {
+                    let (dom_x, dom_y) = dominant_scroll_axis(raw_x, raw_y);
+                    (if dom_x == 0.0 { 0.0 } else { dx }, if dom_y == 0.0 { 0.0 } else { dy })
+                } else {
+                    (0.0, dy)
+                };
                 if dy != 0.0 {
                     session.scroll_x_accumulator = 0.0;
                     session.scroll(dy, precise);
@@ -2391,6 +2415,11 @@ impl Session {
         // display shows them. One that comes clearly early waits for its turn.
         let now = Instant::now();
         if too_early(now, self.next_frame, self.frame_interval) {
+            log::trace!(
+                target: "tron::scroll",
+                "redraw early wait={:.2}ms",
+                self.next_frame.saturating_duration_since(now).as_secs_f64() * 1000.0,
+            );
             self.wake_at = Some(self.wake_at.map_or(self.next_frame, |at| at.min(self.next_frame)));
             return;
         }
@@ -2541,7 +2570,9 @@ impl Session {
         self.renderer.set_cursor_snap_forced(snap_cursor);
 
         // Built without the lock, so the reader keeps parsing meanwhile.
+        let t_prep = Instant::now();
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
+        let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         if let Some(due) = self.renderer.next_blink_wake(now) {
             wake_at(due);
         }
@@ -2550,11 +2581,21 @@ impl Session {
             self.renderer.capture_next_frame(path);
             self.capture_requested = true;
         }
+        let t_rend = Instant::now();
         let presented = self.renderer.render();
+        let rend_ms = t_rend.elapsed().as_secs_f64() * 1000.0;
         if !presented {
             wake_at(now + GPU_BUSY_POLL);
         }
         let drawn = Instant::now();
+        log::trace!(
+            target: "tron::scroll",
+            "redraw presented={presented} total={:.2}ms prep={prep_ms:.2}ms rend={rend_ms:.2}ms pos={:.2} target={:.2} off={}",
+            drawn.duration_since(now).as_secs_f64() * 1000.0,
+            self.smooth.position,
+            self.smooth.target,
+            self.scrollbar.offset,
+        );
         // Gaps while the window rests are not frame times; they would dwarf the graph.
         let interval = drawn.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         if self.inspector.is_some() && interval < IDLE_FRAME_MS {
@@ -3269,12 +3310,15 @@ impl Session {
             pty: std::mem::replace(&mut self.pty, pty),
             shared: std::mem::replace(&mut self.shared, shared),
             input: std::mem::replace(&mut self.input, input),
+            app_pointer: self.app_pointer.take(),
         });
+        self.hovered_link = None;
         self.search = None;
         // Every row of the new terminal is drawn, not only the ones it changes.
         self.snapshot = Snapshot::default();
         // A new terminal starts with the built-in colors: give it the theme and settings.
         self.apply_config(config, paths);
+        self.update_pointer_icon(Modes::empty());
         Ok(())
     }
 
@@ -3287,6 +3331,8 @@ impl Session {
         self.pty = shell.pty;
         self.shared = shell.shared;
         self.input = shell.input;
+        self.app_pointer = shell.app_pointer;
+        self.hovered_link = None;
         self.harness_read_bytes = self.shared.read_bytes.load(Ordering::Relaxed);
         self.harness_turn.set_harness(None);
         self.harness_notify_at = None;
@@ -3298,6 +3344,8 @@ impl Session {
         self.program_title = None;
         let home = std::env::home_dir();
         self.window.set_title(&window_title(None, self.title_directory(), home.as_deref(), &self.settings.title));
+        let modes = self.shared.term.lock().modes();
+        self.update_pointer_icon(modes);
     }
 
     /// Gives Look Up the current terminal and cell layout.
@@ -4035,20 +4083,25 @@ impl Session {
             self.close_hints();
         }
         let over_palette = self.palette_hit().is_some_and(|hit| hit != panel::PaletteHit::Outside);
-        let term = self.shared.term.lock();
-        let modes = term.modes();
-        let alt_screen = term.is_alt_screen();
-        drop(term);
+        let (modes, alt_screen, sync_blocked) = {
+            let mut term = self.shared.term.lock();
+            (term.modes(), term.is_alt_screen(), term.sync_blocked())
+        };
         let reporting = self.mouse_reporting(modes);
 
         if reporting && !over_palette {
             let Some((dir, count)) = accumulate_mouse_wheel(&mut self.scroll_accumulator, delta, precise) else {
                 return;
             };
+            let now = Instant::now();
+            if !can_emit_mouse_wheel(precise, sync_blocked, self.last_wheel_report, now) {
+                return;
+            }
             let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
             let code = if dir > 0 { mouse::WHEEL_UP } else { mouse::WHEEL_DOWN };
             if let Some(bytes) = self.mouse_report(modes, code, true, false, row, col) {
                 self.send(bytes.repeat(count));
+                self.last_wheel_report = Some(now);
             }
             return;
         }
@@ -4100,7 +4153,10 @@ impl Session {
 
     /// Horizontal wheel input: reports SGR buttons 6/7 (codes 66/67) to mouse-tracking apps.
     fn scroll_horizontal(&mut self, delta: f32, precise: bool) {
-        let modes = self.shared.term.lock().modes();
+        let (modes, sync_blocked) = {
+            let mut term = self.shared.term.lock();
+            (term.modes(), term.sync_blocked())
+        };
         if !self.mouse_reporting(modes) {
             self.scroll_x_accumulator = 0.0;
             return;
@@ -4108,10 +4164,15 @@ impl Session {
         let Some((dir, count)) = accumulate_mouse_wheel(&mut self.scroll_x_accumulator, delta, precise) else {
             return;
         };
+        let now = Instant::now();
+        if !can_emit_mouse_wheel(precise, sync_blocked, self.last_wheel_report, now) {
+            return;
+        }
         let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
         let code = if dir > 0 { mouse::WHEEL_LEFT } else { mouse::WHEEL_RIGHT };
         if let Some(bytes) = self.mouse_report(modes, code, true, false, row, col) {
             self.send(bytes.repeat(count));
+            self.last_wheel_report = Some(now);
         }
     }
 

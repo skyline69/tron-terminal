@@ -378,7 +378,7 @@ fn mouse_wheel_accumulator_scales_trackpad_and_caps_bursts() {
     // Small trackpad movements accumulate to 1 notch per 3 cell heights.
     assert_eq!(accumulate_mouse_wheel(&mut acc, 1.5, true), None);
     assert_eq!(accumulate_mouse_wheel(&mut acc, 1.5, true), Some((1, 1)));
-    // Fast trackpad momentum flick is capped to MAX_MOUSE_WHEEL_BURST (2) so
+    // Fast trackpad momentum flick is capped to MAX_MOUSE_WHEEL_BURST (1) so
     // tmux never hits TTY_BLOCK_START backoff.
     assert_eq!(accumulate_mouse_wheel(&mut acc, -14.15, true), Some((-1, MAX_MOUSE_WHEEL_BURST)));
     // Direction reversal clears stale residue immediately.
@@ -388,6 +388,17 @@ fn mouse_wheel_accumulator_scales_trackpad_and_caps_bursts() {
     acc = 0.0;
     assert_eq!(accumulate_mouse_wheel(&mut acc, 1.0, false), Some((1, 1)));
     assert_eq!(accumulate_mouse_wheel(&mut acc, -6.0, false), Some((-1, MAX_MOUSE_WHEEL_BURST)));
+
+    let t0 = Instant::now();
+    // Discrete mouse wheel is never gated by trackpad pacing or sync backpressure.
+    assert!(can_emit_mouse_wheel(false, true, Some(t0), t0));
+    // Trackpad wheel waits while synchronized output (`?2026h`) is still in flight.
+    assert!(!can_emit_mouse_wheel(true, true, None, t0));
+    // Trackpad wheel emits immediately on first tick, paces within MOUSE_WHEEL_MIN_INTERVAL,
+    // and resumes once the interval elapses.
+    assert!(can_emit_mouse_wheel(true, false, None, t0));
+    assert!(!can_emit_mouse_wheel(true, false, Some(t0), t0 + Duration::from_millis(5)));
+    assert!(can_emit_mouse_wheel(true, false, Some(t0), t0 + MOUSE_WHEEL_MIN_INTERVAL));
 }
 
 #[test]
