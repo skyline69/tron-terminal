@@ -2627,6 +2627,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
 ]
 
 [[package]]
@@ -2697,6 +2698,7 @@ checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
 dependencies = [
  "bitflags 2.13.2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
 ]
 
 [[package]]
@@ -4579,6 +4581,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-user-notifications",
  "parking_lot 0.13.0",
  "png",
@@ -4639,6 +4642,7 @@ dependencies = [
  "harfrust 0.16.2",
  "log",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-core-text",
  "swash",
  "thiserror 2.0.21",
@@ -4661,6 +4665,7 @@ dependencies = [
 name = "tron-pty"
 version = "0.5.3"
 dependencies = [
+ "objc2-core-foundation",
  "rustix",
  "thiserror 2.0.21",
  "tron-core",

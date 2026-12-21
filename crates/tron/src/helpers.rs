@@ -25,7 +25,7 @@ use winit::window::WindowAttributes;
 use winit::window::WindowId;
 use winit::window::{Theme as WindowTheme, Window};
 
-use crate::UNFOCUSED_FPS;
+use crate::{LOW_POWER_FPS, UNFOCUSED_FPS};
 
 /// A press of `key` with no modifiers, as winit would report it, for bindings
 /// that send a key.
@@ -586,15 +586,76 @@ pub(crate) fn pause_after(seconds: u32) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(u64::from(seconds)))
 }
 
+/// System power and thermal throttling policy for continuous animations.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PowerState {
+    #[default]
+    Normal,
+    /// Low Power Mode or serious thermal pressure: cap ambient animations.
+    Conserve,
+    /// Critical thermal pressure: pause ambient animations.
+    Pause,
+}
+
+/// Desired `CADisplayLink` cadence for a macOS window.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) enum DisplayLinkMode {
+    /// No continuous frames needed; link stays paused so macOS can enter App Nap.
+    #[default]
+    Paused,
+    /// Hardware vsync at the display's native rate, requesting up to `max_hz`.
+    Native(f32),
+    /// Fixed lower cadence in Hz (ambient shaders, unfocused, or Low Power Mode).
+    Rate(f32),
+}
+
+/// Converts a `CADisplayLink` frame step (`targetTimestamp - timestamp`, in seconds)
+/// into a display frame interval when it falls within [`FRAME_GAP_RANGE`].
+#[allow(dead_code)]
+pub(crate) fn display_link_interval(step_secs: f64) -> Option<Duration> {
+    if !step_secs.is_finite() || step_secs <= 0.0 {
+        return None;
+    }
+    let ms = (step_secs * 1000.0) as f32;
+    FRAME_GAP_RANGE.contains(&ms).then(|| Duration::from_secs_f64(step_secs))
+}
+
+/// Picks the `CADisplayLink` mode after a frame finishes rendering.
+#[allow(dead_code)]
+pub(crate) fn choose_display_link_mode(
+    occluded: bool,
+    want_native: bool,
+    ambient: bool,
+    ambient_interval: Duration,
+    frame_interval: Duration,
+    fastest_frame: Duration,
+) -> DisplayLinkMode {
+    if occluded {
+        return DisplayLinkMode::Paused;
+    }
+    if want_native || (ambient && ambient_interval <= frame_interval) {
+        let max_hz = (1.0 / fastest_frame.as_secs_f64()).round().clamp(120.0, 240.0) as f32;
+        DisplayLinkMode::Native(max_hz)
+    } else if ambient {
+        let hz = (1.0 / ambient_interval.as_secs_f64()).round().clamp(1.0, 240.0) as f32;
+        DisplayLinkMode::Rate(hz)
+    } else {
+        DisplayLinkMode::Paused
+    }
+}
+
 /// Time between frames of continuous shader animations: the display's rate for
-/// `fps` 0, otherwise `fps` frames per second, at most [`UNFOCUSED_FPS`] without
-/// focus, and never faster than the display.
-pub(crate) fn animation_interval(fps: u32, focused: bool, frame_interval: Duration) -> Duration {
-    let fps = match (fps, focused) {
+/// `fps` 0, otherwise `fps` frames per second, capped by [`LOW_POWER_FPS`] under
+/// power/thermal conservation and [`UNFOCUSED_FPS`] without focus, and never
+/// faster than the display.
+pub(crate) fn animation_interval(fps: u32, focused: bool, power: PowerState, frame_interval: Duration) -> Duration {
+    let fps = match (fps, power) {
+        (0, PowerState::Conserve) => LOW_POWER_FPS,
         (0, _) => return frame_interval,
-        (fps, true) => fps,
-        (fps, false) => fps.min(UNFOCUSED_FPS),
+        (fps, PowerState::Conserve) => fps.min(LOW_POWER_FPS),
+        (fps, _) => fps,
     };
+    let fps = if focused { fps } else { fps.min(UNFOCUSED_FPS) };
     Duration::from_secs_f64(1.0 / f64::from(fps)).max(frame_interval)
 }
 

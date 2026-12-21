@@ -192,12 +192,46 @@ fn scrollbar_thumb_follows_the_view() {
 #[test]
 fn animations_slow_down_without_focus() {
     let display = Duration::from_micros(16_667);
-    assert_eq!(animation_interval(30, true, display), Duration::from_secs_f64(1.0 / 30.0));
-    assert_eq!(animation_interval(0, true, display), display, "0 follows the display");
-    assert_eq!(animation_interval(240, true, display), display, "never faster than the display");
-    assert_eq!(animation_interval(30, false, display), Duration::from_millis(100));
-    assert_eq!(animation_interval(0, false, display), display, "no cap: no slowdown either");
-    assert_eq!(animation_interval(5, false, display), Duration::from_millis(200));
+    assert_eq!(animation_interval(30, true, PowerState::Normal, display), Duration::from_secs_f64(1.0 / 30.0));
+    assert_eq!(animation_interval(0, true, PowerState::Normal, display), display, "0 follows the display");
+    assert_eq!(animation_interval(240, true, PowerState::Normal, display), display, "never faster than the display");
+    assert_eq!(animation_interval(30, false, PowerState::Normal, display), Duration::from_millis(100));
+    assert_eq!(animation_interval(0, false, PowerState::Normal, display), display, "no cap: no slowdown either");
+    assert_eq!(animation_interval(5, false, PowerState::Normal, display), Duration::from_millis(200));
+}
+
+#[test]
+fn animations_throttle_in_low_power_mode() {
+    let display = Duration::from_micros(16_667);
+    let low_power = Duration::from_secs_f64(1.0 / f64::from(LOW_POWER_FPS));
+    assert_eq!(
+        animation_interval(0, true, PowerState::Conserve, display),
+        low_power,
+        "uncapped slows to low-power cap"
+    );
+    assert_eq!(animation_interval(60, true, PowerState::Conserve, display), low_power);
+    assert_eq!(animation_interval(5, true, PowerState::Conserve, display), Duration::from_millis(200));
+    assert_eq!(
+        animation_interval(60, false, PowerState::Conserve, display),
+        Duration::from_millis(100),
+        "unfocused cap still wins when lower"
+    );
+}
+
+#[test]
+fn display_link_mode_pauses_when_idle_and_scales_for_ambient_rate() {
+    let hz120 = Duration::from_secs_f64(1.0 / 120.0);
+    let hz60 = Duration::from_secs_f64(1.0 / 60.0);
+    let hz30 = Duration::from_secs_f64(1.0 / 30.0);
+    assert_eq!(choose_display_link_mode(false, false, false, hz30, hz120, hz120), DisplayLinkMode::Paused);
+    assert_eq!(choose_display_link_mode(true, true, true, hz120, hz120, hz120), DisplayLinkMode::Paused);
+    assert_eq!(choose_display_link_mode(false, true, false, hz30, hz120, hz120), DisplayLinkMode::Native(120.0));
+    assert_eq!(choose_display_link_mode(false, false, true, hz120, hz120, hz120), DisplayLinkMode::Native(120.0));
+    assert_eq!(choose_display_link_mode(false, false, true, hz30, hz60, hz60), DisplayLinkMode::Rate(30.0));
+    assert_eq!(display_link_interval(1.0 / 120.0), Some(hz120));
+    assert_eq!(display_link_interval(0.0), None);
+    assert_eq!(display_link_interval(f64::NAN), None);
+    assert_eq!(display_link_interval(0.5), None);
 }
 
 #[test]

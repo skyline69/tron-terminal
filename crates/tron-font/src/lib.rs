@@ -10,14 +10,16 @@
 mod core_text;
 pub mod sprite;
 
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use fontique::{
-    Attributes, Blob, Collection, CollectionOptions, FallbackKey, FontStyle, FontWeight, FontWidth, GenericFamily,
-    QueryFamily, QueryStatus, Script, SourceCache, Synthesis,
+    Attributes, Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, FontWidth, GenericFamily,
+    QueryFamily, QueryStatus, SourceCache, Synthesis,
 };
+#[cfg(not(target_os = "macos"))]
+use fontique::{FallbackKey, Script};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform};
@@ -141,6 +143,8 @@ struct Face {
     /// Shaping plans by direction, script and language. Building one costs more
     /// than shaping a line of text with it.
     plans: Vec<harfrust::ShapePlan>,
+    #[cfg(target_os = "macos")]
+    core_text: core_text::CoreTextFace,
 }
 
 impl Face {
@@ -175,6 +179,8 @@ pub struct FontSystem {
     metrics: CellMetrics,
     #[cfg(target_os = "macos")]
     system_fallback: SystemFallback,
+    #[cfg(target_os = "macos")]
+    cg_rasterizer: core_text::CgRasterizer,
 }
 
 /// Faces found through Core Text, cached so it is not asked on every frame.
@@ -185,6 +191,12 @@ struct SystemFallback {
     faces: HashMap<char, Option<u32>>,
     /// Font files registered with the collection, `None` when unreadable.
     files: HashMap<std::path::PathBuf, Option<FontFile>>,
+    /// Configured family names Core Text did not find, to avoid repeated lookups.
+    missing_families: HashSet<String>,
+    /// Canonical family names resolved from aliases or case variants.
+    family_aliases: HashMap<String, FamilyId>,
+    /// Cached base `CTFont` for fallback queries.
+    core_text: core_text::FallbackCache,
 }
 
 /// A font file registered with the collection.
@@ -200,7 +212,12 @@ impl FontSystem {
     /// Loads `family` at `size_pt` points for a display with `scale_factor`.
     pub fn new(family: &str, size_pt: f32, scale_factor: f64) -> Result<Self, FontError> {
         let mut system = Self {
-            collection: Collection::new(CollectionOptions { shared: false, system_fonts: true }),
+            // On macOS, Core Text resolves requested families and fallback fonts
+            // on demand, avoiding scanning hundreds of unused system font files.
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: cfg!(not(target_os = "macos")),
+            }),
             source_cache: SourceCache::default(),
             family: family.to_owned(),
             faces: Vec::new(),
@@ -232,11 +249,61 @@ impl FontSystem {
             },
             #[cfg(target_os = "macos")]
             system_fallback: SystemFallback::default(),
+            #[cfg(target_os = "macos")]
+            cg_rasterizer: core_text::CgRasterizer::new(),
         };
         system.reload_faces()?;
         system.set_size(size_pt, scale_factor);
         log::info!("font `{family}` at {size_pt}pt, cell {}x{} px", system.metrics.width, system.metrics.height);
         Ok(system)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_family(&mut self, name: &str) -> Option<FamilyId> {
+        self.collection.family_id(name)
+    }
+
+    /// Loads the font files for `name` through Core Text on first request so
+    /// startup only reads the families tron actually uses.
+    #[cfg(target_os = "macos")]
+    fn ensure_family(&mut self, name: &str) -> Option<FamilyId> {
+        if let Some(id) = self.collection.family_id(name) {
+            return Some(id);
+        }
+        if let Some(&id) = self.system_fallback.family_aliases.get(name) {
+            return Some(id);
+        }
+        if self.system_fallback.missing_families.contains(name) {
+            return None;
+        }
+        let Some((canonical, paths)) = core_text::resolve_family(name) else {
+            self.system_fallback.missing_families.insert(name.to_owned());
+            return None;
+        };
+        for path in paths {
+            self.ensure_font_file(&path);
+        }
+        let id = self.collection.family_id(name).or_else(|| self.collection.family_id(&canonical));
+        match id {
+            Some(id) => {
+                self.system_fallback.family_aliases.insert(name.to_owned(), id);
+                Some(id)
+            }
+            None => {
+                self.system_fallback.missing_families.insert(name.to_owned());
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_font_file(&mut self, path: &std::path::Path) -> Option<FontFile> {
+        if let Some(registered) = self.system_fallback.files.get(path) {
+            return registered.clone();
+        }
+        let registered = self.register_font_file(path);
+        self.system_fallback.files.insert(path.to_path_buf(), registered.clone());
+        registered
     }
 
     fn families(&mut self) -> Vec<QueryFamily<'static>> {
@@ -249,10 +316,10 @@ impl FontSystem {
         let mut families = Vec::with_capacity(3);
         match generic {
             Some(GenericFamily::Monospace) => {}
-            Some(generic) => families.push(QueryFamily::Generic(generic)),
+            Some(generic) => self.push_generic(&mut families, generic),
             None => {
-                let id = self.collection.family_id(&self.family);
-                if let Some(id) = id {
+                let family = self.family.clone();
+                if let Some(id) = self.ensure_family(&family) {
                     families.push(QueryFamily::Id(id));
                 } else {
                     log::warn!("font family `{}` not found, using monospace", self.family);
@@ -261,6 +328,27 @@ impl FontSystem {
         }
         self.push_monospace(&mut families);
         families
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn push_generic(&mut self, families: &mut Vec<QueryFamily<'static>>, generic: GenericFamily) {
+        families.push(QueryFamily::Generic(generic));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn push_generic(&mut self, families: &mut Vec<QueryFamily<'static>>, generic: GenericFamily) {
+        let names: &[&str] = match generic {
+            GenericFamily::SansSerif => &["Helvetica", "Helvetica Neue"],
+            GenericFamily::Serif => &["Times", "Times New Roman"],
+            GenericFamily::Emoji => &["Apple Color Emoji"],
+            _ => &["Menlo", "Courier"],
+        };
+        for name in names {
+            if let Some(id) = self.ensure_family(name) {
+                families.push(QueryFamily::Id(id));
+                return;
+            }
+        }
     }
 
     /// The system monospace family.
@@ -273,10 +361,11 @@ impl FontSystem {
     /// where terminals use Menlo.
     #[cfg(target_os = "macos")]
     fn push_monospace(&mut self, families: &mut Vec<QueryFamily<'static>>) {
-        if let Some(id) = self.collection.family_id("Menlo") {
+        if let Some(id) = self.ensure_family("Menlo") {
+            families.push(QueryFamily::Id(id));
+        } else if let Some(id) = self.ensure_family("Courier") {
             families.push(QueryFamily::Id(id));
         }
-        families.push(QueryFamily::Generic(GenericFamily::Monospace));
     }
 
     /// Resolves the primary face of each style from the configured families.
@@ -284,7 +373,7 @@ impl FontSystem {
         for style in [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic] {
             let mut families = Vec::new();
             if let Some(name) = self.style_families[style as usize].clone() {
-                match self.collection.family_id(&name) {
+                match self.ensure_family(&name) {
                     Some(id) => families.push(QueryFamily::Id(id)),
                     None => log::warn!("font family `{name}` not found"),
                 }
@@ -424,11 +513,12 @@ impl FontSystem {
         let found = self.map(primary, ch).or_else(|| {
             let mut families = Vec::new();
             for name in self.fallback.clone() {
-                if let Some(id) = self.collection.family_id(&name) {
+                if let Some(id) = self.ensure_family(&name) {
                     families.push(QueryFamily::Id(id));
                 }
             }
             families.extend(self.families());
+            #[cfg(not(target_os = "macos"))]
             families.extend([
                 QueryFamily::Generic(GenericFamily::SansSerif),
                 QueryFamily::Generic(GenericFamily::Emoji),
@@ -462,6 +552,11 @@ impl FontSystem {
         if let Some(&face) = self.emoji_faces.get(&ch) {
             return face;
         }
+        #[cfg(target_os = "macos")]
+        let face = self
+            .ensure_family("Apple Color Emoji")
+            .and_then(|id| self.query(&[QueryFamily::Id(id)], Style::Regular, Some(ch)));
+        #[cfg(not(target_os = "macos"))]
         let face = self.query(&[QueryFamily::Generic(GenericFamily::Emoji)], Style::Regular, Some(ch));
         self.emoji_faces.insert(ch, face);
         face
@@ -547,7 +642,8 @@ impl FontSystem {
         query.set_families(families.iter().copied());
         query.set_attributes(style.attributes());
         // After the families, the system's fallback fonts for the character's
-        // script. On macOS the generic families alone miss scripts such as CJK.
+        // script. On macOS, Core Text handles fallback directly.
+        #[cfg(not(target_os = "macos"))]
         if let Some(ch) = ch {
             query.set_fallbacks(FallbackKey::new(script_of(ch), None));
         }
@@ -587,29 +683,41 @@ impl FontSystem {
 
     #[cfg(target_os = "macos")]
     fn find_system_fallback_face(&mut self, ch: char) -> Option<u32> {
-        let base = if self.collection.family_id(&self.family).is_some() { self.family.clone() } else { "Menlo".into() };
-        let font = core_text::font_for(&base, ch)?;
-        if let Some(id) = self.collection.family_id(&font.family)
+        let base = if self.collection.family_id(&self.family).is_some()
+            || self.system_fallback.family_aliases.contains_key(&self.family)
+        {
+            self.family.clone()
+        } else {
+            "Menlo".into()
+        };
+        let font = self.system_fallback.core_text.font_for(&base, ch)?;
+        if let Some(id) = self.ensure_family(&font.family)
             && let Some(face) = self.query(&[QueryFamily::Id(id)], Style::Regular, Some(ch))
         {
             return Some(face);
         }
         // Private families such as ".SF NS Symbols" are often missing from the
         // collection, so load the file Core Text uses.
-        let path = font.path?;
-        let registered = match self.system_fallback.files.get(&path) {
-            Some(registered) => registered.clone(),
-            None => {
-                let registered = self.register_font_file(&path);
-                self.system_fallback.files.insert(path, registered.clone());
-                registered
+        if let Some(path) = font.path
+            && let Some(FontFile { blob, indices }) = self.ensure_font_file(&path)
+            && let Some(index) = indices.into_iter().find(|&index| {
+                FontRef::from_index(blob.data(), index as usize).is_some_and(|f| f.charmap().map(ch) != 0)
+            })
+            && let Some(face) = self.intern_face(blob, index, Synthesis::default())
+        {
+            return Some(face);
+        }
+        // Core Text found a font, but `fontique`/`swash` could not load it (for
+        // example PingFangUI's Apple `hvgl` outlines). Fall back to TrueType/CFF
+        // system fonts that cover CJK and broad Unicode.
+        for family in ["Heiti SC", "Heiti TC", "Hiragino Sans", "Arial Unicode MS"] {
+            if let Some(id) = self.ensure_family(family)
+                && let Some(face) = self.query(&[QueryFamily::Id(id)], Style::Regular, Some(ch))
+            {
+                return Some(face);
             }
-        };
-        let FontFile { blob, indices } = registered?;
-        let index = indices.into_iter().find(|&index| {
-            FontRef::from_index(blob.data(), index as usize).is_some_and(|f| f.charmap().map(ch) != 0)
-        })?;
-        self.intern_face(blob, index, Synthesis::default())
+        }
+        None
     }
 
     /// Reads a font file and adds its faces to the collection.
@@ -652,7 +760,19 @@ impl FontSystem {
         let font = FontRef::from_index(blob.data(), index as usize)?;
         let (offset, key) = (font.offset, font.key);
         let face = self.faces.len() as u32;
-        self.faces.push(Face { blob, index, offset, key, embolden, skew, variations, shaper: None, plans: Vec::new() });
+        self.faces.push(Face {
+            blob,
+            index,
+            offset,
+            key,
+            embolden,
+            skew,
+            variations,
+            shaper: None,
+            plans: Vec::new(),
+            #[cfg(target_os = "macos")]
+            core_text: core_text::CoreTextFace::default(),
+        });
         self.face_ids.insert(id, face);
         Some(face)
     }
@@ -664,6 +784,29 @@ impl FontSystem {
     /// Rasterizes a glyph drawn `scale_y` times the font size and additionally
     /// stretched horizontally so its width grows by `scale_x` (double width lines).
     pub fn rasterize_scaled(&mut self, key: GlyphKey, scale_x: f32, scale_y: f32) -> Option<RasterizedGlyph> {
+        #[cfg(target_os = "macos")]
+        {
+            let face = &mut self.faces[key.face as usize];
+            if let Some(glyph) = self.cg_rasterizer.rasterize(
+                &mut face.core_text,
+                face.blob.data(),
+                face.index,
+                &face.variations,
+                key.glyph,
+                self.size_px,
+                scale_x,
+                scale_y,
+                face.skew,
+                face.embolden,
+                self.thicken,
+            ) {
+                let target = (self.metrics.height as f32 * scale_y).round() as u32;
+                if glyph.format == GlyphFormat::Color && glyph.height > target && glyph.height > 0 {
+                    return Some(downscale(&glyph, target as f32 / glyph.height as f32));
+                }
+                return Some(glyph);
+            }
+        }
         let face = &self.faces[key.face as usize];
         let size_px = self.size_px * scale_y;
         let mut scaler = self
@@ -800,6 +943,7 @@ fn downscale(glyph: &RasterizedGlyph, scale: f32) -> RasterizedGlyph {
 }
 
 /// The Unicode script of `ch`, as the shaper determines it.
+#[cfg(not(target_os = "macos"))]
 fn script_of(ch: char) -> Script {
     let mut buffer = harfrust::Buffer::new();
     buffer.push(ch.into(), 0);
@@ -807,23 +951,11 @@ fn script_of(ch: char) -> Script {
     Script::from_bytes(buffer.script().unwrap_or(harfrust::Script::UNKNOWN).tag().to_be_bytes())
 }
 
-/// Installed families whose default face is monospaced, for systems without `fc-list`.
+/// Installed families whose default face is monospaced, queried from Core Text
+/// descriptor metadata without scanning or reading font files from disk.
 #[cfg(target_os = "macos")]
 pub fn monospace_families() -> Vec<String> {
-    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
-    let mut cache = SourceCache::default();
-    // Names starting with a dot are private system fonts.
-    let names: Vec<String> =
-        collection.family_names().filter(|name| !name.starts_with('.')).map(str::to_owned).collect();
-    names
-        .into_iter()
-        .filter(|name| {
-            let Some(family) = collection.family_by_name(name) else { return false };
-            let Some(font) = family.default_font() else { return false };
-            let Some(blob) = font.load(Some(&mut cache)) else { return false };
-            FontRef::from_index(blob.as_ref(), font.index() as usize).is_some_and(|f| f.metrics(&[]).is_monospace)
-        })
-        .collect()
+    core_text::monospace_families()
 }
 
 #[cfg(test)]
@@ -969,6 +1101,19 @@ mod tests {
         assert!(double.height >= normal.height * 2 - 2 && double.width >= normal.width * 2 - 2);
         assert!(wide.width >= normal.width * 2 - 2 && wide.height.abs_diff(normal.height) <= 1);
         assert_eq!(fonts.sprite_scaled('█', 2.0, 1.0).unwrap().width, fonts.metrics().width * 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fallback_rasterizes_cjk_emoji_and_symbols() {
+        let mut fonts = FontSystem::new("menlo", 12.0, 2.0).expect("case-insensitive Menlo");
+        for ch in ['中', 'あ', 'λ', '⏵', '\u{1F525}'] {
+            let key = fonts.glyph(ch, Style::Regular).unwrap_or_else(|| panic!("missing glyph for {ch:?}"));
+            let bitmap = fonts.rasterize(key).unwrap_or_else(|| panic!("failed to rasterize {ch:?}"));
+            assert!(bitmap.width > 0 && bitmap.height > 0, "empty bitmap for {ch:?}");
+        }
+        let heart = fonts.face_for_cluster('\u{2764}', Some("\u{FE0F}"), Style::Regular);
+        assert_ne!(heart, fonts.primary[0], "U+FE0F selects Apple Color Emoji");
     }
 
     #[test]

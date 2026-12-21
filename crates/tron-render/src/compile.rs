@@ -115,7 +115,10 @@ impl Compiler {
             Worker { device, layouts, pipelines: HashMap::new(), results: results.clone(), notify: notify.clone() };
         let thread = std::thread::Builder::new()
             .name("shader-compiler".into())
-            .spawn(move || worker.run(receiver))
+            .spawn(move || {
+                crate::set_thread_qos(crate::QOS_UTILITY);
+                worker.run(receiver);
+            })
             .map_err(|error| log::error!("cannot start the shader compiler, shaders are disabled: {error}"))
             .ok();
         Self { sender, results, notify, thread }

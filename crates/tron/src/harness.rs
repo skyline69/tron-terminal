@@ -333,6 +333,8 @@ impl Watch {
 pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy) {
     let watch: Weak<Watch> = Arc::downgrade(watch);
     let spawned = thread::Builder::new().name("harness-watch".into()).spawn(move || {
+        #[cfg(target_os = "macos")]
+        crate::macos::set_thread_qos(crate::macos::ThreadQos::Utility);
         loop {
             thread::sleep(POLL);
             let Some(watch) = watch.upgrade() else { break };

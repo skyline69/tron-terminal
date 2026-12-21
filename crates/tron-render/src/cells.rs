@@ -972,7 +972,6 @@ impl CellPipeline {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         snapshot: &Snapshot,
         fonts: &mut FontSystem,
         theme: &Theme,
@@ -983,7 +982,7 @@ impl CellPipeline {
         self.follow_shift(snapshot);
         for _ in 0..4 {
             self.atlas_full = None;
-            self.build(queue, snapshot, fonts, theme, focused, srgb, viewport);
+            self.build(snapshot, fonts, theme, focused, srgb, viewport);
             let Some(format) = self.atlas_full else { break };
             self.grow_atlas(device, format);
         }
@@ -1060,7 +1059,6 @@ impl CellPipeline {
     #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
-        queue: &wgpu::Queue,
         snapshot: &Snapshot,
         fonts: &mut FontSystem,
         theme: &Theme,
@@ -1161,7 +1159,7 @@ impl CellPipeline {
             } else {
                 instances.background.clear();
                 instances.foreground.clear();
-                self.build_row(row, line, cursor_col, &colors, fonts, queue, &mut instances);
+                self.build_row(row, line, cursor_col, &colors, fonts, &mut instances);
                 if let Some(key) = key {
                     let copy = RowInstances {
                         background: instances.background.clone(),
@@ -1196,7 +1194,7 @@ impl CellPipeline {
             } else {
                 instances.background.clear();
                 instances.foreground.clear();
-                self.build_row(row, snapshot.overscan_line(), None, &colors, fonts, queue, &mut instances);
+                self.build_row(row, snapshot.overscan_line(), None, &colors, fonts, &mut instances);
             }
             self.overscan = instances;
         } else {
@@ -1396,7 +1394,7 @@ impl CellPipeline {
                 instances.background.clear();
                 instances.foreground.clear();
                 let row = overlay_row(overlay, snapshot.cols);
-                self.build_row(&row, i64::MIN, None, &colors, fonts, queue, &mut instances);
+                self.build_row(&row, i64::MIN, None, &colors, fonts, &mut instances);
                 let offset = row_offset(overlay.row);
                 self.above.extend(instances.background.iter().chain(&instances.foreground).map(|i| shifted(i, offset)));
             }
@@ -1613,7 +1611,6 @@ impl CellPipeline {
         cursor_col: Option<usize>,
         colors: &ColorContext<'_>,
         fonts: &mut FontSystem,
-        queue: &wgpu::Queue,
         out: &mut RowInstances,
     ) {
         let m = self.metrics;
@@ -1675,7 +1672,7 @@ impl CellPipeline {
                 || (cell.is_empty() && !has_extra)
                 || cell.ch == PLACEHOLDER
             {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, queue, out);
+                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
                 x += 1;
                 continue;
             }
@@ -1684,14 +1681,14 @@ impl CellPipeline {
                 && (size.dx, size.dy) == (0, 0)
                 && multicell_intact(row, x, &size, colors)
             {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, queue, out);
-                self.draw_multicell(row, x, size, style, foreground[x], &layout, fonts, queue, out);
+                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
+                self.draw_multicell(row, x, size, style, foreground[x], &layout, fonts, out);
                 x += size.cells().0.max(1);
                 continue;
             }
             if !has_extra && tron_font::sprite::is_sprite(cell.ch) {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, queue, out);
-                if let Some(glyph) = self.glyph(GlyphSource::Sprite(cell.ch, layout.glyph_scale()), fonts, queue) {
+                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
+                if let Some(glyph) = self.glyph(GlyphSource::Sprite(cell.ch, layout.glyph_scale()), fonts) {
                     let y = top + layout.glyph_shift + m.baseline as f32 * layout.scale_y - glyph.top as f32;
                     layout.push_glyph(&mut out.foreground, glyph_instance(&glyph, layout.left(x), y, foreground[x]));
                 }
@@ -1708,7 +1705,7 @@ impl CellPipeline {
             if run.active
                 && (run.face != face || run.style != Some(style) || run.rtl != rtl || at_cursor || run.split_after)
             {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, queue, out);
+                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
             }
             if !run.active {
                 run.active = true;
@@ -1721,7 +1718,7 @@ impl CellPipeline {
             run.split_after = at_cursor;
             x += width;
         }
-        self.flush_run(&mut run, top, &foreground, &layout, fonts, queue, out);
+        self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
         self.run = run;
         self.foreground = foreground;
     }
@@ -1734,7 +1731,6 @@ impl CellPipeline {
         foreground: &[[f32; 4]],
         layout: &RowLayout,
         fonts: &mut FontSystem,
-        queue: &wgpu::Queue,
         out: &mut RowInstances,
     ) {
         if !run.active {
@@ -1757,7 +1753,7 @@ impl CellPipeline {
                 Err(i) => i.saturating_sub(1),
             };
             let (_, col, width) = run.cells[index];
-            if let Some(entry) = self.glyph(GlyphSource::Font(glyph.glyph, scale), fonts, queue) {
+            if let Some(entry) = self.glyph(GlyphSource::Font(glyph.glyph, scale), fonts) {
                 let cell_left = layout.left(col);
                 let left = match entry.format {
                     GlyphFormat::Mask => cell_left + pen + glyph.x_offset * layout.scale_x + entry.left as f32,
@@ -1787,7 +1783,6 @@ impl CellPipeline {
         color: [f32; 4],
         layout: &RowLayout,
         fonts: &mut FontSystem,
-        queue: &wgpu::Queue,
         out: &mut RowInstances,
     ) {
         let m = self.metrics;
@@ -1816,7 +1811,7 @@ impl CellPipeline {
         let glyph_scale = GlyphScale::new(scale, scale);
         let mut pen = 0.0;
         for glyph in &shaped {
-            if let Some(entry) = self.glyph(GlyphSource::Font(glyph.glyph, glyph_scale), fonts, queue) {
+            if let Some(entry) = self.glyph(GlyphSource::Font(glyph.glyph, glyph_scale), fonts) {
                 let left = match entry.format {
                     GlyphFormat::Mask => origin + pen + glyph.x_offset * scale + entry.left as f32,
                     GlyphFormat::Color => origin + ((block_w - entry.width as f32) / 2.0).floor(),
@@ -2038,7 +2033,7 @@ impl CellPipeline {
         Some(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * ease))
     }
 
-    fn glyph(&mut self, source: GlyphSource, fonts: &mut FontSystem, queue: &wgpu::Queue) -> Option<GlyphEntry> {
+    fn glyph(&mut self, source: GlyphSource, fonts: &mut FontSystem) -> Option<GlyphEntry> {
         if let Some(entry) = self.glyphs.get(&source) {
             return *entry;
         }
@@ -2063,7 +2058,7 @@ impl CellPipeline {
                     self.atlas_full = Some(glyph.format);
                     return None;
                 };
-                atlas.upload(queue, x, y, glyph.width, glyph.height, &glyph.data);
+                atlas.stage(x, y, glyph.width, glyph.height, &glyph.data);
                 Some(GlyphEntry {
                     format: glyph.format,
                     x,
@@ -2084,6 +2079,7 @@ impl CellPipeline {
     /// written; an unchanged frame is not written again.
     /// Writes what changed to the GPU. Returns whether anything did.
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let mut changed = self.mask_atlas.flush(queue) | self.color_atlas.flush(queue);
         let layout = self.layout;
         let relayout = std::mem::take(&mut self.relayout);
         if relayout {
@@ -2093,7 +2089,7 @@ impl CellPipeline {
         let write = |queue: &wgpu::Queue, buffer: &wgpu::Buffer, at: usize, instances: &[Instance]| {
             queue.write_buffer(buffer, (at * size_of::<Instance>()) as u64, bytemuck::cast_slice(instances));
         };
-        let mut changed = relayout;
+        changed |= relayout;
         let mut scratch = std::mem::take(&mut self.scratch);
         for (region, start, room) in [
             (Region::Background, layout.background_start(), layout.background),
@@ -2159,41 +2155,46 @@ impl CellPipeline {
     /// Draws cell backgrounds and the cursor.
     pub fn draw_backgrounds(&self, pass: &mut wgpu::RenderPass<'_>) {
         let layout = self.layout;
-        self.draw_rows(pass, layout.background_start(), layout.background);
+        let mut bound = false;
+        self.draw_rows(pass, layout.background_start(), layout.background, &mut bound);
         let start = layout.cursor_start();
-        self.draw(pass, start..start + self.uploaded_cursor.len());
+        self.draw(pass, start..start + self.uploaded_cursor.len(), &mut bound);
     }
 
     /// Draws text, decorations and what lies above them.
     pub fn draw_text(&self, pass: &mut wgpu::RenderPass<'_>) {
         let layout = self.layout;
-        self.draw_rows(pass, layout.foreground_start(), layout.foreground);
+        let mut bound = false;
+        self.draw_rows(pass, layout.foreground_start(), layout.foreground, &mut bound);
         let start = layout.above_start();
-        self.draw(pass, start..start + self.uploaded_above.len());
+        self.draw(pass, start..start + self.uploaded_above.len(), &mut bound);
     }
 
     /// Draws the row slots of one region top to bottom: the overscan row, then
     /// the ring from row 0, which may wrap around the end of the slots.
-    fn draw_rows(&self, pass: &mut wgpu::RenderPass<'_>, start: usize, room: usize) {
+    fn draw_rows(&self, pass: &mut wgpu::RenderPass<'_>, start: usize, room: usize, bound: &mut bool) {
         let rows = self.layout.count.saturating_sub(1);
         if rows == 0 || rows != self.rows.len() {
             return;
         }
         let slots = |first: usize, end: usize| start + first * room..start + end * room;
         if self.overscan_shown {
-            self.draw(pass, slots(0, 1));
+            self.draw(pass, slots(0, 1), bound);
         }
-        self.draw(pass, slots(1 + self.ring, 1 + rows));
-        self.draw(pass, slots(1, 1 + self.ring));
+        self.draw(pass, slots(1 + self.ring, 1 + rows), bound);
+        self.draw(pass, slots(1, 1 + self.ring), bound);
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<usize>) {
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<usize>, bound: &mut bool) {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+        if !*bound {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+            *bound = true;
+        }
         pass.draw(0..4, range.start as u32..range.end as u32);
     }
 }

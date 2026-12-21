@@ -4,29 +4,257 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSEvent, NSFont, NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightRegular, NSView,
 };
-use objc2_foundation::{NSAttributedString, NSBundle, NSDictionary, NSError, NSPoint, NSString, NSURL, NSUUID};
+use objc2_foundation::{
+    NSAttributedString, NSBundle, NSDictionary, NSError, NSNotification, NSNotificationCenter, NSPoint, NSProcessInfo,
+    NSProcessInfoPowerStateDidChangeNotification, NSProcessInfoThermalState,
+    NSProcessInfoThermalStateDidChangeNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSURL, NSUUID,
+};
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationPresentationOptions,
     UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 use tron_config::OptionAsAlt as Setting;
+
+use crate::helpers::{DisplayLinkMode, PowerState};
 use winit::event::Modifiers;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::ModifiersKeyState;
 use winit::platform::macos::{BlurMaterial, OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes};
+
+/// Darwin quality-of-service classes from `<sys/qos.h>` for Apple Silicon
+/// performance vs. efficiency core placement.
+#[derive(Copy, Clone, Debug)]
+#[repr(u32)]
+pub enum ThreadQos {
+    UserInteractive = 0x21,
+    UserInitiated = 0x19,
+    Utility = 0x11,
+    Background = 0x09,
+}
+
+/// Hints macOS to schedule the current thread according to `qos`.
+pub fn set_thread_qos(qos: ThreadQos) {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread.
+    let _ = unsafe { pthread_set_qos_class_self_np(qos as u32, 0) };
+}
+
+const POWER_NORMAL: u8 = 0;
+const POWER_CONSERVE: u8 = 1;
+const POWER_PAUSE: u8 = 2;
+
+static POWER_STATE: AtomicU8 = AtomicU8::new(POWER_NORMAL);
+static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
+static POWER_PROXY: OnceLock<EventLoopProxy> = OnceLock::new();
+
+thread_local! {
+    /// Tokens keeping `NSNotificationCenter` power and thermal observers alive.
+    static POWER_OBSERVERS: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn current_power_state() -> u8 {
+    let info = NSProcessInfo::processInfo();
+    let thermal = info.thermalState();
+    if thermal == NSProcessInfoThermalState::Critical {
+        POWER_PAUSE
+    } else if info.isLowPowerModeEnabled() || thermal == NSProcessInfoThermalState::Serious {
+        POWER_CONSERVE
+    } else {
+        POWER_NORMAL
+    }
+}
+
+fn refresh_power_state() {
+    let next = current_power_state();
+    if POWER_STATE.swap(next, Ordering::AcqRel) != next {
+        POWER_CHANGED.store(true, Ordering::Release);
+        if let Some(proxy) = POWER_PROXY.get() {
+            proxy.wake_up();
+        }
+    }
+}
+
+/// Observes macOS Low Power Mode and thermal pressure notifications so tron can
+/// throttle or pause continuous animations under power or thermal constraints.
+pub fn install_power_observer(proxy: EventLoopProxy) {
+    let _ = POWER_PROXY.set(proxy);
+    POWER_STATE.store(current_power_state(), Ordering::Release);
+    POWER_OBSERVERS.with_borrow_mut(|observers| {
+        if !observers.is_empty() {
+            return;
+        }
+        let center = NSNotificationCenter::defaultCenter();
+        let handler = RcBlock::new(|_note: NonNull<NSNotification>| {
+            refresh_power_state();
+        });
+        // SAFETY: both notification names are static Foundation constants, `obj`
+        // and `queue` are nil, and `handler` only touches thread-safe statics.
+        unsafe {
+            observers.push(center.addObserverForName_object_queue_usingBlock(
+                Some(NSProcessInfoPowerStateDidChangeNotification),
+                None,
+                None,
+                &handler,
+            ));
+            observers.push(center.addObserverForName_object_queue_usingBlock(
+                Some(NSProcessInfoThermalStateDidChangeNotification),
+                None,
+                None,
+                &handler,
+            ));
+        }
+    });
+}
+
+/// Current macOS power and thermal throttling state.
+pub(crate) fn power_state() -> PowerState {
+    match POWER_STATE.load(Ordering::Acquire) {
+        POWER_CONSERVE => PowerState::Conserve,
+        POWER_PAUSE => PowerState::Pause,
+        _ => PowerState::Normal,
+    }
+}
+
+/// Returns true once after macOS reports a Low Power Mode or thermal change.
+pub fn take_power_state_changed() -> bool {
+    POWER_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+static DISPLAY_LINK_PROXY: OnceLock<EventLoopProxy> = OnceLock::new();
+
+thread_local! {
+    /// Latest `(window_id -> frame_step_secs)` ticks delivered by `CADisplayLink`.
+    static DISPLAY_LINK_TICKS: RefCell<HashMap<u64, f64>> = RefCell::new(HashMap::new());
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements; `DisplayLinkTarget` has no custom `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = u64]
+    #[name = "TronDisplayLinkTarget"]
+    struct DisplayLinkTarget;
+
+    // SAFETY: No extra protocol invariants.
+    unsafe impl NSObjectProtocol for DisplayLinkTarget {}
+
+    impl DisplayLinkTarget {
+        #[unsafe(method(onDisplayLink:))]
+        fn on_display_link(&self, link: &CADisplayLink) {
+            let step = link.targetTimestamp() - link.timestamp();
+            let window_id = *self.ivars();
+            DISPLAY_LINK_TICKS.with_borrow_mut(|ticks| {
+                ticks.insert(window_id, step);
+            });
+            if let Some(proxy) = DISPLAY_LINK_PROXY.get() {
+                proxy.wake_up();
+            }
+        }
+    }
+);
+
+impl DisplayLinkTarget {
+    fn new(mtm: MainThreadMarker, window_id: u64) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(window_id);
+        // SAFETY: `init` is NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Hardware vsync driver backed by `NSView.displayLink(target:selector:)` (macOS 14+).
+///
+/// Tracks the window's active display automatically (including ProMotion VRR and
+/// display moves), stays paused while idle so App Nap remains active, and sets
+/// `preferredFrameRateRange` to match smooth vs. throttled ambient animations.
+pub(crate) struct DisplayLink {
+    link: Retained<CADisplayLink>,
+    _target: Retained<DisplayLinkTarget>,
+    window_id: u64,
+    mode: DisplayLinkMode,
+}
+
+impl DisplayLink {
+    /// Creates a paused `CADisplayLink` attached to `window`'s content view.
+    /// Returns `None` on macOS versions older than 14 where the selector is absent.
+    pub(crate) fn new(window: &dyn Window, window_id: u64, proxy: EventLoopProxy) -> Option<Self> {
+        let mtm = MainThreadMarker::new()?;
+        let view = content_view(window)?;
+        let selector = sel!(displayLinkWithTarget:selector:);
+        if !view.respondsToSelector(selector) {
+            return None;
+        }
+        let _ = DISPLAY_LINK_PROXY.set(proxy);
+        let target = DisplayLinkTarget::new(mtm, window_id);
+        // SAFETY: `target` implements `onDisplayLink:` and `view` responds to
+        // `displayLinkWithTarget:selector:`.
+        let link = unsafe { view.displayLinkWithTarget_selector(target.as_ref(), sel!(onDisplayLink:)) };
+        link.setPaused(true);
+        let run_loop = NSRunLoop::mainRunLoop();
+        // SAFETY: `NSRunLoopCommonModes` is a Foundation constant; adding to the
+        // main run loop keeps vsync ticking during live resize and menu tracking.
+        unsafe { link.addToRunLoop_forMode(&run_loop, NSRunLoopCommonModes) };
+        Some(Self { link, _target: target, window_id, mode: DisplayLinkMode::Paused })
+    }
+
+    pub(crate) fn mode(&self) -> DisplayLinkMode {
+        self.mode
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: DisplayLinkMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        match mode {
+            DisplayLinkMode::Paused => {
+                self.link.setPaused(true);
+            }
+            DisplayLinkMode::Native(max_hz) => {
+                let max = max_hz.clamp(60.0, 240.0);
+                let min = (max * 0.5).clamp(30.0, 60.0);
+                self.link.setPreferredFrameRateRange(CAFrameRateRange::new(min, max, max));
+                self.link.setPaused(false);
+            }
+            DisplayLinkMode::Rate(fps) => {
+                let hz = fps.clamp(1.0, 240.0);
+                self.link.setPreferredFrameRateRange(CAFrameRateRange::new(hz, hz, hz));
+                self.link.setPaused(false);
+            }
+        }
+    }
+}
+
+impl Drop for DisplayLink {
+    fn drop(&mut self) {
+        // Invalidating removes the link from the run loop and releases its retain on `_target`.
+        self.link.invalidate();
+        DISPLAY_LINK_TICKS.with_borrow_mut(|ticks| {
+            ticks.remove(&self.window_id);
+        });
+    }
+}
+
+/// Drains pending `(window_id, frame_step_secs)` ticks fired by `CADisplayLink`.
+pub(crate) fn take_display_link_ticks() -> Vec<(u64, f64)> {
+    DISPLAY_LINK_TICKS.with_borrow_mut(|ticks| ticks.drain().collect())
+}
 
 /// The window's content view.
 pub(crate) fn content_view(window: &dyn Window) -> Option<&NSView> {

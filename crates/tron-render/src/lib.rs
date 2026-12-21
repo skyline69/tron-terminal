@@ -181,6 +181,24 @@ pub struct Gpu {
     device_lost: Option<Arc<AtomicBool>>,
 }
 
+/// Hints macOS to schedule the current thread on efficiency or performance cores.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_thread_qos(qos_class: u32) {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread.
+    let _ = unsafe { pthread_set_qos_class_self_np(qos_class, 0) };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_thread_qos(_qos_class: u32) {}
+
+/// `QOS_CLASS_UTILITY` from `<sys/qos.h>`: schedules work on Apple Silicon E-cores.
+pub(crate) const QOS_UTILITY: u32 = 0x11;
+/// `QOS_CLASS_BACKGROUND` from `<sys/qos.h>`: lowest-priority maintenance work.
+pub(crate) const QOS_BACKGROUND: u32 = 0x09;
+
 /// Compiled pipelines kept on disk, so later launches skip shader compilation.
 struct PipelineCacheFile {
     cache: wgpu::PipelineCache,
@@ -220,6 +238,7 @@ impl PipelineCacheFile {
         self.wait();
         let (cache, path, loaded_len) = (self.cache.clone(), self.path.clone(), self.loaded_len);
         let spawned = std::thread::Builder::new().name("pipeline-cache".into()).spawn(move || {
+            set_thread_qos(QOS_BACKGROUND);
             let Some(data) = cache.get_data() else { return };
             if data.len() == loaded_len {
                 return;
@@ -410,6 +429,9 @@ pub struct Renderer {
     compiler: Compiler,
     /// The GPU has not finished the last submitted frame.
     gpu_busy: Arc<AtomicBool>,
+    /// Last `CAMetalLayer.isOpaque` value set dynamically for effective opacity.
+    #[cfg(target_os = "macos")]
+    layer_opaque: Option<bool>,
     /// The startup screen's shader was requested.
     startup_enabled: bool,
     progress: Progress,
@@ -646,6 +668,8 @@ impl Renderer {
             vsync: false,
             compiler,
             gpu_busy: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            layer_opaque: None,
             startup_enabled: false,
             progress: Progress::Hidden,
         })
@@ -879,6 +903,26 @@ impl Renderer {
     fn configure_surface(&mut self) {
         self.surface.configure(&self.device, &self.config);
         self.presented = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.layer_opaque = None;
+        }
+    }
+
+    /// Updates `CAMetalLayer.opaque` without reconfiguring the surface so
+    /// WindowServer uses the fast opaque compositor path whenever the current
+    /// focused/unfocused opacity is 1.0.
+    fn sync_layer_opacity(&mut self, alpha: f32) {
+        #[cfg(target_os = "macos")]
+        {
+            let opaque = alpha >= 1.0;
+            if self.layer_opaque != Some(opaque) {
+                metal_layer(&self.surface, |layer| layer.setOpaque(opaque));
+                self.layer_opaque = Some(opaque);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = alpha;
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1065,16 +1109,7 @@ impl Renderer {
         self.cells.set_clock(self.clock_ms());
         let resized = self.started.elapsed().as_secs_f32() - self.resized_at < 0.3;
         self.cells.set_cursor_snap(resized || self.cursor_snap_forced);
-        self.cells.prepare(
-            &self.device,
-            &self.queue,
-            snapshot,
-            fonts,
-            &self.theme,
-            focused,
-            self.srgb_output,
-            viewport,
-        );
+        self.cells.prepare(&self.device, snapshot, fonts, &self.theme, focused, self.srgb_output, viewport);
         let padding = self.cells.padding();
         self.images.prepare(
             &self.device,
@@ -1101,6 +1136,7 @@ impl Renderer {
 
         let background = cells::to_rgba(self.background, self.srgb_output);
         let alpha = if self.focused { self.theme.opacity } else { self.theme.unfocused_opacity }.clamp(0.0, 1.0);
+        self.sync_layer_opacity(alpha);
         let clear = wgpu::Color {
             r: f64::from(background[0] * alpha),
             g: f64::from(background[1] * alpha),

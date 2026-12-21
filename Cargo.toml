@@ -64,24 +64,63 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSView",
     "NSWindow",
     "objc2-core-foundation",
+    "objc2-quartz-core",
 ] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString", "CFURL"] }
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFLocale",
+    "CFNumber",
+    "CFSet",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGAffineTransform",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CTFont",
+    "CTFontCollection",
+    "CTFontDescriptor",
+    "CTFontManager",
+    "CTFontTraits",
+    "objc2-core-graphics",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "block2",
     "NSAttributedString",
     "NSBundle",
     "NSData",
     "NSDictionary",
     "NSError",
     "NSGeometry",
+    "NSNotification",
     "NSObject",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSRunLoop",
     "NSString",
     "NSURL",
     "NSUUID",
     "objc2-core-foundation",
 ] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CADisplayLink",
+    "CAFrameRateRange",
+    "CALayer",
+    "CAMetalLayer",
+] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",

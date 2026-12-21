@@ -86,6 +86,18 @@ const CONFIG_ERROR_TIME: Duration = Duration::from_secs(15);
 const FLASH: Duration = Duration::from_millis(150);
 /// Frame rate of continuous shader animations while the window has no focus.
 pub(crate) const UNFOCUSED_FPS: u32 = 10;
+/// Cap on continuous shader animations under macOS Low Power Mode or serious thermal state.
+pub(crate) const LOW_POWER_FPS: u32 = 15;
+
+#[cfg(target_os = "macos")]
+fn power_state() -> PowerState {
+    macos::power_state()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn power_state() -> PowerState {
+    PowerState::Normal
+}
 /// How long the overlay scrollbar stays after scrolling stops, and how long it fades.
 const SCROLLBAR_VISIBLE: Duration = Duration::from_millis(900);
 const SCROLLBAR_FADE: Duration = Duration::from_millis(250);
@@ -136,7 +148,14 @@ fn main() -> anyhow::Result<()> {
         let config = Paths::discover().and_then(|paths| Config::load(&paths).ok()).unwrap_or_default();
         return Ok(tron_startup::run_here(config.startup_animations != Some(false), cli.startup_tab())?);
     }
-    let gpu = thread::Builder::new().name("gpu-init".into()).spawn(|| pollster::block_on(Gpu::new())).ok();
+    let gpu = thread::Builder::new()
+        .name("gpu-init".into())
+        .spawn(|| {
+            #[cfg(target_os = "macos")]
+            macos::set_thread_qos(macos::ThreadQos::UserInitiated);
+            pollster::block_on(Gpu::new())
+        })
+        .ok();
     let paths = match (Paths::discover(), &cli.config_dir) {
         (Some(paths), Some(dir)) => Some(Paths::with_dirs(dir.clone(), paths.data_dir)),
         (None, Some(dir)) => Some(Paths::with_dirs(dir.clone(), dir.join("data"))),
@@ -168,7 +187,10 @@ fn main() -> anyhow::Result<()> {
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
-    macos::install_notification_proxy(proxy.clone());
+    {
+        macos::install_notification_proxy(proxy.clone());
+        macos::install_power_observer(proxy.clone());
+    }
     let update_found = Arc::new(Mutex::new(None));
     if config.updates.check
         && std::env::var_os("TRON_SCREENSHOT").is_none()
@@ -176,6 +198,8 @@ fn main() -> anyhow::Result<()> {
     {
         let (found, proxy) = (update_found.clone(), proxy.clone());
         let spawned = thread::Builder::new().name("update-check".into()).spawn(move || {
+            #[cfg(target_os = "macos")]
+            macos::set_thread_qos(macos::ThreadQos::Background);
             if let Some(version) = update::newer_release(&data_dir) {
                 log::info!("tron {version} is out");
                 *found.lock() = Some(version);
@@ -774,8 +798,16 @@ struct Session {
     /// The folder shown beside the title, and when the shell's directory was last read.
     #[cfg(target_os = "macos")]
     represented_directory: (Option<PathBuf>, Instant),
+    /// True after PTY output or shell restore so idle windows skip `proc_pidinfo` polling.
+    #[cfg(target_os = "macos")]
+    represented_directory_dirty: bool,
     #[cfg(target_os = "macos")]
     look_up: std::rc::Rc<LookUpTarget>,
+    /// Hardware vsync driver on macOS 14+ (`NSView.displayLink`).
+    #[cfg(target_os = "macos")]
+    display_link: Option<macos::DisplayLink>,
+    /// Next `redraw()` was triggered by a hardware `CADisplayLink` tick.
+    display_link_tick: bool,
     /// The title a program set, none when it was never set or set empty.
     program_title: Option<String>,
     /// When this window needs the event loop to wake it next.
@@ -963,6 +995,8 @@ impl App {
             font_family: config.font.family.clone(),
             font_size: config.font.size,
         })));
+        #[cfg(target_os = "macos")]
+        let display_link = macos::DisplayLink::new(window.as_ref(), window_key(window.id()), self.proxy.clone());
         let fastest_frame = frame_interval(window.as_ref(), self.max_fps);
         let system_theme = window.theme();
         let mut session = Session {
@@ -1035,7 +1069,12 @@ impl App {
             #[cfg(target_os = "macos")]
             represented_directory: (None, Instant::now() - REPRESENTED_DIRECTORY_POLL),
             #[cfg(target_os = "macos")]
+            represented_directory_dirty: true,
+            #[cfg(target_os = "macos")]
             look_up,
+            #[cfg(target_os = "macos")]
+            display_link,
+            display_link_tick: false,
             program_title: None,
             wake_at: None,
             window_request: None,
@@ -1343,6 +1382,30 @@ impl ApplicationHandler for App {
             self.run_menu_command(command);
         }
         #[cfg(target_os = "macos")]
+        for (raw, step_secs) in macos::take_display_link_ticks() {
+            if let Some(session) = self.sessions.iter_mut().find_map(|(&id, s)| (window_key(id) == raw).then_some(s)) {
+                if session.occluded {
+                    session.set_display_link(DisplayLinkMode::Paused);
+                } else {
+                    if session.display_link_is_native()
+                        && let Some(interval) = display_link_interval(step_secs)
+                    {
+                        session.frame_interval = interval;
+                    }
+                    session.display_link_tick = true;
+                    session.window.request_redraw();
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if macos::take_power_state_changed() {
+            for session in self.sessions.values() {
+                if !session.occluded {
+                    session.window.request_redraw();
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
         for raw in macos::take_activated_windows() {
             if let Some((&id, session)) = self.sessions.iter().find(|&(&id, _)| window_key(id) == raw) {
                 self.active = Some(id);
@@ -1374,6 +1437,10 @@ impl ApplicationHandler for App {
             let total_read = session.shared.read_bytes.load(Ordering::Relaxed);
             let read_delta = total_read.saturating_sub(session.harness_read_bytes);
             session.harness_read_bytes = total_read;
+            #[cfg(target_os = "macos")]
+            if output || read_delta > 0 {
+                session.represented_directory_dirty = true;
+            }
             if read_delta > 0 && session.harness_config.idle_notify {
                 session.harness_notify_at = session.harness_turn.on_output(Instant::now(), read_delta);
             }
@@ -1624,7 +1691,9 @@ impl App {
             }
             WindowEvent::Occluded(occluded) => {
                 session.occluded = occluded;
-                if !occluded {
+                if occluded {
+                    session.set_display_link(DisplayLinkMode::Paused);
+                } else {
                     session.window.request_redraw();
                 }
             }
@@ -1644,6 +1713,9 @@ impl App {
                 }
                 if changed && session.shared.term.lock().modes().contains(Modes::FOCUS_EVENTS) {
                     session.send(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+                }
+                if changed {
+                    session.sync_translucency(&self.config);
                 }
                 session.window.request_redraw();
             }
@@ -1925,17 +1997,7 @@ impl Session {
         self.apply_background_image(config, paths, &mut problems);
         self.apply_theme_and_shaders(config, paths, &mut problems, false);
 
-        let translucent = (config.window.opacity < 1.0 || config.window.unfocused_opacity < 1.0)
-            && self.renderer.supports_transparency();
-        let blur = translucent && config.window.blur;
-        let blur_material = config.window.blur_material;
-        if self.applied_translucency != Some((translucent, blur, blur_material)) {
-            self.applied_translucency = Some((translucent, blur, blur_material));
-            self.window.set_transparent(translucent);
-            self.window.set_blur(blur);
-            #[cfg(target_os = "macos")]
-            macos::set_blur_material(self.window.as_ref(), blur_material);
-        }
+        self.sync_translucency(config);
         #[cfg(target_os = "macos")]
         macos::set_option_as_alt(self.window.as_ref(), config.window.option_as_alt);
 
@@ -2402,7 +2464,38 @@ impl Session {
     }
 
     fn animations_paused(&self, now: Instant) -> bool {
-        self.pause_after.is_some_and(|after| now.duration_since(self.last_activity) >= after)
+        power_state() == PowerState::Pause
+            || self.pause_after.is_some_and(|after| now.duration_since(self.last_activity) >= after)
+    }
+
+    fn has_display_link(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.display_link.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn display_link_is_native(&self) -> bool {
+        matches!(self.display_link.as_ref().map(macos::DisplayLink::mode), Some(DisplayLinkMode::Native(_)))
+    }
+
+    fn set_display_link(&mut self, mode: DisplayLinkMode) {
+        #[cfg(target_os = "macos")]
+        if let Some(link) = &mut self.display_link {
+            link.set_mode(mode);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = mode;
+    }
+
+    fn native_display_link_mode(&self) -> DisplayLinkMode {
+        let max_hz = (1.0 / self.fastest_frame.as_secs_f64()).round().clamp(120.0, 240.0) as f32;
+        DisplayLinkMode::Native(max_hz)
     }
 
     /// Redraws at most once per display refresh. Output that arrives faster is
@@ -2411,6 +2504,8 @@ impl Session {
         if Instant::now() >= self.next_frame {
             self.paced_by_display = true;
             self.window.request_redraw();
+        } else if self.has_display_link() {
+            self.set_display_link(self.native_display_link_mode());
         } else {
             self.wake_at = Some(self.wake_at.map_or(self.next_frame, |at| at.min(self.next_frame)));
         }
@@ -2420,17 +2515,21 @@ impl Session {
         // Mouse motion, hover and other input can ask for frames faster than the
         // display shows them. One that comes clearly early waits for its turn.
         let now = Instant::now();
-        // On Wayland, `pre_present_notify` already gates `RedrawRequested` on
-        // the compositor's frame callback, so a pending resize redraw should
-        // commit immediately instead of waiting on a software timer.
-        let bypass_pacing = self.wayland && self.pending_size.is_some();
+        let from_display_link = std::mem::take(&mut self.display_link_tick);
+        // On Wayland (`pre_present_notify`) and macOS 14+ (`CADisplayLink`),
+        // hardware vsync already paces redraws so they commit immediately.
+        let bypass_pacing = (self.wayland && self.pending_size.is_some()) || from_display_link;
         if !bypass_pacing && too_early(now, self.next_frame, self.frame_interval) {
             log::trace!(
                 target: "tron::scroll",
                 "redraw early wait={:.2}ms",
                 self.next_frame.saturating_duration_since(now).as_secs_f64() * 1000.0,
             );
-            self.wake_at = Some(self.wake_at.map_or(self.next_frame, |at| at.min(self.next_frame)));
+            if self.has_display_link() {
+                self.set_display_link(self.native_display_link_mode());
+            } else {
+                self.wake_at = Some(self.wake_at.map_or(self.next_frame, |at| at.min(self.next_frame)));
+            }
             return;
         }
         self.apply_pending_resize();
@@ -2499,10 +2598,19 @@ impl Session {
                 self.shared.sync.finish_wait();
             }
         }
+        let has_display_link = self.has_display_link();
+        let frame_interval = self.frame_interval;
+        let mut want_native_vsync = false;
         let mut next_wake: Option<Instant> = None;
-        let mut wake_at = |at: Instant| next_wake = Some(next_wake.map_or(at, |n| n.min(at)));
+        let mut schedule = |at: Instant, vsync_capable: bool| {
+            if vsync_capable && has_display_link && at <= now + frame_interval {
+                want_native_vsync = true;
+            } else {
+                next_wake = Some(next_wake.map_or(at, |n| n.min(at)));
+            }
+        };
         if let Some(due) = scroll_wake {
-            wake_at(due);
+            schedule(due, true);
         }
 
         // Cursor blinking.
@@ -2518,14 +2626,14 @@ impl Session {
             self.renderer.set_cursor_hidden(false);
             self.renderer.set_cursor_alpha(alpha);
             if !self.occluded {
-                wake_at(now + self.frame_interval);
+                schedule(now + frame_interval, true);
             }
         } else {
             let phase = now.duration_since(self.blink_epoch).as_millis() / interval.as_millis().max(1);
             self.renderer.set_cursor_alpha(1.0);
             self.renderer.set_cursor_hidden(blinking && phase % 2 == 1);
             if blinking {
-                wake_at(self.blink_epoch + interval * (phase as u32 + 1));
+                schedule(self.blink_epoch + interval * (phase as u32 + 1), false);
             }
         }
 
@@ -2536,7 +2644,7 @@ impl Session {
                 self.config_errors_until = None;
                 self.update_overlays();
             }
-            Some(until) => wake_at(until),
+            Some(until) => schedule(until, false),
             None => {}
         }
 
@@ -2544,7 +2652,7 @@ impl Session {
         match self.flash_until {
             Some(until) if until > now => {
                 self.renderer.set_flash(until.duration_since(now).as_secs_f32() / FLASH.as_secs_f32());
-                wake_at(now + self.frame_interval);
+                schedule(now + frame_interval, true);
             }
             Some(_) => {
                 self.flash_until = None;
@@ -2555,20 +2663,20 @@ impl Session {
 
         // Animated images.
         if let Some(due) = self.snapshot.next_frame_due {
-            wake_at(due.max(now + Duration::from_millis(1)));
+            schedule(due.max(now + Duration::from_millis(1)), false);
         }
 
         if let Some(due) = self.update_scrollbar(now, self.snapshot.rows()) {
-            wake_at(due);
+            schedule(due, true);
         }
         if self.update_edge_fade(now, alt_screen) {
-            wake_at(now + self.frame_interval);
+            schedule(now + frame_interval, true);
         }
         if let Some(due) = self.update_harness_line(now) {
-            wake_at(due);
+            schedule(due, true);
         }
         if let Some(due) = self.update_progress(now) {
-            wake_at(due);
+            schedule(due, true);
         }
         if self.search.is_some() {
             self.update_search_highlights();
@@ -2585,7 +2693,7 @@ impl Session {
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
         let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         if let Some(due) = self.renderer.next_blink_wake(now) {
-            wake_at(due);
+            schedule(due, false);
         }
         let capture_now = self.screenshot.as_ref().is_some_and(|(_, due)| now >= *due);
         if capture_now && let Some((path, _)) = self.screenshot.take() {
@@ -2596,7 +2704,7 @@ impl Session {
         let presented = self.renderer.render(|| self.window.pre_present_notify());
         let rend_ms = t_rend.elapsed().as_secs_f64() * 1000.0;
         if !presented {
-            wake_at(now + GPU_BUSY_POLL);
+            schedule(now + GPU_BUSY_POLL, false);
         }
         let drawn = Instant::now();
         log::trace!(
@@ -2652,7 +2760,7 @@ impl Session {
                 padding: [f64::from(pad_x), f64::from(pad_y) + f64::from(scroll_offset)],
             };
             if let Some(due) = accessibility.update(&self.snapshot, layout) {
-                wake_at(due);
+                schedule(due, false);
             }
         }
 
@@ -2662,13 +2770,23 @@ impl Session {
             return;
         }
         if let Some((_, due)) = &self.screenshot {
-            wake_at(*due);
+            schedule(*due, false);
         }
         // Animations stop while nobody can see them. Cursor effects and the startup
         // screen keep the display's rate; backgrounds run at `[shader] fps`.
-        if !self.occluded {
-            let ambient = self.renderer.has_ambient_animation() && !self.animations_paused(now);
-            let ambient_interval = animation_interval(self.animation_fps, self.focused, self.frame_interval);
+        let ambient = self.renderer.has_ambient_animation() && !self.animations_paused(now);
+        let ambient_interval = animation_interval(self.animation_fps, self.focused, power_state(), self.frame_interval);
+        if has_display_link {
+            let mode = choose_display_link_mode(
+                self.occluded,
+                want_native_vsync || self.renderer.has_smooth_animation(),
+                ambient,
+                ambient_interval,
+                self.frame_interval,
+                self.fastest_frame,
+            );
+            self.set_display_link(mode);
+        } else if !self.occluded {
             if self.renderer.has_smooth_animation() || (ambient && ambient_interval <= self.frame_interval) {
                 // The next frame is asked for now, not on a timer: the compositor
                 // hands it over when the display is ready, and a timer that fires
@@ -2676,7 +2794,7 @@ impl Session {
                 self.paced_by_display = true;
                 self.window.request_redraw();
             } else if ambient {
-                wake_at(self.last_frame + ambient_interval);
+                schedule(self.last_frame + ambient_interval, false);
             }
         }
         self.wake_at = next_wake;
@@ -3389,12 +3507,29 @@ impl Session {
         layout.font_size = self.font_size;
     }
 
+    /// Applies window transparency and backdrop blur for the effective focused/unfocused opacity
+    /// so macOS WindowServer skips backdrop blending and blur whenever the window is currently opaque.
+    fn sync_translucency(&mut self, config: &Config) {
+        let effective = if self.focused { config.window.opacity } else { config.window.unfocused_opacity };
+        let translucent = effective < 1.0 && self.renderer.supports_transparency();
+        let blur = translucent && config.window.blur;
+        let blur_material = config.window.blur_material;
+        if self.applied_translucency != Some((translucent, blur, blur_material)) {
+            self.applied_translucency = Some((translucent, blur, blur_material));
+            self.window.set_transparent(translucent);
+            self.window.set_blur(blur);
+            #[cfg(target_os = "macos")]
+            macos::set_blur_material(self.window.as_ref(), blur_material);
+        }
+    }
+
     /// Follows the shell's directory with the folder icon beside the title.
     #[cfg(target_os = "macos")]
     fn update_represented_directory(&mut self) {
-        if self.represented_directory.1.elapsed() < REPRESENTED_DIRECTORY_POLL {
+        if !self.represented_directory_dirty || self.represented_directory.1.elapsed() < REPRESENTED_DIRECTORY_POLL {
             return;
         }
+        self.represented_directory_dirty = false;
         self.represented_directory.1 = Instant::now();
         let directory = self.working_directory();
         if directory != self.represented_directory.0 {
@@ -4451,7 +4586,7 @@ impl Session {
         let mut due: Option<Instant> = None;
         let mut wake = |at: Instant| due = Some(due.map_or(at, |d| d.min(at)));
         let paused = self.animations_paused(now);
-        let ambient = now + animation_interval(self.animation_fps, self.focused, self.frame_interval);
+        let ambient = now + animation_interval(self.animation_fps, self.focused, power_state(), self.frame_interval);
         let smooth = now + self.frame_interval;
         let palette = &self.snapshot.palette;
         let accent = self.harness_color().unwrap_or(palette.colors[12]);
@@ -4885,6 +5020,8 @@ impl Session {
 fn spawn_writer(mut writer: File, shared: Arc<Shared>) -> io::Result<mpsc::Sender<Vec<u8>>> {
     let (sender, receiver) = mpsc::channel::<Vec<u8>>();
     thread::Builder::new().name("pty-writer".into()).spawn(move || {
+        #[cfg(target_os = "macos")]
+        macos::set_thread_qos(macos::ThreadQos::UserInteractive);
         for bytes in receiver {
             shared.written_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             if let Err(error) = writer.write_all(&bytes) {
@@ -4928,6 +5065,8 @@ fn spawn_reader(
     let parser_pipe = pipe.clone();
     let parser_shared = shared.clone();
     thread::Builder::new().name("pty-parser".into()).spawn(move || {
+        #[cfg(target_os = "macos")]
+        macos::set_thread_qos(macos::ThreadQos::UserInteractive);
         let (pipe, shared) = (parser_pipe, parser_shared);
         let mut parser = Parser::new();
         let mut batch = Vec::new();
@@ -5031,6 +5170,8 @@ fn spawn_reader(
         proxy.wake_up();
     })?;
     thread::Builder::new().name("pty-reader".into()).spawn(move || {
+        #[cfg(target_os = "macos")]
+        macos::set_thread_qos(macos::ThreadQos::UserInteractive);
         let mut buffer = vec![0u8; 1 << 16];
         loop {
             let n = match reader.read(&mut buffer) {

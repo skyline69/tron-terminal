@@ -275,16 +275,13 @@ fn utf8_locale(system: Option<&str>, exists: impl Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| "en_US.UTF-8".to_owned())
 }
 
-/// The locale chosen in System Settings, such as `en_US` or `de_DE@rg=atzzzz`.
+/// The locale chosen in System Settings, such as `en_US` or `de_DE@rg=atzzzz`,
+/// read directly from Core Foundation without spawning `/usr/bin/defaults`.
 #[cfg(target_os = "macos")]
 fn apple_locale() -> Option<String> {
-    let output = Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleLocale"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let locale = objc2_core_foundation::CFLocale::current()?;
+    let id = locale.identifier()?;
+    Some(id.to_string())
 }
 
 /// The foreground process group of the controlling terminal of process `pid`,
@@ -841,5 +838,12 @@ mod tests {
             }
         }
         assert_eq!(String::from_utf8_lossy(&output), "cols=97");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_apple_locale_via_core_foundation() {
+        let locale = apple_locale().expect("CFLocale current identifier");
+        assert!(!locale.is_empty());
     }
 }

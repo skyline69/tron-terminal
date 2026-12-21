@@ -38,7 +38,7 @@ impl CellBench {
     /// was uploaded.
     pub fn frame(&mut self, snapshot: &Snapshot, fonts: &mut FontSystem) -> bool {
         let Gpu { device, queue, .. } = &self.gpu;
-        self.cells.prepare(device, queue, snapshot, fonts, &self.theme, true, true, self.viewport);
+        self.cells.prepare(device, snapshot, fonts, &self.theme, true, true, self.viewport);
         let uploaded = self.cells.upload(device, queue);
         // Submitting hands the staged writes to the GPU, as every rendered frame
         // does; without it they would pile up across iterations.
