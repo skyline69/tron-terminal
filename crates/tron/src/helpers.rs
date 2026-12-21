@@ -588,6 +588,7 @@ pub(crate) fn pause_after(seconds: u32) -> Option<Duration> {
 
 /// System power and thermal throttling policy for continuous animations.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum PowerState {
     #[default]
     Normal,

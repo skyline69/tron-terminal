@@ -10,7 +10,9 @@
 mod core_text;
 pub mod sprite;
 
-use foldhash::{HashMap, HashSet};
+use foldhash::HashMap;
+#[cfg(target_os = "macos")]
+use foldhash::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
