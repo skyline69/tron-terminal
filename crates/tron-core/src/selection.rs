@@ -61,14 +61,30 @@ impl SelectionRange {
         let (left, right) = min_max(self.start.col, self.end.col);
         for line in self.start.line..=self.end.line {
             let Some(row) = grid.line(line) else { continue };
+            if row.cells.is_empty() {
+                if !row.wrapped && line != self.end.line {
+                    out.push('\n');
+                }
+                continue;
+            }
             let last = row.cells.len() - 1;
             let (from, to) = if self.block {
-                (left.min(last), right.min(last))
+                if left > last {
+                    if line != self.end.line {
+                        out.push('\n');
+                    }
+                    continue;
+                }
+                (left, right.min(last))
             } else {
-                (
-                    if line == self.start.line { self.start.col.min(last) } else { 0 },
-                    if line == self.end.line { self.end.col.min(last) } else { last },
-                )
+                let from = if line == self.start.line { self.start.col } else { 0 };
+                if from > last {
+                    if !row.wrapped && line != self.end.line {
+                        out.push('\n');
+                    }
+                    continue;
+                }
+                (from, if line == self.end.line { self.end.col.min(last) } else { last })
             };
             let start = out.len();
             for col in from..=to {

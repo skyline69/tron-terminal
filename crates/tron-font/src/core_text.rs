@@ -6,7 +6,7 @@
 //! native macOS font smoothing and `sbix` color emoji rendering.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
 use objc2_core_foundation::{
@@ -18,9 +18,9 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB,
 };
 use objc2_core_text::{
-    CTFont, CTFontCollection, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, CTFontOrientation,
-    CTFontSymbolicTraits, kCTFontFamilyNameAttribute, kCTFontSymbolicTrait, kCTFontTraitsAttribute,
-    kCTFontURLAttribute, kCTFontVariationAttribute,
+    CTFont, CTFontCollection, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData,
+    CTFontManagerCreateFontDescriptorsFromURL, CTFontOrientation, CTFontSymbolicTraits, kCTFontFamilyNameAttribute,
+    kCTFontSymbolicTrait, kCTFontTraitsAttribute, kCTFontURLAttribute, kCTFontVariationAttribute,
 };
 
 use crate::{GlyphFormat, RasterizedGlyph};
@@ -159,6 +159,7 @@ impl CoreTextFace {
     #[allow(clippy::too_many_arguments)]
     fn font(
         &mut self,
+        path: Option<&Path>,
         data: &[u8],
         index: u32,
         variations: &[([u8; 4], f32)],
@@ -167,7 +168,7 @@ impl CoreTextFace {
         scale_y: f32,
         skew: Option<f32>,
     ) -> Option<&CTFont> {
-        let descriptor = self.descriptor.get_or_insert_with(|| descriptor_from_bytes(data, index, variations));
+        let descriptor = self.descriptor.get_or_insert_with(|| descriptor_for_face(path, data, index, variations));
         let descriptor = descriptor.as_ref()?;
         let key = [size_px.to_bits(), scale_x.to_bits(), scale_y.to_bits(), skew.unwrap_or(0.0).to_bits()];
         let reuse = self.font.as_ref().is_some_and(|(cached, _)| *cached == key);
@@ -185,17 +186,30 @@ impl CoreTextFace {
     }
 }
 
-fn descriptor_from_bytes(
+fn descriptor_for_face(
+    path: Option<&Path>,
     data: &[u8],
     index: u32,
     variations: &[([u8; 4], f32)],
 ) -> Option<CFRetained<CTFontDescriptor>> {
-    let cf_data = CFData::from_bytes(data);
-    // SAFETY: `cf_data` is a valid `CFData`.
-    let raw = unsafe { CTFontManagerCreateFontDescriptorsFromData(&cf_data) };
-    // SAFETY: `CTFontManagerCreateFontDescriptorsFromData` returns an array of `CTFontDescriptor`.
-    let descriptors: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(raw) };
-    let desc = descriptors.get(index as usize)?;
+    // Prefer `CTFontManagerCreateFontDescriptorsFromURL` so macOS shares the
+    // read-only system font mapping instead of copying multi-MB `.ttc` files
+    // (e.g. 183 MB Apple Color Emoji) into dirty `CFData` heap buffers.
+    let from_url = path.and_then(CFURL::from_file_path).and_then(|url| {
+        // SAFETY: `url` is a valid file `CFURL`.
+        let raw = unsafe { CTFontManagerCreateFontDescriptorsFromURL(&url) }?;
+        // SAFETY: `CTFontManagerCreateFontDescriptorsFromURL` returns an array of `CTFontDescriptor`.
+        let descriptors: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(raw) };
+        descriptors.get(index as usize)
+    });
+    let desc = from_url.or_else(|| {
+        let cf_data = CFData::from_bytes(data);
+        // SAFETY: `cf_data` is a valid `CFData`.
+        let raw = unsafe { CTFontManagerCreateFontDescriptorsFromData(&cf_data) };
+        // SAFETY: `CTFontManagerCreateFontDescriptorsFromData` returns an array of `CTFontDescriptor`.
+        let descriptors: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(raw) };
+        descriptors.get(index as usize)
+    })?;
     if variations.is_empty() {
         return Some(desc);
     }
@@ -310,6 +324,7 @@ impl CgRasterizer {
     pub(crate) fn rasterize(
         &mut self,
         ct_face: &mut CoreTextFace,
+        path: Option<&Path>,
         data: &[u8],
         index: u32,
         variations: &[([u8; 4], f32)],
@@ -321,7 +336,7 @@ impl CgRasterizer {
         embolden: bool,
         thicken: f32,
     ) -> Option<RasterizedGlyph> {
-        let font = ct_face.font(data, index, variations, size_px, scale_x, scale_y, skew)?;
+        let font = ct_face.font(path, data, index, variations, size_px, scale_x, scale_y, skew)?;
         // SAFETY: `font` is a valid Core Text font.
         let is_color = unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
         let mut glyph = glyph_id;

@@ -874,6 +874,18 @@ impl Renderer {
         self.capture = Some(path);
     }
 
+    /// Releases transient GPU render targets and CPU row/shape caches while the
+    /// window is occluded, reclaiming VRAM and heap RAM for background windows.
+    pub fn set_occluded(&mut self, occluded: bool) {
+        if occluded {
+            self.post.release_targets();
+            self.startup.release_targets();
+            self.cells.trim_caches();
+            self.drawn_terminal = None;
+            self.presented = None;
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         let (width, height) = (width.max(1), height.max(1));
         if width == self.config.width && height == self.config.height {
@@ -1191,6 +1203,8 @@ impl Renderer {
             return false;
         };
         let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.post.resize(&self.device, self.config.width, self.config.height);
+        self.startup.resize(&self.device, self.config.width, self.config.height);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         // A shader chain keeps the rendered terminal in its input texture. When only an
         // animation moved, the shaders run on it again instead of every glyph being drawn.

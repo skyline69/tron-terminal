@@ -17,8 +17,9 @@ use unicode_width::UnicodeWidthChar;
 use crate::atlas::Atlas;
 use crate::{GlowLine, LinkHighlight, Overlay, Scrollbar, Streak, Theme};
 
-const INITIAL_ATLAS_SIZE: u32 = 1024;
-const SHAPE_CACHE_LIMIT: usize = 16_384;
+const INITIAL_MASK_ATLAS_SIZE: u32 = 512;
+const INITIAL_COLOR_ATLAS_SIZE: u32 = 128;
+const SHAPE_CACHE_LIMIT: usize = 2_048;
 const JUMP_PULSE_MS: u32 = 260;
 
 const KIND_SOLID: u32 = 0;
@@ -687,8 +688,8 @@ impl CellPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mask_atlas = Atlas::new(device, "mask atlas", wgpu::TextureFormat::R8Unorm, INITIAL_ATLAS_SIZE);
-        let color_atlas = Atlas::new(device, "color atlas", wgpu::TextureFormat::Rgba8Unorm, INITIAL_ATLAS_SIZE);
+        let mask_atlas = Atlas::new(device, "mask atlas", wgpu::TextureFormat::R8Unorm, INITIAL_MASK_ATLAS_SIZE);
+        let color_atlas = Atlas::new(device, "color atlas", wgpu::TextureFormat::Rgba8Unorm, INITIAL_COLOR_ATLAS_SIZE);
         let bind_group = create_bind_group(device, &bind_group_layout, &uniform_buffer, &mask_atlas, &color_atlas);
         Self {
             pipeline,
@@ -822,6 +823,15 @@ impl CellPipeline {
         self.rebind(device);
         self.full_rebuild = true;
         self.clear_row_cache = true;
+    }
+
+    /// Releases transient row and shaping caches when the window is occluded.
+    pub fn trim_caches(&mut self) {
+        self.row_cache.clear();
+        self.row_cache.shrink_to_fit();
+        self.shape_cache.clear();
+        self.shape_cache.shrink_to_fit();
+        self.shape_cache_len = 0;
     }
 
     pub fn invalidate(&mut self) {
@@ -1111,7 +1121,7 @@ impl CellPipeline {
             selection: snapshot.selection,
             extended: &snapshot.extended,
         };
-        if self.clear_row_cache || self.row_cache.len() > rows * 16 + 256 {
+        if self.clear_row_cache || self.row_cache.len() > rows * 2 + 64 {
             self.row_cache.clear();
             self.clear_row_cache = false;
         }

@@ -1,11 +1,24 @@
 //! Glyph texture atlas with shelf packing and batched dirty-rect GPU uploads.
 
 const PADDING: u32 = 1;
+/// Maximum atlas byte size that keeps a lazy CPU shadow buffer for dirty-rect
+/// batching. Larger atlases (such as a multi-megapixel color emoji atlas) stage
+/// only newly added glyphs per frame and free the staging buffer on flush.
+const MAX_SHADOW_BYTES: usize = 1024 * 1024;
 
 struct Shelf {
     y: u32,
     height: u32,
     x: u32,
+}
+
+struct PendingGlyph {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    start: usize,
+    end: usize,
 }
 
 pub struct Atlas {
@@ -15,11 +28,14 @@ pub struct Atlas {
     size: u32,
     shelves: Vec<Shelf>,
     next_y: u32,
-    /// CPU backing grown lazily up to `next_y` rows so multiple newly rasterized
-    /// glyphs coalesce into one `queue.write_texture` call per frame.
+    /// CPU backing grown lazily up to `next_y` rows for atlases within
+    /// [`MAX_SHADOW_BYTES`] so multiple glyphs coalesce into one upload per frame.
     pixels: Vec<u8>,
-    /// Dirty bounding box `(x0, y0, x1, y1)` awaiting GPU upload.
+    /// Dirty bounding box `(x0, y0, x1, y1)` inside `pixels` awaiting GPU upload.
     dirty: Option<(u32, u32, u32, u32)>,
+    /// Per-frame staging queue used when the atlas exceeds [`MAX_SHADOW_BYTES`].
+    pending: Vec<PendingGlyph>,
+    pending_bytes: Vec<u8>,
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -47,9 +63,16 @@ impl Atlas {
             next_y: 0,
             pixels: Vec::new(),
             dirty: None,
+            pending: Vec::new(),
+            pending_bytes: Vec::new(),
             texture,
             view,
         }
+    }
+
+    fn uses_shadow(&self) -> bool {
+        (self.size as usize).saturating_mul(self.size as usize).saturating_mul(self.bytes_per_pixel as usize)
+            <= MAX_SHADOW_BYTES
     }
 
     pub fn size(&self) -> u32 {
@@ -92,31 +115,65 @@ impl Atlas {
         Some(position)
     }
 
-    /// Stages a glyph bitmap into the CPU shadow buffer for batched upload in [`Self::flush`].
+    /// Stages a glyph bitmap for batched upload in [`Self::flush`].
     pub fn stage(&mut self, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
-        stage_into(&mut self.pixels, &mut self.dirty, self.size, self.bytes_per_pixel, x, y, width, height, data);
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.uses_shadow() {
+            stage_into(&mut self.pixels, &mut self.dirty, self.size, self.bytes_per_pixel, x, y, width, height, data);
+        } else {
+            let start = self.pending_bytes.len();
+            self.pending_bytes.extend_from_slice(data);
+            let end = self.pending_bytes.len();
+            self.pending.push(PendingGlyph { x, y, width, height, start, end });
+        }
     }
 
-    /// Uploads all staged glyphs in a single dirty-rectangle `write_texture` call.
-    /// Returns whether anything was uploaded.
+    /// Uploads all staged glyphs. Returns whether anything was uploaded.
     pub fn flush(&mut self, queue: &wgpu::Queue) -> bool {
-        let Some((x0, y0, x1, y1)) = self.dirty.take() else {
+        if let Some((x0, y0, x1, y1)) = self.dirty.take() {
+            let bpp = self.bytes_per_pixel;
+            let stride = self.size * bpp;
+            let start = (y0 * stride + x0 * bpp) as usize;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.pixels[start..],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
+                wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
+            );
+            return true;
+        }
+        if self.pending.is_empty() {
             return false;
-        };
+        }
         let bpp = self.bytes_per_pixel;
-        let stride = self.size * bpp;
-        let start = (y0 * stride + x0 * bpp) as usize;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &self.pixels[start..],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
-            wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
-        );
+        for glyph in self.pending.drain(..) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: glyph.x, y: glyph.y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.pending_bytes[glyph.start..glyph.end],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(glyph.width * bpp),
+                    rows_per_image: Some(glyph.height),
+                },
+                wgpu::Extent3d { width: glyph.width, height: glyph.height, depth_or_array_layers: 1 },
+            );
+        }
+        self.pending_bytes.clear();
+        if self.pending_bytes.capacity() > 64 * 1024 {
+            self.pending_bytes.shrink_to_fit();
+        }
         true
     }
 }

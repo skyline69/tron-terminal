@@ -144,6 +144,8 @@ struct Face {
     /// than shaping a line of text with it.
     plans: Vec<harfrust::ShapePlan>,
     #[cfg(target_os = "macos")]
+    path: Option<std::path::PathBuf>,
+    #[cfg(target_os = "macos")]
     core_text: core_text::CoreTextFace,
 }
 
@@ -191,12 +193,64 @@ struct SystemFallback {
     faces: HashMap<char, Option<u32>>,
     /// Font files registered with the collection, `None` when unreadable.
     files: HashMap<std::path::PathBuf, Option<FontFile>>,
+    /// Source file path per registered `Blob` id, so Core Text opens by URL instead of copying bytes.
+    blob_paths: HashMap<u64, std::path::PathBuf>,
     /// Configured family names Core Text did not find, to avoid repeated lookups.
     missing_families: HashSet<String>,
     /// Canonical family names resolved from aliases or case variants.
     family_aliases: HashMap<String, FamilyId>,
     /// Cached base `CTFont` for fallback queries.
     core_text: core_text::FallbackCache,
+}
+
+/// Read-only `MAP_PRIVATE` mapping of a font file so system fonts (including
+/// 183 MB Apple Color Emoji) use clean shared pages with zero dirty heap RAM.
+#[cfg(target_os = "macos")]
+struct MappedFont {
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: read-only private file mapping; bytes stay valid and immutable until `Drop`.
+unsafe impl Send for MappedFont {}
+#[cfg(target_os = "macos")]
+// SAFETY: read-only private file mapping; bytes stay valid and immutable until `Drop`.
+unsafe impl Sync for MappedFont {}
+
+#[cfg(target_os = "macos")]
+impl MappedFont {
+    fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap};
+        let file = std::fs::File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+        if len == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty font file"));
+        }
+        // SAFETY: mapping a read-only private view of an open file descriptor;
+        // unmapped in `Drop`. System font files are immutable on macOS.
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::PRIVATE, &file, 0) }
+            .map_err(std::io::Error::from)?;
+        Ok(Self { ptr, len })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` read-only bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MappedFont {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came directly from `rustix::mm::mmap`.
+        unsafe {
+            let _ = rustix::mm::munmap(self.ptr, self.len);
+        }
+    }
 }
 
 /// A font file registered with the collection.
@@ -720,17 +774,18 @@ impl FontSystem {
         None
     }
 
-    /// Reads a font file and adds its faces to the collection.
+    /// Maps a font file read-only and adds its faces to the collection.
     #[cfg(target_os = "macos")]
     fn register_font_file(&mut self, path: &std::path::Path) -> Option<FontFile> {
-        let data = match std::fs::read(path) {
-            Ok(data) => data,
+        let mapped = match MappedFont::open(path) {
+            Ok(mapped) => mapped,
             Err(error) => {
-                log::warn!("cannot read fallback font `{}`: {error}", path.display());
+                log::warn!("cannot map font `{}`: {error}", path.display());
                 return None;
             }
         };
-        let blob = Blob::from(data);
+        let blob = Blob::new(Arc::new(mapped));
+        self.system_fallback.blob_paths.insert(blob.id(), path.to_path_buf());
         let fonts = self.collection.register_fonts(blob.clone(), None);
         let indices = fonts.into_iter().flat_map(|(_, fonts)| fonts).map(|font| font.index()).collect();
         Some(FontFile { blob, indices })
@@ -760,6 +815,8 @@ impl FontSystem {
         let font = FontRef::from_index(blob.data(), index as usize)?;
         let (offset, key) = (font.offset, font.key);
         let face = self.faces.len() as u32;
+        #[cfg(target_os = "macos")]
+        let path = self.system_fallback.blob_paths.get(&blob.id()).cloned();
         self.faces.push(Face {
             blob,
             index,
@@ -770,6 +827,8 @@ impl FontSystem {
             variations,
             shaper: None,
             plans: Vec::new(),
+            #[cfg(target_os = "macos")]
+            path,
             #[cfg(target_os = "macos")]
             core_text: core_text::CoreTextFace::default(),
         });
@@ -789,6 +848,7 @@ impl FontSystem {
             let face = &mut self.faces[key.face as usize];
             if let Some(glyph) = self.cg_rasterizer.rasterize(
                 &mut face.core_text,
+                face.path.as_deref(),
                 face.blob.data(),
                 face.index,
                 &face.variations,

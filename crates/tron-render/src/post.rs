@@ -517,6 +517,20 @@ impl PostChain {
             .collect();
     }
 
+    /// Frees full-screen render targets and history textures while the window is
+    /// occluded; [`Self::resize`] recreates them on the next visible frame.
+    pub fn release_targets(&mut self) {
+        if !self.targets.is_empty() || !self.history.is_empty() {
+            self.targets_revision += 1;
+        }
+        self.targets.clear();
+        self.history.clear();
+        self.bind_groups.clear();
+        self.blit_bind_groups.clear();
+        self.downsample_bind_groups.clear();
+        self.blur_source_bind_groups.clear();
+    }
+
     /// Where the terminal is rendered when the chain is active.
     pub fn input_view(&self) -> Option<&wgpu::TextureView> {
         self.targets.first().map(Target::attachment)

@@ -105,8 +105,8 @@ fn assert_wide_invariants(term: &Terminal) {
     let cols = grid.cols();
     for y in 0..grid.rows() {
         let row = grid.visible_row(y);
-        assert_eq!(row.cells.len(), cols);
-        for x in 0..cols {
+        assert!(row.cells.len() <= cols);
+        for x in 0..row.cells.len() {
             let flags = row.cells[x].flags;
             assert!(
                 !(flags.contains(Flags::WIDE) && flags.contains(Flags::WIDE_SPACER)),
@@ -114,7 +114,7 @@ fn assert_wide_invariants(term: &Terminal) {
             );
             if flags.contains(Flags::WIDE) {
                 assert!(
-                    x + 1 < cols && row.cells[x + 1].flags.contains(Flags::WIDE_SPACER),
+                    x + 1 < row.cells.len() && row.cells[x + 1].flags.contains(Flags::WIDE_SPACER),
                     "orphaned WIDE at ({y},{x}) in row {:?}",
                     row.cells.iter().map(|c| (c.ch, c.flags)).collect::<Vec<_>>()
                 );
@@ -141,10 +141,17 @@ fn assert_snapshot_matches_grid(term: &Terminal, snap: &Snapshot) {
     for y in 0..grid.rows() {
         let expected = grid.visible_row(y);
         let actual = &snap.rows[y];
+        assert_eq!(actual.cells.len(), grid.cols());
         assert_eq!(
-            actual.cells, expected.cells,
+            &actual.cells[..expected.cells.len()],
+            &expected.cells[..],
             "snapshot mismatch on row {y} (shift={}, rshift={:?})",
-            snap.shift, snap.region_shift
+            snap.shift,
+            snap.region_shift
+        );
+        assert!(
+            actual.cells[expected.cells.len()..].iter().all(|c| *c == tron_core::Cell::BLANK),
+            "non-blank padding on row {y}"
         );
         assert_eq!(actual.line_size, expected.line_size, "line_size mismatch on row {y}");
     }

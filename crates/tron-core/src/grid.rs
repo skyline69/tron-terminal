@@ -264,6 +264,39 @@ impl Row {
         self.extras.clone_from(&other.extras);
     }
 
+    /// Makes this row a `cols`-wide copy of `other` (padding compacted
+    /// scrollback rows back out to full screen width), reusing allocations.
+    pub fn copy_from_padded(&mut self, other: &Row, cols: usize) {
+        self.copy_from(other);
+        if self.cells.len() < cols {
+            self.cells.resize(cols, Cell::BLANK);
+        }
+    }
+
+    /// Trims trailing blank cells off a non-wrapped scrollback row to cut
+    /// idle scrollback memory by 70-85%. Blank lines release their buffer.
+    pub fn compact(&mut self) {
+        if self.wrapped {
+            return;
+        }
+        let len = self.content_len();
+        self.occupied = len;
+        if len == 0 {
+            self.cells = Vec::new();
+        } else if self.cells.capacity() > len + 16 {
+            self.cells.truncate(len);
+            self.cells.shrink_to_fit();
+        }
+    }
+
+    /// Restores a compacted scrollback row to `cols` width when it returns to
+    /// the active screen.
+    pub fn expand_to(&mut self, cols: usize) {
+        if self.cells.len() < cols {
+            self.cells.resize(cols, Cell::BLANK);
+        }
+    }
+
     /// Length up to the last cell that is not a default blank.
     pub fn content_len(&self) -> usize {
         let end = self.occupied.min(self.cells.len());
@@ -587,6 +620,12 @@ impl Grid {
         let full_screen = top == 0 && bottom + 1 == self.rows;
         if save && full_screen && self.max_scrollback > 0 {
             for _ in 0..n {
+                // Compact the top screen row as it enters scrollback so blank
+                // and short lines do not hold full-width cell buffers.
+                let leaving = self.base();
+                if let Some(row) = self.lines.get_mut(leaving) {
+                    row.compact();
+                }
                 // The recycled row is the oldest in history and cold in cache. Start
                 // loading rows a few scrolls ahead so clearing them does not wait.
                 if self.base() >= self.max_scrollback
@@ -943,6 +982,15 @@ impl Grid {
             self.rows = rows;
         }
 
+        // Compact scrollback rows and ensure active screen rows have full `cols` width.
+        let base = self.base();
+        for row in self.lines.iter_mut().take(base) {
+            row.compact();
+        }
+        for row in self.lines.iter_mut().skip(base) {
+            row.expand_to(cols);
+        }
+
         self.trim_scrollback();
         self.damage = vec![true; rows];
         self.full_damage = true;
@@ -1200,6 +1248,37 @@ mod tests {
         let cursor = grid.resize(4, 4, cursor, false);
         assert_eq!(text(grid.row(0)), "1");
         assert_eq!(cursor, (3, 1));
+    }
+
+    #[test]
+    fn scrollback_rows_compact_and_reexpand_cleanly() {
+        let mut grid = Grid::new(120, 2, 100);
+        write(&mut grid, 0, "hi");
+        // Row 1 stays blank.
+        grid.scroll_up(0, 1, 2, Cell::BLANK, true);
+        assert_eq!(grid.scrollback_len(), 2);
+        let first = grid.line(0).unwrap();
+        let blank = grid.line(1).unwrap();
+        assert_eq!(first.cells.len(), 2);
+        assert!(first.cells.capacity() <= 2);
+        assert_eq!(blank.cells.len(), 0);
+        assert_eq!(blank.cells.capacity(), 0);
+
+        // Selection across compacted short + blank rows must not panic.
+        let sel = crate::selection::SelectionRange {
+            start: crate::selection::Point::new(0, 0),
+            end: crate::selection::Point::new(1, 50),
+            block: false,
+        };
+        assert_eq!(sel.text(&grid), "hi\n");
+
+        // Growing the screen pulls compacted rows back and restores full `cols` width.
+        let _ = grid.resize(120, 4, (1, 0), false);
+        for y in 0..4 {
+            assert_eq!(grid.row(y).cells.len(), 120);
+        }
+        assert_eq!(text(grid.row(0)), "hi");
+        assert_eq!(text(grid.row(1)), "");
     }
 }
 

@@ -1691,6 +1691,7 @@ impl App {
             }
             WindowEvent::Occluded(occluded) => {
                 session.occluded = occluded;
+                session.renderer.set_occluded(occluded);
                 if occluded {
                     session.set_display_link(DisplayLinkMode::Paused);
                 } else {

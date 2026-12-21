@@ -625,23 +625,24 @@ impl Terminal {
                 snapshot.rows[top..=bottom].rotate_right(n);
             }
         }
+        let cols = grid.cols();
         snapshot.damaged.resize(rows, false);
         for y in 0..rows {
             let damaged = full || grid.is_damaged(y);
             snapshot.damaged[y] = damaged;
             if damaged {
-                snapshot.rows[y].copy_from(grid.visible_row(y));
+                snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
             }
         }
         match grid.overscan_row().filter(|_| snapshot.want_overscan) {
             Some(row) => {
                 let mut overscan = snapshot.overscan.take().unwrap_or_else(|| crate::grid::Row::new(0));
-                overscan.copy_from(row);
+                overscan.copy_from_padded(row, cols);
                 snapshot.overscan = Some(overscan);
             }
             None => snapshot.overscan = None,
         }
-        snapshot.cols = grid.cols();
+        snapshot.cols = cols;
         snapshot.top_line = grid.viewport_line(0);
         snapshot.display_offset = grid.display_offset();
         snapshot.cursor = Some(self.cursor());

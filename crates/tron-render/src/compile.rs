@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 
 use crate::post::{BLIT, BLUR_SOURCE, DOWNSAMPLE, Layouts, PRELUDE, PostShader};
 
-/// Compiled pipelines kept before the cache is cleared. tron ships about 50 shaders.
-const MAX_CACHED: usize = 128;
+/// Compiled pipelines kept before the cache is cleared.
+const MAX_CACHED: usize = 16;
 /// Cache key of the pipeline that copies the history texture to the output.
 const BLIT_KEY: &str = "\0blit";
 /// Cache key of the pipeline that fills the mip levels `terminal_blur` reads.
@@ -99,29 +99,54 @@ enum Request {
 
 type Notify = Box<dyn Fn() + Send>;
 
-pub struct Compiler {
+struct Running {
     sender: Sender<Request>,
+    thread: Option<JoinHandle<()>>,
+}
+
+pub struct Compiler {
+    device: wgpu::Device,
+    layouts: Layouts,
+    running: Mutex<Option<Running>>,
     results: Arc<Mutex<Vec<Compiled>>>,
     notify: Arc<Mutex<Option<Notify>>>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Compiler {
     pub fn new(device: wgpu::Device, layouts: Layouts) -> Self {
-        let (sender, receiver) = channel();
-        let results = Arc::new(Mutex::new(Vec::new()));
-        let notify = Arc::new(Mutex::new(None));
-        let worker =
-            Worker { device, layouts, pipelines: HashMap::new(), results: results.clone(), notify: notify.clone() };
-        let thread = std::thread::Builder::new()
-            .name("shader-compiler".into())
-            .spawn(move || {
-                crate::set_thread_qos(crate::QOS_UTILITY);
-                worker.run(receiver);
-            })
-            .map_err(|error| log::error!("cannot start the shader compiler, shaders are disabled: {error}"))
-            .ok();
-        Self { sender, results, notify, thread }
+        // Worker thread is spawned lazily on the first shader compile/warm
+        // request so windows without shaders keep zero compiler thread overhead.
+        Self {
+            device,
+            layouts,
+            running: Mutex::new(None),
+            results: Arc::new(Mutex::new(Vec::new())),
+            notify: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn send(&self, request: Request) {
+        let mut guard = lock(&self.running);
+        let running = guard.get_or_insert_with(|| {
+            let (sender, receiver) = channel();
+            let worker = Worker {
+                device: self.device.clone(),
+                layouts: self.layouts.clone(),
+                pipelines: HashMap::new(),
+                results: self.results.clone(),
+                notify: self.notify.clone(),
+            };
+            let thread = std::thread::Builder::new()
+                .name("shader-compiler".into())
+                .spawn(move || {
+                    crate::set_thread_qos(crate::QOS_UTILITY);
+                    worker.run(receiver);
+                })
+                .map_err(|error| log::error!("cannot start the shader compiler, shaders are disabled: {error}"))
+                .ok();
+            Running { sender, thread }
+        });
+        let _ = running.sender.send(request);
     }
 
     /// Called from the compiler thread whenever a chain is ready to be taken.
@@ -131,12 +156,14 @@ impl Compiler {
 
     /// Compiles a chain. Only the newest request of each chain is compiled.
     pub fn compile(&self, chain: usize, generation: u64, shaders: Vec<PostShader>) {
-        let _ = self.sender.send(Request::Chain { chain, generation, shaders });
+        self.send(Request::Chain { chain, generation, shaders });
     }
 
     /// Compiles shaders ahead of use, whenever no chain is waiting.
     pub fn warm(&self, shaders: Vec<PostShader>) {
-        let _ = self.sender.send(Request::Warm(shaders));
+        if !shaders.is_empty() {
+            self.send(Request::Warm(shaders));
+        }
     }
 
     pub fn take_results(&self) -> Vec<Compiled> {
@@ -149,10 +176,12 @@ impl Drop for Compiler {
     /// running when `main` returns destroys the Vulkan device while the driver's
     /// exit handlers run, which crashes the NVIDIA driver.
     fn drop(&mut self) {
-        // Disconnect the channel so the worker returns after its current compile.
-        self.sender = channel().0;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(mut running) = lock(&self.running).take() {
+            // Disconnect the channel so the worker returns after its current compile.
+            running.sender = channel().0;
+            if let Some(thread) = running.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
