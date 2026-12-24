@@ -14,6 +14,7 @@ html {
   font-size: 100%;
   line-height: 1.6;
   scroll-behavior: smooth;
+  overflow-x: clip;
   -webkit-text-size-adjust: 100%;
 }
 
@@ -31,6 +32,10 @@ body {
   font-size: var(--text-body);
   overflow-x: clip;
   accent-color: var(--cyan);
+}
+
+main {
+  overflow-x: clip;
 }
 
 ::selection {
@@ -312,11 +317,12 @@ p {
   position: relative;
   min-block-size: max(40rem, min(100svh, 58rem));
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-items: end;
   padding-block-start: 6rem;
   padding-block-end: clamp(3rem, 7vh, 5rem);
   background-color: var(--bg-void);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .hero-canvas {
@@ -431,6 +437,7 @@ p {
 /* Accessible Tabs with Cross-Browser Composited Sliding Underline */
 .tabs {
   margin-block-start: 1.75rem;
+  min-inline-size: 0;
 }
 
 .tabs-flush {
@@ -443,8 +450,8 @@ p {
   align-items: center;
   gap: 0.25rem;
   overflow-x: auto;
-  padding: 4px 4px 0;
-  margin-inline: -4px;
+  max-inline-size: 100%;
+  padding: 4px 2px 0;
   border-block-end: 1px solid var(--hairline);
   scrollbar-width: none;
   user-select: none;
@@ -514,6 +521,8 @@ p {
 
 .tab-panels {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
 }
 
 /* Panel element stays unstyled so hidden="until-found" renders zero empty strip.
@@ -522,6 +531,8 @@ p {
   grid-area: 1 / 1;
   position: relative;
   z-index: 1;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .tab-panel[hidden] {
@@ -531,6 +542,7 @@ p {
 
 .tab-panel-body {
   padding-block-start: 1.25rem;
+  min-inline-size: 0;
 }
 
 .command-frame {
@@ -887,6 +899,8 @@ p {
 }
 
 .code-block-wrap {
+  min-inline-size: 0;
+  max-inline-size: 100%;
   background-color: var(--bg-code);
   border: 1.5px solid var(--border-control);
   border-radius: var(--radius-frame);
@@ -896,22 +910,30 @@ p {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.75rem;
   padding: 0.55rem 0.9rem;
   border-block-end: 1px solid var(--hairline);
   background-color: var(--bg-elevated);
 }
 
 .code-filename {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   color: var(--ink-muted);
 }
 
+.code-block-bar .btn-control {
+  flex-shrink: 0;
+}
+
 .code-pre {
   margin: 0;
   padding: 1.15rem 1.25rem;
+  max-inline-size: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   font-size: var(--text-sm);
   line-height: 1.65;
   color: var(--ink);
@@ -953,6 +975,12 @@ p {
   grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
   gap: clamp(2.5rem, 5vw, 4.5rem);
   align-items: start;
+}
+
+.arch-table-wrap {
+  overflow-x: auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .crate-name {
@@ -1117,6 +1145,10 @@ p {
   .data-table td {
     padding: 0.85rem 0.65rem 0.85rem 0;
     font-size: var(--text-sm);
+  }
+
+  .code-filename {
+    font-size: 0.8125rem;
   }
 }
 
