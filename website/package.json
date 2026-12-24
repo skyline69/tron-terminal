@@ -1,0 +1,23 @@
+{
+  "name": "tron-website",
+  "type": "module",
+  "version": "0.5.4",
+  "private": true,
+  "packageManager": "pnpm@12.30.1",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check && tsc --noEmit",
+    "lint": "oxlint --deny-warnings src astro.config.mjs",
+    "verify": "pnpm run lint && pnpm run check && pnpm run build"
+  },
+  "dependencies": {
+    "astro": "^7.5.3"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "oxlint": "^1.99.0",
+    "typescript": "^6.0.3"
+  }
+}

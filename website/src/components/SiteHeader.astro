@@ -1,0 +1,30 @@
+---
+import { SITE } from "../data/content";
+---
+
+<header class="site-header" data-site-header>
+  <div class="container header-inner">
+    <a href="#top" class="brand-link">
+      <img src="/tron-icon.svg" alt="" width="28" height="28" fetchpriority="high" draggable="false" />
+      <span>{SITE.name}</span>
+    </a>
+
+    <nav aria-label="Primary">
+      <ul class="nav-list">
+        <li><a class="nav-link" href="#install">Install</a></li>
+        <li><a class="nav-link" href="#benchmarks">Benchmarks</a></li>
+        <li class="nav-hide-mobile"><a class="nav-link" href="#shaders">Shaders</a></li>
+        <li class="nav-hide-mobile"><a class="nav-link" href="#architecture">Architecture</a></li>
+        <li>
+          <a
+            class="nav-link nav-link-external"
+            href={SITE.repoUrl}
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </li>
+      </ul>
+    </nav>
+  </div>
+</header>

@@ -1,0 +1,78 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import SiteHeader from "../components/SiteHeader.astro";
+import HeroStage from "../components/HeroStage.astro";
+import InstallStage from "../components/InstallStage.astro";
+import BenchmarkSection from "../components/BenchmarkSection.astro";
+import CapabilitiesLedger from "../components/CapabilitiesLedger.astro";
+import ShaderShowcase from "../components/ShaderShowcase.astro";
+import ArchitectureSection from "../components/ArchitectureSection.astro";
+import SiteFooter from "../components/SiteFooter.astro";
+---
+
+<BaseLayout>
+  <SiteHeader />
+
+  <main>
+    <HeroStage />
+    <InstallStage />
+    <BenchmarkSection />
+    <CapabilitiesLedger />
+    <ShaderShowcase />
+    <ArchitectureSection />
+  </main>
+
+  <SiteFooter />
+</BaseLayout>
+
+<script>
+  import { mountDitherField } from "../lib/dither-field";
+  import { mountShaderPreview, type ShaderMode } from "../lib/shader-preview";
+  import {
+    initCopyButtons,
+    initHeaderScrollState,
+    initSlidingRadioGroups,
+    initTabs,
+  } from "../lib/ui-controls";
+
+  initHeaderScrollState();
+  initTabs();
+  initSlidingRadioGroups();
+  initCopyButtons();
+
+  const heroCanvas = document.getElementById("hero-dither-canvas");
+  const heroCopy = document.querySelector<HTMLElement>(".hero-copy");
+
+  if (heroCanvas instanceof HTMLCanvasElement) {
+    mountDitherField(heroCanvas, heroCopy);
+  }
+
+  const previewCanvas = document.getElementById("shader-preview-canvas");
+  const activeShaderLabel = document.getElementById("shader-active-label");
+  const shaderRadios = document.querySelectorAll<HTMLInputElement>('input[name="shader-pass"]');
+
+  if (previewCanvas instanceof HTMLCanvasElement) {
+    const preview = mountShaderPreview(previewCanvas, "dither");
+    const shaderLabels: Record<ShaderMode, string> = {
+      dither: "dither.wgsl",
+      crt: "crt.wgsl",
+      bloom: "bloom.wgsl",
+      raw: "shader off",
+    };
+
+    for (const radio of shaderRadios) {
+      radio.addEventListener("change", () => {
+        if (!radio.checked) {
+          return;
+        }
+        const value = radio.value;
+        if (value === "dither" || value === "crt" || value === "bloom" || value === "raw") {
+          preview.setMode(value);
+          if (activeShaderLabel) {
+            activeShaderLabel.textContent = shaderLabels[value];
+          }
+        }
+      });
+    }
+  }
+</script>

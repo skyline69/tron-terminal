@@ -1,0 +1,21 @@
+{
+  "name": "tron",
+  "short_name": "tron",
+  "description": "GPU-accelerated terminal emulator written in Rust for Linux and macOS.",
+  "start_url": "/",
+  "display": "browser",
+  "background_color": "#0d0221",
+  "theme_color": "#4fd6ff",
+  "icons": [
+    {
+      "src": "/tron-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/tron-icon.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    }
+  ]
+}

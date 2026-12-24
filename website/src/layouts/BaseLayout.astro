@@ -1,0 +1,109 @@
+---
+import "../styles/global.css";
+import { SITE } from "../data/content";
+import {
+  buildDiscordComponentEmbedJson,
+  buildStructuredDataJson,
+  resolveAbsoluteUrl,
+} from "../lib/seo";
+
+interface Props {
+  title?: string;
+  description?: string;
+  pathname?: string;
+}
+
+const {
+  title = SITE.title,
+  description = SITE.description,
+  pathname = Astro.url.pathname,
+} = Astro.props;
+
+const canonicalUrl = resolveAbsoluteUrl(Astro.site, pathname);
+const ogImageUrl = resolveAbsoluteUrl(Astro.site, SITE.ogImagePath);
+const oembedUrl = resolveAbsoluteUrl(Astro.site, "/oembed.json");
+const discordEmbedJson = buildDiscordComponentEmbedJson(Astro.site);
+const structuredDataJson = buildStructuredDataJson(Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+    <meta name="author" content={SITE.author} />
+    <meta name="application-name" content={SITE.name} />
+    <meta name="theme-color" content={SITE.accentColorHex} />
+    <link rel="canonical" href={canonicalUrl} />
+
+    <!-- Open Graph (primary metadata for Discord, Slack, LinkedIn, Bluesky) -->
+    <meta property="og:site_name" content={SITE.name} />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content={String(SITE.ogImageWidth)} />
+    <meta property="og:image:height" content={String(SITE.ogImageHeight)} />
+    <meta property="og:image:alt" content={SITE.ogImageAlt} />
+
+    <!-- Twitter / X Cards (also controls Discord large-image fallback layout) -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImageUrl} />
+    <meta name="twitter:image:alt" content={SITE.ogImageAlt} />
+
+    <!-- oEmbed JSON discovery for Discord author & clickable provider -->
+    <link rel="alternate" type="application/json+oembed" href={oembedUrl} title={title} />
+
+    <!-- Icons & Manifest -->
+    <link rel="icon" type="image/svg+xml" href="/tron-icon.svg" />
+    <link rel="apple-touch-icon" href="/tron-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+
+    <!-- Preload self-hosted IBM Plex primary weights -->
+    <link
+      rel="preload"
+      href="/fonts/IBMPlexSans-Bold.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/IBMPlexSans-Regular.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/IBMPlexMono-Medium.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+
+    <!-- Discord Component Embed (https://docs.discord.com/developers/link-previews/component-embeds) -->
+    <script
+      id="discord:component-embed"
+      type="application/json"
+      is:inline
+      set:html={discordEmbedJson}
+    />
+
+    <!-- Schema.org JSON-LD structured data -->
+    <script type="application/ld+json" is:inline set:html={structuredDataJson} />
+  </head>
+  <body>
+    <a href="#main-heading" class="skip-link visually-hidden">Skip to main content</a>
+    <slot />
+    <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

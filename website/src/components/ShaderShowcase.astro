@@ -1,0 +1,90 @@
+---
+import { CODE_TABS, SITE, type CodeLine } from "../data/content";
+
+function plainCode(lines: readonly CodeLine[]): string {
+  return lines.map((line) => line.map((token) => token.text).join("")).join("\n");
+}
+---
+
+<section id="shaders" class="band">
+  <div class="container shader-grid">
+    <div>
+      <h2>Write a shader in 5 lines</h2>
+      <p class="section-intro">
+        Post-processing runs in wgpu after cells draw, chained in the order listed under{" "}
+        <code>[shader] files</code>. A single WGSL function gets the rendered frame, the previous
+        frame for trails, and a downsampled blur helper for bloom.
+      </p>
+
+      <div class="shader-notes">
+        <p>
+          Shaders that read <code>tron.time</code> or <code>tron.frame</code> redraw continuously
+          and can pause automatically after idle seconds with <code>pause_after</code>.
+        </p>
+        <p>
+          Cursor shaders read <code>tron.cursor</code> and <code>tron.previous_cursor</code>, redraw
+          while the cursor moves, and go quiet as soon as the motion settles so laptop fans stay
+          off. Compiled pipelines cache in <code>~/.cache/tron</code>.
+        </p>
+        <p>
+          Read the full uniform reference in the{" "}
+          <a href={SITE.shadersUrl}>shader documentation</a> or configure hot reload in{" "}
+          <a href={SITE.configUrl}>config.toml</a>.
+        </p>
+      </div>
+    </div>
+
+    <div class="tabs tabs-flush" data-tabs>
+      <div class="tablist" role="tablist" aria-label="Shader and configuration files">
+        {
+          CODE_TABS.map((tab, index) => (
+            <button
+              type="button"
+              role="tab"
+              class="tab-button"
+              id={`code-tab-${tab.id}`}
+              aria-selected={index === 0 ? "true" : "false"}
+              tabindex={index === 0 ? 0 : -1}
+            >
+              {tab.label}
+            </button>
+          ))
+        }
+      </div>
+
+      <div class="tab-panels">
+        {
+          CODE_TABS.map((tab, index) => (
+            <div
+              role="tabpanel"
+              class="tab-panel"
+              aria-labelledby={`code-tab-${tab.id}`}
+              hidden={index === 0 ? undefined : "until-found"}
+            >
+              <div class="tab-panel-body">
+                <div class="code-block-wrap">
+                  <div class="code-block-bar">
+                    <span class="code-filename">{tab.filename}</span>
+                    <button
+                      type="button"
+                      class="btn-control"
+                      data-copy-target={`code-raw-${tab.id}`}
+                    >
+                      <span data-copy-label>Copy</span><span class="visually-hidden"> {tab.label} snippet</span>
+                    </button>
+                  </div>
+                  <pre
+                    role="region"
+                    aria-label={tab.caption}
+                    tabindex="0"
+                    class="code-pre"
+                  ><code id={`code-raw-${tab.id}`} data-plain={plainCode(tab.lines)}>{tab.lines.map((line) => (<span class="code-line">{line.map((tok) => (tok.kind === "plain" ? tok.text : <span class={`tok-${tok.kind}`}>{tok.text}</span>))}</span>))}</code></pre>
+                </div>
+              </div>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>

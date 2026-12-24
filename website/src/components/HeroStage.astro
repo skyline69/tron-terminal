@@ -1,0 +1,19 @@
+---
+import { HERO } from "../data/content";
+---
+
+<section id="top" class="hero-stage">
+  <canvas id="hero-dither-canvas" class="hero-canvas" aria-hidden="true"></canvas>
+
+  <div class="container hero-foreground">
+    <div class="hero-copy">
+      <h1 id="main-heading" class="hero-title" tabindex="-1">
+        {HERO.headline}
+      </h1>
+      <p class="hero-subline">{HERO.subline}</p>
+      <div class="hero-actions">
+        <a href={HERO.ctaHref} class="btn-primary">{HERO.ctaLabel}</a>
+      </div>
+    </div>
+  </div>
+</section>

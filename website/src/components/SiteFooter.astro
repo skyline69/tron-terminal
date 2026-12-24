@@ -1,0 +1,29 @@
+---
+import { SITE } from "../data/content";
+---
+
+<div class="dither-horizon" aria-hidden="true"></div>
+
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-meta">
+      <span class="footer-brand">
+        <img src="/tron-icon.svg" alt="" width="24" height="24" loading="lazy" draggable="false" />
+        <span>{SITE.name} {SITE.version}</span>
+      </span>
+      <p class="footer-note">
+        Linux (Wayland and X11) and macOS (Metal). Dual-licensed under MIT or Apache-2.0.
+      </p>
+    </div>
+
+    <nav aria-label="Resources">
+      <ul class="footer-links">
+        <li><a href={SITE.repoUrl}>GitHub</a></li>
+        <li><a href={SITE.releasesUrl}>Releases</a></li>
+        <li><a href={SITE.wikiUrl}>Documentation</a></li>
+        <li><a href={SITE.shadersUrl}>Shaders</a></li>
+        <li><a href={SITE.troubleshootingUrl}>Troubleshooting</a></li>
+      </ul>
+    </nav>
+  </div>
+</footer>

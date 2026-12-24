@@ -1,0 +1,89 @@
+---
+import { BENCHMARKS } from "../data/content";
+
+const maxMsForRow = (tron: number, alacritty: number, ghostty: number): number =>
+  Math.max(tron, alacritty, ghostty);
+
+const pct = (value: number, max: number): string => `${Math.max(4, Math.round((value / max) * 100))}%`;
+---
+
+<section id="benchmarks" class="band">
+  <div class="container">
+    <h2>Numbers from a real box</h2>
+    <p class="section-intro">
+      People argue about terminal speed without running the same command twice. These medians come
+      from 9 runs of <code>cargo xtask bench e2e --cpus 0-7</code> on Fedora (Wayland, Ryzen 7
+      3700X, RTX 2070 SUPER) at 100x30 with default settings. Lower is better.
+    </p>
+
+    <div class="bench-wrap">
+      <table class="data-table">
+        <caption>Median wall-clock time in milliseconds across 4 workloads, lower is better.</caption>
+        <thead>
+          <tr>
+            <th scope="col">Workload</th>
+            <th scope="col">tron</th>
+            <th scope="col">Alacritty 0.17</th>
+            <th scope="col">Ghostty 1.4</th>
+            <th scope="col" class="bench-col-bars">Relative time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            BENCHMARKS.map((row) => {
+              const rowMax = maxMsForRow(row.tronMs, row.alacrittyMs, row.ghosttyMs);
+              return (
+                <tr>
+                  <th scope="row">
+                    {row.workload}
+                    <span class="bench-note">{row.note}</span>
+                  </th>
+                  <td class="bench-num bench-tron-value">{row.tronMs} ms</td>
+                  <td class="bench-num">{row.alacrittyMs} ms</td>
+                  <td class="bench-num">{row.ghosttyMs} ms</td>
+                  <td class="bench-col-bars">
+                    <div class="bench-bars" aria-hidden="true">
+                      <div class="bench-bar-row">
+                        <span class="bench-bar-label">tron</span>
+                        <span class="bench-track">
+                          <span
+                            class="bench-fill bench-fill-tron"
+                            style={`width: ${pct(row.tronMs, rowMax)}`}
+                          />
+                        </span>
+                      </div>
+                      <div class="bench-bar-row">
+                        <span class="bench-bar-label">Alacritty</span>
+                        <span class="bench-track">
+                          <span
+                            class="bench-fill bench-fill-alacritty"
+                            style={`width: ${pct(row.alacrittyMs, rowMax)}`}
+                          />
+                        </span>
+                      </div>
+                      <div class="bench-bar-row">
+                        <span class="bench-bar-label">Ghostty</span>
+                        <span class="bench-track">
+                          <span
+                            class="bench-fill bench-fill-ghostty"
+                            style={`width: ${pct(row.ghosttyMs, rowMax)}`}
+                          />
+                        </span>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <p class="bench-footer">
+      Headless parsing reaches about 500 MiB/s on plain ASCII, 270 MiB/s on true color SGR, and
+      200 MiB/s on Unicode on the same machine. Pin physical cores with{" "}
+      <code>cargo xtask bench e2e --cpus 0-7</code> to compare builds cleanly.
+    </p>
+  </div>
+</section>

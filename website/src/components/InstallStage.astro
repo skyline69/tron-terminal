@@ -1,0 +1,177 @@
+---
+import { INSTALL_METHODS, SITE } from "../data/content";
+---
+
+<section id="install" class="band band-surface">
+  <div class="container install-grid">
+    <div>
+      <h2>Install on Linux or macOS</h2>
+      <p class="section-intro">
+        The install script pulls a SHA-256 verified binary when a release matches your system, or
+        offers to build from source with Rust 1.99.
+      </p>
+
+      <div class="tabs" data-tabs>
+        <div class="tablist" role="tablist" aria-label="Installation methods">
+          {
+            INSTALL_METHODS.map((method, index) => (
+              <button
+                type="button"
+                role="tab"
+                class="tab-button"
+                id={`install-tab-${method.id}`}
+                aria-selected={index === 0 ? "true" : "false"}
+                tabindex={index === 0 ? 0 : -1}
+              >
+                {method.label}
+              </button>
+            ))
+          }
+        </div>
+
+        <div class="tab-panels">
+          {
+            INSTALL_METHODS.map((method, index) => (
+              <div
+                role="tabpanel"
+                class="tab-panel"
+                aria-labelledby={`install-tab-${method.id}`}
+                hidden={index === 0 ? undefined : "until-found"}
+              >
+                <div class="tab-panel-body">
+                  <div class="command-frame">
+                    <pre
+                      role="region"
+                      aria-label={method.caption}
+                      tabindex="0"
+                      class="command-pre"
+                    ><code id={`install-cmd-${method.id}`}>{method.command}</code></pre>
+                    <button
+                      type="button"
+                      class="btn-control"
+                      data-copy-target={`install-cmd-${method.id}`}
+                    >
+                      <span data-copy-label>Copy</span><span class="visually-hidden"> {method.label} command</span>
+                    </button>
+                  </div>
+                  <p class="install-detail">{method.detail}</p>
+                </div>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+
+      <p class="install-footnote">
+        Prebuilt packages on <a href={SITE.releasesUrl}>GitHub Releases</a> also include macOS DMG,
+        Linux AppImage, Flatpak, and tar.zst archives. Linux binaries require glibc 2.34 or newer.
+      </p>
+    </div>
+
+    <div class="preview-stage" data-tabs>
+      <div class="tablist" role="tablist" aria-label="Terminal preview modes">
+        <button
+          type="button"
+          role="tab"
+          class="tab-button"
+          id="stage-tab-live"
+          aria-selected="true"
+          tabindex="0"
+        >
+          Live shader preview
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-button"
+          id="stage-tab-capture"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Startup capture
+        </button>
+      </div>
+
+      <div class="tab-panels">
+        <div role="tabpanel" class="tab-panel" aria-labelledby="stage-tab-live">
+          <div class="tab-panel-body">
+            <div class="preview-stage">
+              <div class="preview-header">
+                <fieldset class="shader-radio-group" data-sliding-radios>
+                  <legend class="visually-hidden">Post-processing shader pass</legend>
+                  <span class="shader-chip">
+                    <input
+                      type="radio"
+                      name="shader-pass"
+                      id="shader-dither"
+                      value="dither"
+                      checked
+                    />
+                    <label for="shader-dither">dither.wgsl</label>
+                  </span>
+                  <span class="shader-chip">
+                    <input type="radio" name="shader-pass" id="shader-crt" value="crt" />
+                    <label for="shader-crt">crt.wgsl</label>
+                  </span>
+                  <span class="shader-chip">
+                    <input type="radio" name="shader-pass" id="shader-bloom" value="bloom" />
+                    <label for="shader-bloom">bloom.wgsl</label>
+                  </span>
+                  <span class="shader-chip">
+                    <input type="radio" name="shader-pass" id="shader-raw" value="raw" />
+                    <label for="shader-raw">off</label>
+                  </span>
+                </fieldset>
+              </div>
+
+              <figure class="terminal-frame">
+                <div class="terminal-chrome">
+                  <span class="terminal-chrome-title">tron</span>
+                  <span id="shader-active-label">dither.wgsl</span>
+                </div>
+                <canvas
+                  id="shader-preview-canvas"
+                  class="terminal-canvas"
+                  role="img"
+                  aria-label="Simulated tron terminal running benchmark output and an inline sun graphic processed through the selected post-processing shader"
+                ></canvas>
+              </figure>
+
+              <p class="stage-caption">
+                Switch between 4 passes ported from tron's built-in WGSL shaders, including the 4x4
+                Bayer ordered dither matrix from <code>examples/shaders/dither.wgsl</code>.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div
+          role="tabpanel"
+          class="tab-panel"
+          aria-labelledby="stage-tab-capture"
+          hidden="until-found"
+        >
+          <div class="tab-panel-body">
+            <div class="preview-stage">
+              <figure class="terminal-frame">
+                <img
+                  src="/tron-splash.png"
+                  alt="Screenshot of the tron terminal startup screen displaying the block TRON logo in cyan above a perspective horizon grid on a dark starry background"
+                  width="1022"
+                  height="675"
+                  loading="lazy"
+                  draggable="false"
+                  class="capture-image"
+                />
+              </figure>
+              <p class="stage-caption">
+                Real capture of tron running its startup screen (<code>tron --startup</code>) with{" "}
+                <code>tachyonfx</code> text effects and its built-in horizon grid shader.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

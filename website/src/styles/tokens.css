@@ -1,0 +1,53 @@
+:root {
+  color-scheme: dark;
+
+  /* Core palette extracted directly from dist/dev.tron.Terminal.svg */
+  --bg-void: #0d0221;
+  --bg-surface: #14092a;
+  --bg-elevated: #1c0f38;
+  --bg-code: #090118;
+
+  --violet-sky: #3a0c5c;
+  --chrome-indigo: #1b1f6f;
+  --chrome-violet: #6a4fd8;
+
+  /* Solid accents from the icon, verified >= 6:1 on #0d0221 */
+  --cyan: #4fd6ff;
+  --ice: #8fe6ff;
+  --magenta: #ff3d8b;
+  --pink: #ff4fd8;
+  --pink-text: #ff79c6;
+  --blush: #ffb3f0;
+  --gold: #ffe45c;
+
+  /* High-contrast typography tokens (AAA on void & surface) */
+  --ink: #f4f1fa;
+  --ink-muted: #c7bedb;
+
+  /* Structural dividers vs interactive control boundaries (>= 3:1 WCAG 1.4.11) */
+  --hairline: #2d1b4e;
+  --border-control: #8464b8;
+  --border-control-strong: #a78bfa;
+
+  /* Typography: single matched IBM Plex superfamily, 3 strict body sizes below hero */
+  --font-sans: "IBM Plex Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Strict 3-step body scale (hero H1 and brand wordmark exempt) */
+  --text-heading: clamp(1.75rem, 3vw, 2.35rem);
+  --text-body: 1.0625rem;
+  --text-sm: 0.875rem;
+
+  /* Layout metrics */
+  --container-max: 74rem;
+  --gutter: clamp(1.25rem, 4vw, 3rem);
+  --section-gap: clamp(4.5rem, 9vw, 7.5rem);
+
+  /* Crisp geometric radii: differentiated by role, zero uniform pill slop */
+  --radius-control: 4px;
+  --radius-frame: 2px;
+
+  /* Transitions */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 160ms;
+}

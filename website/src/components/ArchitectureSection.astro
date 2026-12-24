@@ -1,0 +1,56 @@
+---
+import { CRATES, VERIFICATION_LAYERS } from "../data/content";
+---
+
+<section id="architecture" class="band band-surface">
+  <div class="container">
+    <h2>8 crates, checked with formal proofs</h2>
+    <p class="section-intro">
+      Terminal state lives inside <code>tron-core</code> with zero GPU or window dependencies. That
+      separation makes differential tests, fuzzers, and machine-checked proofs fast to run.
+    </p>
+
+    <div class="arch-grid">
+      <div>
+        <table class="data-table">
+          <caption>Workspace crates inside the tron-terminal Rust repository.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Crate</th>
+              <th scope="col">Responsibility</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              CRATES.map((crate) => (
+                <tr>
+                  <th scope="row" class="crate-name">
+                    <code>{crate.name}</code>
+                  </th>
+                  <td>{crate.role}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div>
+        <h3>Formal safety and verification</h3>
+        <ul class="verify-list" role="list">
+          {
+            VERIFICATION_LAYERS.map((layer) => (
+              <li class="verify-item">
+                <div class="verify-head">
+                  <span class="verify-tool">{layer.tool}</span>
+                  <span class="verify-target">{layer.target}</span>
+                </div>
+                <p class="verify-scope">{layer.scope}</p>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>

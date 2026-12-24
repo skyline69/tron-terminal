@@ -1,0 +1,27 @@
+---
+import { CAPABILITIES } from "../data/content";
+---
+
+<section id="capabilities" class="band band-surface">
+  <div class="container">
+    <h2>What ships in the binary</h2>
+    <p class="section-intro">
+      tron does not do tabs or splits. Your window manager or tmux already handles that, so tron
+      spends its budget on parsing, text shaping, and the GPU pipeline.
+    </p>
+
+    <div class="ledger">
+      {
+        CAPABILITIES.map((item) => (
+          <article class="ledger-row">
+            <h3 class="ledger-title">{item.title}</h3>
+            <div>
+              <p>{item.body}</p>
+              <p class="ledger-detail">{item.detail}</p>
+            </div>
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</section>
