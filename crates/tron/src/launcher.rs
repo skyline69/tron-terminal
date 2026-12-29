@@ -28,18 +28,34 @@ pub fn install(data_dir: &Path, wrappers: bool) -> Option<PathBuf> {
             return Some(dir);
         }
     }
-    if !write_executable(&dir.join("tron"), &tron_script()?) {
-        return None;
-    }
-    if wrappers {
-        crate::terminfo::install_wrappers(data_dir);
-    } else {
-        for name in crate::terminfo::WRAPPED {
-            let _ = std::fs::remove_file(dir.join(name));
+    if let Some(script) = tron_script() {
+        let stamp_path = dir.join(".stamp");
+        let expected_stamp = format!(
+            "{}\t{}\t{}",
+            u8::from(wrappers),
+            if wrappers { crate::terminfo::wrappers_fingerprint() } else { String::new() },
+            script.trim_end()
+        );
+        if std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(expected_stamp.as_str()) {
+            *INSTALLED.lock() = Some((data_dir.to_path_buf(), wrappers));
+            return Some(dir);
         }
+        if !write_executable(&dir.join("tron"), &script) {
+            return None;
+        }
+        if wrappers {
+            crate::terminfo::install_wrappers(data_dir);
+        } else {
+            for name in crate::terminfo::WRAPPED {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+        let _ = std::fs::write(&stamp_path, expected_stamp);
+        *INSTALLED.lock() = Some((data_dir.to_path_buf(), wrappers));
+        Some(dir)
+    } else {
+        None
     }
-    *INSTALLED.lock() = Some((data_dir.to_path_buf(), wrappers));
-    Some(dir)
 }
 
 /// A script that runs the tron this process belongs to. tron rewrites it on

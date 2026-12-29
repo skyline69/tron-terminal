@@ -1250,3 +1250,83 @@ fn rep_repeats_plain_ascii_and_combining_grapheme_without_drift() {
     let t = term(12, 2, "x\x1b[2be\u{0301}\x1b[2b".as_bytes());
     assert_eq!(line(&t, 0), "xxxe\u{0301}e\u{0301}e\u{0301}");
 }
+
+#[test]
+fn bmp_width_table_matches_char_width_for_all_65536_codepoints() {
+    for cp in 0u32..0x1_0000 {
+        let expected_1 = match char::from_u32(cp) {
+            Some(c) if !is_hangul_jamo_extend(c) && !is_indic_virama(c) => match (char_width(c, 1), char_width(c, 2)) {
+                (Some(1), Some(1)) | (Some(1), Some(2)) => 1,
+                (Some(2), Some(2)) => 2,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let expected_2 = match char::from_u32(cp) {
+            Some(c) if !is_hangul_jamo_extend(c) && !is_indic_virama(c) => match (char_width(c, 1), char_width(c, 2)) {
+                (Some(1), Some(1)) => 1,
+                (Some(2), Some(2)) | (Some(1), Some(2)) => 2,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        assert_eq!(bmp_fast_width(cp, 1), expected_1, "BMP U+{cp:04X} amb=1 mismatch");
+        assert_eq!(bmp_fast_width(cp, 2), expected_2, "BMP U+{cp:04X} amb=2 mismatch");
+    }
+}
+
+#[test]
+fn sgr_raw_fast_path_matches_general_sgr_across_sequences() {
+    let seqs: &[&[u8]] = &[
+        b"\x1b[m",
+        b"\x1b[0m",
+        b"\x1b[1;38;2;12;34;200m",
+        b"\x1b[48;2;20;99;60m",
+        b"\x1b[4:3m",
+        b"\x1b[4:0m",
+        b"\x1b[4:5;58;2;255;0;128m",
+        b"\x1b[59;24m",
+        b"\x1b[38;5;196;48;5;234;1;3;9;53m",
+        b"\x1b[38;2;300;400;500m",
+        b"\x1b[99;1;2m",
+        b"\x1b[1;m",
+        b"\x1b[38:2::10:20:30m",
+        b"\x1b[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;1m",
+    ];
+    let mut fast = Terminal::new(40, 4, 10);
+    let mut slow = Terminal::new(40, 4, 10);
+    let mut pf = Parser::new();
+    let mut ps = Parser::new();
+    for seq in seqs {
+        pf.advance(&mut fast, seq);
+        pf.advance(&mut fast, b"A");
+        // Byte-by-byte forces the general state machine + `sgr()`, bypassing `csi_sgr_raw`.
+        for &b in *seq {
+            ps.advance(&mut slow, &[b]);
+        }
+        ps.advance(&mut slow, b"A");
+        assert_eq!(fast.grid().row(0).cells, slow.grid().row(0).cells, "seq: {:?}", String::from_utf8_lossy(seq));
+        assert_eq!(fast.cursor().row, slow.cursor().row);
+        assert_eq!(fast.cursor().col, slow.cursor().col);
+        assert_eq!(fast.stats().csi, slow.stats().csi);
+        assert_eq!(fast.stats().unhandled, slow.stats().unhandled);
+    }
+}
+
+#[test]
+fn fill_ascii_simd_matches_scalar_all_lengths() {
+    let pen = Cell {
+        ch: '\0',
+        fg: Color::rgb(0x12, 0x34, 0x56),
+        bg: Color::indexed(42),
+        flags: Flags::BOLD | Flags::ITALIC,
+        extended: 7,
+    };
+    for len in 0..80 {
+        let bytes: Vec<u8> = (0..len).map(|i| 0x20 + (i % 95) as u8).collect();
+        let mut got = vec![Cell::BLANK; len];
+        fill_ascii(&mut got, &bytes, pen);
+        let expected: Vec<Cell> = bytes.iter().map(|&b| Cell { ch: char::from(b), ..pen }).collect();
+        assert_eq!(got, expected, "mismatch at len={len}");
+    }
+}

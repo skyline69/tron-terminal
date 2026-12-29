@@ -23,7 +23,7 @@ use objc2_core_text::{
     kCTFontSymbolicTrait, kCTFontTraitsAttribute, kCTFontURLAttribute, kCTFontVariationAttribute,
 };
 
-use crate::{GlyphFormat, RasterizedGlyph};
+use crate::GlyphFormat;
 
 /// Initial backing dimension (pixels) for the reused Core Graphics scratch contexts.
 const INITIAL_CONTEXT_DIM: usize = 128;
@@ -323,7 +323,7 @@ impl CgRasterizer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rasterize(
+    pub(crate) fn rasterize_into(
         &mut self,
         ct_face: &mut CoreTextFace,
         path: Option<&Path>,
@@ -337,7 +337,8 @@ impl CgRasterizer {
         skew: Option<f32>,
         embolden: bool,
         thicken: f32,
-    ) -> Option<RasterizedGlyph> {
+        out: &mut Vec<u8>,
+    ) -> Option<(GlyphFormat, u32, u32, i32, i32)> {
         let (font, is_color) = ct_face.font(path, data, index, variations, size_px, scale_x, scale_y, skew)?;
         let mut glyph = glyph_id;
         let mut bounds = CGRect::ZERO;
@@ -373,7 +374,7 @@ impl CgRasterizer {
             let mut pos = CGPoint::new(-f64::from(min_x), (cap_h - h) as f64 - f64::from(min_y));
             // SAFETY: `glyph` and `pos` each point to 1 element and `ctx` is a valid bitmap context.
             unsafe { font.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut pos), 1, ctx) };
-            extract_color_bitmap(&self.color.buffer, self.color.width, w, h, min_x, max_y)
+            extract_color_bitmap(&self.color.buffer, self.color.width, w, h, min_x, max_y, out)
         } else {
             let (ctx, cap_h) = self.mask.ensure(w, h, &self.gray_space, CGImageAlphaInfo::None.0)?;
             if stroke_width > 0.0 {
@@ -385,7 +386,7 @@ impl CgRasterizer {
             let mut pos = CGPoint::new(-f64::from(min_x), (cap_h - h) as f64 - f64::from(min_y));
             // SAFETY: `glyph` and `pos` each point to 1 element and `ctx` is a valid bitmap context.
             unsafe { font.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut pos), 1, ctx) };
-            extract_mask_bitmap(&self.mask.buffer, self.mask.width, w, h, min_x, max_y)
+            extract_mask_bitmap(&self.mask.buffer, self.mask.width, w, h, min_x, max_y, out)
         }
     }
 }
@@ -399,7 +400,8 @@ fn extract_mask_bitmap(
     h: usize,
     min_x: i32,
     max_y: i32,
-) -> Option<RasterizedGlyph> {
+    data: &mut Vec<u8>,
+) -> Option<(GlyphFormat, u32, u32, i32, i32)> {
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
     for y in 0..h {
         let row = &buf[y * stride..y * stride + w];
@@ -417,19 +419,13 @@ fn extract_mask_bitmap(
     }
     let out_w = x1 - x0;
     let out_h = y1 - y0;
-    let mut data = Vec::with_capacity(out_w * out_h);
+    data.clear();
+    data.reserve(out_w * out_h);
     for y in y0..y1 {
         let row = y * stride;
         data.extend_from_slice(&buf[row + x0..row + x1]);
     }
-    Some(RasterizedGlyph {
-        format: GlyphFormat::Mask,
-        width: out_w as u32,
-        height: out_h as u32,
-        left: min_x + x0 as i32,
-        top: max_y - y0 as i32,
-        data,
-    })
+    Some((GlyphFormat::Mask, out_w as u32, out_h as u32, min_x + x0 as i32, max_y - y0 as i32))
 }
 
 /// Crops empty margin rows/columns and un-premultiplies RGBA so color glyphs
@@ -441,7 +437,8 @@ fn extract_color_bitmap(
     h: usize,
     min_x: i32,
     max_y: i32,
-) -> Option<RasterizedGlyph> {
+    data: &mut Vec<u8>,
+) -> Option<(GlyphFormat, u32, u32, i32, i32)> {
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
     for y in 0..h {
         let row = &buf[y * stride_px * 4..(y * stride_px + w) * 4];
@@ -459,7 +456,8 @@ fn extract_color_bitmap(
     }
     let out_w = x1 - x0;
     let out_h = y1 - y0;
-    let mut data = Vec::with_capacity(out_w * out_h * 4);
+    data.clear();
+    data.reserve(out_w * out_h * 4);
     for y in y0..y1 {
         let start = (y * stride_px + x0) * 4;
         let end = (y * stride_px + x1) * 4;
@@ -475,14 +473,7 @@ fn extract_color_bitmap(
             }
         }
     }
-    Some(RasterizedGlyph {
-        format: GlyphFormat::Color,
-        width: out_w as u32,
-        height: out_h as u32,
-        left: min_x + x0 as i32,
-        top: max_y - y0 as i32,
-        data,
-    })
+    Some((GlyphFormat::Color, out_w as u32, out_h as u32, min_x + x0 as i32, max_y - y0 as i32))
 }
 
 /// Cached base `CTFont` handle so fallback lookups do not recreate it for every

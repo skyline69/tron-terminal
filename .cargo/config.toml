@@ -1,3 +1,8 @@
 [alias]
 # Project tasks, such as `cargo xtask bench`. See `xtask/src/main.rs`.
 xtask = "run --quiet --package xtask --"
+
+[target.x86_64-unknown-linux-gnu]
+# Compact RELR relative relocations (glibc 2.36+ / ld 2.38+): cuts binary size
+# and dynamic-linker startup relocation time on Linux.
+rustflags = ["-C", "link-arg=-Wl,-z,pack-relative-relocs"]

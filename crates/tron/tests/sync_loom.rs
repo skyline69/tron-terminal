@@ -149,3 +149,94 @@ fn loom_sync_handoff_never_deadlocks_or_tears() {
         assert!(!final_state.paused);
     });
 }
+
+#[derive(Default)]
+struct PipeInbox {
+    bytes: usize,
+    closed: bool,
+    parser_waiting: bool,
+    reader_waiting: bool,
+}
+
+struct PtyPipe {
+    inbox: Mutex<PipeInbox>,
+    filled: Condvar,
+    drained: Condvar,
+}
+
+impl PtyPipe {
+    fn new() -> Self {
+        Self { inbox: Mutex::new(PipeInbox::default()), filled: Condvar::new(), drained: Condvar::new() }
+    }
+}
+
+/// Exhaustive Loom model-check for the transition-only condvar wake protocol
+/// (`parser_waiting` / `reader_waiting` + `INBOX_LIMIT` backpressure + EOF) in
+/// `spawn_reader`: proves zero lost wakeups, zero deadlocks, and exact byte conservation.
+#[test]
+fn loom_pty_pipe_never_loses_wakeup_or_drops_bytes() {
+    loom::model(|| {
+        const LIMIT: usize = 2;
+        let pipe = Arc::new(PtyPipe::new());
+
+        let reader_pipe = pipe.clone();
+        let reader = thread::spawn(move || {
+            for chunk in [2usize, 1usize] {
+                let wake_parser = {
+                    let mut inbox = reader_pipe.inbox.lock().unwrap();
+                    while inbox.bytes >= LIMIT {
+                        inbox.reader_waiting = true;
+                        inbox = reader_pipe.drained.wait(inbox).unwrap();
+                        inbox.reader_waiting = false;
+                    }
+                    inbox.bytes += chunk;
+                    let wake = inbox.parser_waiting;
+                    inbox.parser_waiting = false;
+                    wake
+                };
+                if wake_parser {
+                    reader_pipe.filled.notify_one();
+                }
+            }
+            let wake_parser = {
+                let mut inbox = reader_pipe.inbox.lock().unwrap();
+                inbox.closed = true;
+                let wake = inbox.parser_waiting;
+                inbox.parser_waiting = false;
+                wake
+            };
+            if wake_parser {
+                reader_pipe.filled.notify_one();
+            }
+        });
+
+        let mut parsed = 0usize;
+        loop {
+            let (batch, wake_reader) = {
+                let mut inbox = pipe.inbox.lock().unwrap();
+                while inbox.bytes == 0 && !inbox.closed {
+                    inbox.parser_waiting = true;
+                    inbox = pipe.filled.wait(inbox).unwrap();
+                    inbox.parser_waiting = false;
+                }
+                if inbox.bytes == 0 {
+                    break;
+                }
+                let taken = std::mem::take(&mut inbox.bytes);
+                let wake = inbox.reader_waiting;
+                inbox.reader_waiting = false;
+                (taken, wake)
+            };
+            if wake_reader {
+                pipe.drained.notify_one();
+            }
+            parsed += batch;
+        }
+
+        reader.join().unwrap();
+        assert_eq!(parsed, 3);
+        let final_inbox = pipe.inbox.lock().unwrap();
+        assert_eq!(final_inbox.bytes, 0);
+        assert!(final_inbox.closed);
+    });
+}

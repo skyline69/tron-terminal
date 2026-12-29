@@ -118,6 +118,15 @@ impl Command {
 }
 
 impl Cli {
+    /// Parses command-line arguments, skipping `clap` command construction and
+    /// help string formatting when launched with no arguments (the common case).
+    pub fn parse_fast() -> Self {
+        if std::env::args_os().len() <= 1 {
+            return Self::default();
+        }
+        <Self as Parser>::parse()
+    }
+
     /// Startup screen tab requested with a command such as `tron settings`.
     pub fn startup_tab(&self) -> Option<&'static str> {
         self.subcommand.as_ref().and_then(Command::startup_tab)

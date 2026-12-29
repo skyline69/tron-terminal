@@ -179,6 +179,9 @@ pub struct Gpu {
     /// Set when the device is lost. Shared by every renderer on the device,
     /// since the device has one lost callback.
     device_lost: Option<Arc<AtomicBool>>,
+    /// Speculatively compiled `Bgra8Unorm` cell pipeline and post layouts built
+    /// off the main thread during `gpu-init`.
+    prebuilt: Option<(cells::PrebuiltCells, Layouts)>,
 }
 
 /// Hints macOS to schedule the current thread on efficiency or performance cores.
@@ -204,6 +207,8 @@ pub(crate) const QOS_BACKGROUND: u32 = 0x09;
 struct PipelineCacheFile {
     cache: wgpu::PipelineCache,
     path: PathBuf,
+    /// Whether an existing cache file was loaded from disk at startup.
+    loaded_from_disk: bool,
     /// Size of the data last loaded or saved, to skip redundant disk writes.
     saved_len: Arc<AtomicUsize>,
     /// The last save, which holds the cache and with it the device.
@@ -220,6 +225,7 @@ impl PipelineCacheFile {
             .join("tron");
         let path = dir.join(key);
         let data = std::fs::read(&path).ok();
+        let loaded_from_disk = data.as_ref().is_some_and(|d| !d.is_empty());
         // SAFETY: the data was written by `save` from `PipelineCache::get_data` for an
         // adapter with the same cache key; wgpu and the driver validate its header,
         // and `fallback` starts an empty cache when it does not match.
@@ -233,6 +239,7 @@ impl PipelineCacheFile {
         Some(Self {
             cache,
             path,
+            loaded_from_disk,
             saved_len: Arc::new(AtomicUsize::new(data.map_or(0, |d| d.len()))),
             saving: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -358,7 +365,15 @@ impl Gpu {
         } else {
             None
         };
-        Ok(Self { instance, adapter, device, queue, pipeline_cache, device_lost: None })
+        // Pre-compile the preferred `Bgra8Unorm` cell pipeline and post layouts on
+        // this background thread while the main thread creates the window and loads fonts.
+        let cache_ref = pipeline_cache.as_ref().map(|c| &c.cache);
+        let prebuilt_format = wgpu::TextureFormat::Bgra8Unorm;
+        let prebuilt = Some((
+            CellPipeline::prebuild(&device, prebuilt_format, cache_ref),
+            Layouts::new(&device, prebuilt_format, cache_ref),
+        ));
+        Ok(Self { instance, adapter, device, queue, pipeline_cache, device_lost: None, prebuilt })
     }
 }
 
@@ -602,7 +617,7 @@ impl Renderer {
         theme: Theme,
     ) -> Result<Self, RenderError> {
         let started = Instant::now();
-        let Gpu { instance, adapter, device, queue, mut pipeline_cache, device_lost } = gpu;
+        let Gpu { instance, adapter, device, queue, mut pipeline_cache, device_lost, prebuilt } = gpu;
         let cache = pipeline_cache.as_ref().map(|c| &c.cache);
         let device_lost = device_lost.unwrap_or_else(|| {
             let lost = Arc::new(AtomicBool::new(false));
@@ -650,14 +665,20 @@ impl Renderer {
         log::debug!("gpu init: surface configured after {:?}", started.elapsed());
 
         let effective = centered_padding(config.width, config.height, metrics, padding, 0.0, true);
-        let cells = CellPipeline::new(&device, format, metrics, effective, cache);
+        let (cells, layouts) = match prebuilt {
+            Some((pre_cells, pre_layouts)) if pre_cells.format == format => {
+                (CellPipeline::from_prebuilt(&device, pre_cells, metrics, effective), pre_layouts)
+            }
+            _ => (CellPipeline::new(&device, format, metrics, effective, cache), Layouts::new(&device, format, cache)),
+        };
         log::debug!("gpu init: cell pipeline after {:?}", started.elapsed());
-        let layouts = Layouts::new(&device, format, cache);
         let post = PostChain::new(&device, &layouts);
         let startup = PostChain::new(&device, &layouts);
         let compiler = Compiler::new(device.clone(), layouts);
         log::debug!("gpu init: post chain after {:?}", started.elapsed());
-        if let Some(cache) = &mut pipeline_cache {
+        if let Some(cache) = &mut pipeline_cache
+            && !cache.loaded_from_disk
+        {
             cache.save();
         }
 
@@ -726,6 +747,7 @@ impl Renderer {
             queue: self.queue.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
             device_lost: Some(self.device_lost.clone()),
+            prebuilt: None,
         }
     }
 
@@ -1211,10 +1233,10 @@ impl Renderer {
     pub fn render(&mut self, pre_present: impl FnOnce()) -> bool {
         let viewport = [self.config.width as f32, self.config.height as f32];
         self.cells.set_clock(self.clock_ms());
-        let cells_changed = self.cells.upload(&self.device, &self.queue);
+        let cells_dirty = self.cells.has_pending_upload();
         let images_changed =
             self.images.as_mut().is_some_and(|images| images.upload_instances(&self.device, &self.queue, viewport));
-        let content_changed = cells_changed || images_changed;
+        let pending_change = cells_dirty || images_changed;
 
         let background = cells::to_rgba(self.background, self.srgb_output);
         let alpha = if self.focused { self.theme.opacity } else { self.theme.unfocused_opacity }.clamp(0.0, 1.0);
@@ -1239,7 +1261,7 @@ impl Renderer {
         // present makes the window server composite the window again, which costs
         // far more GPU time than drawing the terminal.
         if self.keeps_presented_frame
-            && !content_changed
+            && !pending_change
             && self.capture.is_none()
             && !self.is_animated()
             && self.presented == Some(presented)
@@ -1268,7 +1290,7 @@ impl Renderer {
         };
         let Some((frame, reconfigure)) = frame else {
             // Only invalidate cached terminal/presented state when new content was uploaded.
-            if content_changed {
+            if images_changed {
                 self.presented = None;
                 self.drawn_terminal = None;
             }
@@ -1278,6 +1300,8 @@ impl Renderer {
         self.post.resize(&self.device, self.config.width, self.config.height);
         self.startup.resize(&self.device, self.config.width, self.config.height);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let cells_changed = self.cells.upload(&self.device, &self.queue);
+        let content_changed = cells_changed || images_changed;
         // A shader chain keeps the rendered terminal in its input texture. When only an
         // animation moved, the shaders run on it again instead of every glyph being drawn.
         let chain = [&self.post, &self.startup].into_iter().find(|chain| chain.is_active());

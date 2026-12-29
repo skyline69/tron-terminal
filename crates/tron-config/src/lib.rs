@@ -173,12 +173,21 @@ impl Config {
     /// Loads `config.toml`. A missing file yields the defaults.
     /// Default bindings merged with `[keybindings]`. Invalid entries are returned as errors.
     pub fn bindings(&self) -> (Vec<Binding>, Vec<String>) {
-        let mut map: BTreeMap<KeyCombo, Action> = BTreeMap::new();
-        let mut errors = Vec::new();
-        for (combo, action) in DEFAULT_BINDINGS {
-            let combo = KeyCombo::parse(combo).expect("valid default binding");
-            map.insert(combo, Action::parse(action).expect("valid default action"));
+        static DEFAULTS: std::sync::OnceLock<Vec<Binding>> = std::sync::OnceLock::new();
+        let defaults = DEFAULTS.get_or_init(|| {
+            let mut map: BTreeMap<KeyCombo, Action> = BTreeMap::new();
+            for (combo, action) in DEFAULT_BINDINGS {
+                let combo = KeyCombo::parse(combo).expect("valid default binding");
+                map.insert(combo, Action::parse(action).expect("valid default action"));
+            }
+            map.into_iter().map(|(combo, action)| Binding { combo, action }).collect()
+        });
+        if self.keybindings.is_empty() {
+            return (defaults.clone(), Vec::new());
         }
+        let mut map: BTreeMap<KeyCombo, Action> =
+            defaults.iter().map(|b| (b.combo.clone(), b.action.clone())).collect();
+        let mut errors = Vec::new();
         for (combo, action) in &self.keybindings {
             match (KeyCombo::parse(combo), Action::parse(action)) {
                 (Some(combo), Some(Action::None)) => {

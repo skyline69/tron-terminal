@@ -90,9 +90,9 @@ bitflags! {
     }
 }
 
-/// One grid cell. 16 bytes, laid out in declaration order with no padding.
+/// One grid cell. 16 bytes, 16-byte aligned, laid out in declaration order with no padding.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct Cell {
     pub ch: char,
     pub fg: Color,
@@ -258,6 +258,7 @@ mod tests {
     #[test]
     fn cell_is_compact() {
         assert_eq!(std::mem::size_of::<Cell>(), 16);
+        assert_eq!(std::mem::align_of::<Cell>(), 16);
         assert_eq!(std::mem::offset_of!(Cell, ch), 0);
     }
 }

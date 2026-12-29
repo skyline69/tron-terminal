@@ -16,13 +16,15 @@ mod terminfo;
 mod tmux_control;
 mod update;
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,6 +108,10 @@ const EDGE_FADE: Duration = Duration::from_millis(180);
 /// How often the shell's directory is read for the folder icon beside the title.
 #[cfg(target_os = "macos")]
 const REPRESENTED_DIRECTORY_POLL: Duration = Duration::from_millis(500);
+/// Minimum interval between `tcgetattr` password-prompt checks during continuous output.
+const PASSWORD_PROMPT_POLL: Duration = Duration::from_millis(150);
+/// Target batch size drained per lock acquisition by the non-blocking PTY reader.
+const PTY_DRAIN_TARGET: usize = 32 << 10;
 /// Most bytes read from the pty that may wait for the parser. Past this the
 /// reader stops reading, so the shell's writes block instead of piling up
 /// output that Ctrl+C could no longer stop.
@@ -125,7 +131,7 @@ fn main() -> anyhow::Result<()> {
         .filter_level(log::LevelFilter::Warn)
         .parse_env(env_logger::Env::default())
         .init();
-    let cli = <Cli as clap::Parser>::parse();
+    let cli = Cli::parse_fast();
     match &cli.subcommand {
         Some(cli::Command::Completions { shell }) => {
             cli::print_completions(*shell);
@@ -156,8 +162,6 @@ fn main() -> anyhow::Result<()> {
             pollster::block_on(Gpu::new())
         })
         .ok();
-    #[cfg(not(target_os = "macos"))]
-    let _font_warm = thread::Builder::new().name("font-init".into()).spawn(tron_font::warm_system_fonts).ok();
     let paths = match (Paths::discover(), &cli.config_dir) {
         (Some(paths), Some(dir)) => Some(Paths::with_dirs(dir.clone(), paths.data_dir)),
         (None, Some(dir)) => Some(Paths::with_dirs(dir.clone(), dir.join("data"))),
@@ -186,44 +190,63 @@ fn main() -> anyhow::Result<()> {
     let show_startup = cli.show_startup(&config, marker_exists, std::env::var_os("TRON_SCREENSHOT").is_some());
     let startup_token = random_token();
 
+    // Start the shell immediately while the event loop, window, fonts, and GPU
+    // finish initializing in parallel so the prompt (or `-e` command) is ready
+    // before the first frame.
+    let pre_spawned = if !show_startup {
+        let initial_launch =
+            Launch { command: cli.command.clone(), cwd: cli.working_directory.clone(), startup: false, tab: None };
+        let cols = usize::from(config.window.columns).max(1);
+        let rows = usize::from(config.window.rows).max(1);
+        let options = build_spawn_options(&config, paths.as_ref(), &initial_launch, None, &startup_token);
+        let wake_proxy = WakeProxy::unbound();
+        match Pty::spawn(
+            &options,
+            tron_pty::WindowSize { cols: cols as u16, rows: rows as u16, cell_width: 0, cell_height: 0 },
+        ) {
+            Ok(pty) => {
+                let mut term = Terminal::new(cols, rows, config.scrollback.lines);
+                seed_terminal_config(&mut term, &config, paths.as_ref());
+                let shared = Arc::new(Shared::new(term));
+                match (pty.writer(), pty.reader()) {
+                    (Ok(writer), Ok(reader)) => match spawn_writer(writer, shared.clone()) {
+                        Ok(input) => {
+                            if spawn_reader(reader, shared.clone(), wake_proxy.clone(), input.clone()).is_ok() {
+                                Some((PreSpawned { pty, shared, input, cols, rows }, wake_proxy))
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    },
+                    _ => None,
+                }
+            }
+            Err(error) => {
+                log::debug!("early shell spawn deferred to create_session: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     let proxy = event_loop.create_proxy();
+    let pre_spawned = pre_spawned.map(|(pre, wake_proxy)| {
+        wake_proxy.bind(proxy.clone());
+        if pre.shared.wake_pending.load(Ordering::Acquire) || pre.shared.exited.load(Ordering::Acquire) {
+            proxy.wake_up();
+        }
+        pre
+    });
     #[cfg(target_os = "macos")]
     {
         macos::install_notification_proxy(proxy.clone());
         macos::install_power_observer(proxy.clone());
     }
     let update_found = Arc::new(Mutex::new(None));
-    if config.updates.check
-        && std::env::var_os("TRON_SCREENSHOT").is_none()
-        && let Some(data_dir) = paths.as_ref().map(|paths| paths.data_dir.clone())
-    {
-        let (found, proxy) = (update_found.clone(), proxy.clone());
-        let spawned = thread::Builder::new().name("update-check".into()).spawn(move || {
-            #[cfg(target_os = "macos")]
-            macos::set_thread_qos(macos::ThreadQos::Background);
-            if let Some(version) = update::newer_release(&data_dir) {
-                log::info!("tron {version} is out");
-                *found.lock() = Some(version);
-                proxy.wake_up();
-            }
-        });
-        if let Err(error) = spawned {
-            log::warn!("cannot check for updates: {error}");
-        }
-    }
     let config_dirty = Arc::new(AtomicBool::new(false));
-    let watcher = paths.as_ref().and_then(|paths| {
-        let dirty = config_dirty.clone();
-        let proxy = proxy.clone();
-        Watcher::new(paths, move || {
-            if !dirty.swap(true, Ordering::AcqRel) {
-                proxy.wake_up();
-            }
-        })
-        .map_err(|error| log::warn!("config hot reload disabled: {error}"))
-        .ok()
-    });
 
     event_loop.run_app(Box::new(App {
         cli,
@@ -235,8 +258,10 @@ fn main() -> anyhow::Result<()> {
         preview: None,
         proxy,
         config_dirty,
-        _watcher: watcher,
+        _watcher: None,
+        post_first_frame_done: false,
         gpu,
+        pre_spawned,
         sessions: HashMap::new(),
         active: None,
         max_fps: None,
@@ -244,6 +269,67 @@ fn main() -> anyhow::Result<()> {
         update_notice: None,
     }))?;
     Ok(())
+}
+
+/// Event-loop wake handle that can be handed to `pty-reader`/`pty-parser` before
+/// `EventLoop::new()` returns, then bound once the event loop exists.
+#[derive(Clone)]
+struct WakeProxy(Arc<OnceLock<EventLoopProxy>>);
+
+impl WakeProxy {
+    fn unbound() -> Self {
+        Self(Arc::new(OnceLock::new()))
+    }
+
+    fn bound(proxy: EventLoopProxy) -> Self {
+        let slot = Arc::new(OnceLock::new());
+        let _ = slot.set(proxy);
+        Self(slot)
+    }
+
+    fn bind(&self, proxy: EventLoopProxy) {
+        let _ = self.0.set(proxy);
+    }
+
+    fn wake_up(&self) {
+        if let Some(proxy) = self.0.get() {
+            proxy.wake_up();
+        }
+    }
+}
+
+/// First window's PTY spawned early in `main()` before `EventLoop::new()`.
+struct PreSpawned {
+    pty: Pty,
+    shared: Arc<Shared>,
+    input: mpsc::Sender<Vec<u8>>,
+    cols: usize,
+    rows: usize,
+}
+
+/// Applies static `config` defaults (palette, cursor, ambiguous width, image
+/// limits) to a pre-spawned `Terminal` before `pty-reader` begins parsing so
+/// early `OSC 10/11` probes or image transfers see the configured settings.
+fn seed_terminal_config(term: &mut Terminal, config: &Config, paths: Option<&Paths>) {
+    if let Ok(colors) = config.colors_for(config.active_theme(None), paths) {
+        let palette = Palette::from_ansi(
+            colors.foreground.to_array(),
+            colors.background.to_array(),
+            colors.cursor.to_array(),
+            colors.ansi(),
+        );
+        term.set_default_palette(palette);
+    }
+    term.set_word_separators(&config.selection.word_separators);
+    term.set_default_cursor_shape(match config.cursor.shape {
+        tron_config::CursorShape::Block => CursorShape::Block,
+        tron_config::CursorShape::Beam => CursorShape::Beam,
+        tron_config::CursorShape::Underline => CursorShape::Underline,
+    });
+    term.set_default_cursor_blink(config.cursor.blinking == tron_config::Blinking::Always);
+    term.set_ambiguous_width(config.font.ambiguous_width);
+    let limit = config.images.memory_limit as usize * 1024 * 1024;
+    term.graphics_mut().set_limits(limit, config.images.file_transfer);
 }
 
 /// State shared between the UI thread and the pty reader and parser threads.
@@ -299,6 +385,20 @@ impl SyncHandoff {
     }
 }
 
+/// Pads an atomic field onto its own cache line so hot producer/consumer
+/// counters (`pty-reader`, `pty-writer`, `pty-parser`, UI) never false-share.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct Shared {
     term: Mutex<Terminal>,
     /// Set by the reader when it woke the event loop and the wake is unhandled.
@@ -309,10 +409,33 @@ struct Shared {
     /// Set while the UI thread is waiting to lock `term` for a frame snapshot so
     /// the parser hands off the mutex fairly instead of barging under output floods.
     ui_waiting: AtomicBool,
-    /// Bytes read from and written to the shell, for the inspector.
-    read_bytes: AtomicU64,
-    written_bytes: AtomicU64,
+    /// Set by `pty-parser` whenever `term.has_events()` is true so `proxy_wake_up`
+    /// avoids locking `term` on pure output wakes with no queued events.
+    events_pending: AtomicBool,
+    /// Latest `term.modes().bits()` published by `pty-parser` for lock-free UI reads.
+    modes_bits: AtomicU32,
+    /// Bytes read from and written to the shell, isolated on dedicated cache lines.
+    read_bytes: CachePadded<AtomicU64>,
+    written_bytes: CachePadded<AtomicU64>,
     sync: SyncHandoff,
+}
+
+impl Shared {
+    fn new(term: Terminal) -> Self {
+        let modes_bits = term.modes().bits();
+        Self {
+            term: Mutex::new(term),
+            wake_pending: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            fast_wake: AtomicBool::new(false),
+            ui_waiting: AtomicBool::new(false),
+            events_pending: AtomicBool::new(false),
+            modes_bits: AtomicU32::new(modes_bits),
+            read_bytes: CachePadded(AtomicU64::new(0)),
+            written_bytes: CachePadded(AtomicU64::new(0)),
+            sync: SyncHandoff::default(),
+        }
+    }
 }
 
 /// What a new window runs.
@@ -400,8 +523,12 @@ struct App {
     proxy: EventLoopProxy,
     config_dirty: Arc<AtomicBool>,
     _watcher: Option<Watcher>,
+    /// True once deferred post-first-frame tasks (config watcher, update check, font warm) started.
+    post_first_frame_done: bool,
     /// GPU initialization started at launch, joined when the window exists.
     gpu: Option<thread::JoinHandle<Result<Gpu, tron_render::RenderError>>>,
+    /// First window's shell pre-spawned in `main()` before `EventLoop::new()`.
+    pre_spawned: Option<PreSpawned>,
     /// Every window runs in this one process, so macOS shows one app in the Dock.
     sessions: HashMap<WindowId, Session>,
     /// The window menu commands act on: the one focused last.
@@ -741,10 +868,12 @@ enum ClipboardTarget {
 
 struct Session {
     // Declared before `window`: it must be dropped before the Wayland display.
-    clipboard: Clipboard,
+    clipboard: OnceCell<Clipboard>,
     clipboard_requests: VecDeque<ClipboardTarget>,
     clipboard_pending: Option<(AsyncRequestSerial, ClipboardTarget)>,
     accessibility: Option<accessibility::Accessibility>,
+    /// True once non-essential startup work (icon, accessibility, clipboard, harness watcher) ran after Frame 1.
+    post_first_frame_done: bool,
     drop: Option<DropState>,
     window: Arc<dyn Window>,
     proxy: EventLoopProxy,
@@ -841,6 +970,8 @@ struct Session {
     tmux_control: Option<tmux_control::TmuxControl>,
     /// Whether the terminal is waiting for hidden line input (password prompt).
     password_prompt: bool,
+    /// Last `tcgetattr` password-prompt check on output wakes (throttled under floods).
+    last_password_check: Instant,
     /// Animated expansion (0.0..=1.0) of the secure input glow bar.
     secure_line_span: f32,
     /// Active transition `(started_at, start_span, expanding)`.
@@ -950,8 +1081,7 @@ impl App {
             .with_title(config.window.title.clone())
             .with_surface_size(logical)
             .with_transparent(config.window.opacity < 1.0)
-            .with_decorations(config.window.decorations)
-            .with_window_icon(if cfg!(target_os = "macos") { None } else { window_icon() });
+            .with_decorations(config.window.decorations);
         #[cfg(target_os = "macos")]
         let attributes = macos::window_attributes(attributes, config.window.option_as_alt);
         #[cfg(not(target_os = "macos"))]
@@ -972,41 +1102,36 @@ impl App {
         let settings = Settings::new(config);
         let window_padding = padding(settings.padding, scale_factor);
 
-        // Start the shell before the renderer so the prompt is ready by the first frame.
+        // Adopt the shell pre-spawned in `main()`, or start one for subsequent windows.
         let metrics = fonts.metrics();
         let cols = ((size.width as f32 - 2.0 * window_padding[0]) / metrics.width as f32).max(1.0) as usize;
         let rows = ((size.height as f32 - 2.0 * window_padding[1] - inset) / metrics.height as f32).max(1.0) as usize;
-        let mut term = Terminal::new(cols, rows, config.scrollback.lines);
-        // Images sent before the first frame must be sized with the real cell size.
-        term.set_cell_pixels(metrics.width, metrics.height);
-        let pty = Pty::spawn(&self.spawn_options(&launch), window_size(cols, rows, metrics))?;
-        let shared = Arc::new(Shared {
-            term: Mutex::new(term),
-            wake_pending: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
-            fast_wake: AtomicBool::new(false),
-            ui_waiting: AtomicBool::new(false),
-            read_bytes: AtomicU64::new(0),
-            written_bytes: AtomicU64::new(0),
-            sync: SyncHandoff::default(),
-        });
-        let input = spawn_writer(pty.writer()?, shared.clone())?;
-        spawn_reader(pty.reader()?, shared.clone(), self.proxy.clone(), input.clone())?;
-        // In a Flatpak the shell's processes are on the host, out of sight.
+        let (pty, shared, input) = if !launch.startup
+            && let Some(pre) = self.pre_spawned.take()
+        {
+            {
+                let mut term = pre.shared.term.lock();
+                term.set_cell_pixels(metrics.width, metrics.height);
+                if (cols, rows) != (pre.cols, pre.rows) {
+                    term.resize(cols, rows);
+                }
+            }
+            let _ = pre.pty.resize(window_size(cols, rows, metrics));
+            (pre.pty, pre.shared, pre.input)
+        } else {
+            let mut term = Terminal::new(cols, rows, config.scrollback.lines);
+            // Images sent before the first frame must be sized with the real cell size.
+            term.set_cell_pixels(metrics.width, metrics.height);
+            let pty = Pty::spawn(&self.spawn_options(&launch), window_size(cols, rows, metrics))?;
+            let shared = Arc::new(Shared::new(term));
+            let input = spawn_writer(pty.writer()?, shared.clone())?;
+            spawn_reader(pty.reader()?, shared.clone(), WakeProxy::bound(self.proxy.clone()), input.clone())?;
+            (pty, shared, input)
+        };
+        // Harness process watcher is spawned right after Frame 1 in `finish_first_frame()`.
         let harness_watch = Arc::new(harness::Watch::default());
         harness_watch.set_names(harness::names(&config.harness));
-        if !tron_pty::in_flatpak()
-            && let Some(tty) = pty.tty_path()
-        {
-            let io_shared = shared.clone();
-            harness::spawn(tty, pty.child_id(), &harness_watch, self.proxy.clone(), move || {
-                io_shared
-                    .read_bytes
-                    .load(Ordering::Relaxed)
-                    .wrapping_add(io_shared.written_bytes.load(Ordering::Relaxed))
-            });
-        }
-        log::debug!("startup: shell spawned after {:?}", started.elapsed());
+        log::debug!("startup: shell ready after {:?}", started.elapsed());
 
         let theme = Theme {
             opacity: config.window.opacity.clamp(0.0, 1.0),
@@ -1058,10 +1183,6 @@ impl App {
             log::debug!("IME unavailable: {error}");
         }
 
-        // TRON_ACCESSIBILITY=0 turns screen reader support off.
-        let accessibility = (std::env::var_os("TRON_ACCESSIBILITY").is_none_or(|v| v != "0"))
-            .then(|| accessibility::Accessibility::new(self.proxy.clone(), window.as_ref()))
-            .flatten();
         #[cfg(target_os = "macos")]
         let look_up = std::rc::Rc::new(LookUpTarget(std::cell::RefCell::new(LookUpLayout {
             shared: shared.clone(),
@@ -1077,12 +1198,13 @@ impl App {
         let fastest_frame = frame_interval(window.as_ref(), self.max_fps);
         let system_theme = window.theme();
         let mut session = Session {
-            clipboard: Clipboard::new(window.as_ref()),
+            clipboard: OnceCell::new(),
             clipboard_requests: VecDeque::new(),
             clipboard_pending: None,
-            accessibility,
+            accessibility: None,
+            post_first_frame_done: false,
             drop: None,
-            frame_interval: frame_interval(window.as_ref(), self.max_fps),
+            frame_interval: fastest_frame,
             last_frame: Instant::now() - Duration::from_secs(1),
             snapshot: Snapshot::default(),
             screenshot: None,
@@ -1132,6 +1254,7 @@ impl App {
             program_status: None,
             tmux_control: None,
             password_prompt: false,
+            last_password_check: Instant::now() - PASSWORD_PROMPT_POLL,
             secure_line_span: 0.0,
             secure_line_anim: None,
             applied_background_image: None,
@@ -1204,7 +1327,7 @@ impl App {
             applied_translucency: None,
             system_theme,
         };
-        session.apply_config(config, self.paths.as_ref());
+        session.apply_config_inner(config, self.paths.as_ref(), true);
         #[cfg(target_os = "macos")]
         {
             let target: std::rc::Rc<dyn macos::WordAt> = session.look_up.clone();
@@ -1225,74 +1348,49 @@ impl App {
     }
 
     fn spawn_options(&self, launch: &Launch) -> SpawnOptions {
-        let shell = &self.config.shell;
-        let (program, args) = match &launch.command {
-            Some(command) => (Some(command[0].clone()), command[1..].to_vec()),
-            None => (shell.program.clone(), shell.args.clone()),
-        };
-        let mut options = SpawnOptions {
-            program,
-            args,
-            term: shell.term.clone(),
-            cwd: launch.cwd.clone(),
-            env: Vec::new(),
-            remove_env: vec![DEBUG_STARTUP_TOKEN_ENV.into()],
-        };
-        let data_dir = self.paths.as_ref().map(|p| p.data_dir.as_path());
-        if options.term == "xterm-tron" && !terminfo::is_system_installed() {
-            match data_dir.and_then(terminfo::install) {
-                Some(dir) => options.env.push(("TERMINFO_DIRS".into(), terminfo::search_path(&dir))),
-                None => {
-                    log::warn!("xterm-tron terminfo unavailable, using TERM=xterm-256color");
-                    options.term = "xterm-256color".into();
-                }
-            }
-        }
-        // `tron` in the shell runs this tron, `ssh` copies the terminfo entry to hosts,
-        // and `tmux` resets the cursor to the configured one.
-        if let Some(bin) = data_dir.and_then(|dir| launcher::install(dir, options.term == "xterm-tron")) {
-            options.env.push(("PATH".into(), terminfo::path_with(&bin)));
-        }
-        options.env.extend(shell.env.iter().map(|(k, v)| (k.into(), v.into())));
-        if let Some(fps) = self.max_fps {
-            options.env.push((tron_startup::MAX_FPS_ENV.into(), fps.to_string().into()));
-        }
-        // Lets `tron --startup` in this window talk to it.
-        options.env.push((tron_startup::TOKEN_ENV.into(), self.startup_token.clone().into()));
-        if let Some(paths) = &self.paths {
-            options.env.push((tron_startup::CONFIG_DIR_ENV.into(), paths.config_dir.clone().into()));
-        }
-        // In a Flatpak, shells and commands run on the host, where the user's tools are.
-        // The startup screen below stays in the sandbox, where tron is.
-        if tron_pty::in_flatpak() {
-            let (program, args) = tron_pty::host_command(&options);
-            options.program = Some(program);
-            options.args = args;
-        }
-        if launch.startup
-            && let Ok(exe) = std::env::current_exe()
+        build_spawn_options(&self.config, self.paths.as_ref(), launch, self.max_fps, &self.startup_token)
+    }
+
+    /// Runs deferred app-wide startup work (config hot-reload watcher, update
+    /// check, and background Linux fontconfig warming) right after Frame 1.
+    fn finish_first_frame(&mut self) {
+        self.post_first_frame_done = true;
+        #[cfg(not(target_os = "macos"))]
+        let _ = thread::Builder::new().name("font-init".into()).spawn(|| {
+            thread::sleep(Duration::from_millis(800));
+            tron_font::warm_system_fonts();
+        });
+        if self._watcher.is_none()
+            && let Some(paths) = &self.paths
         {
-            // The startup screen runs first and then replaces itself with the shell.
-            let program = options
-                .program
-                .take()
-                .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "/bin/sh".to_owned());
-            let mut args = vec!["startup-screen".to_owned(), "--".to_owned(), program];
-            args.append(&mut options.args);
-            options.args = args;
-            options.program = Some(exe.to_string_lossy().into_owned());
-            if let Some(paths) = &self.paths {
-                options.env.push((tron_startup::MARKER_ENV.into(), paths.data_dir.join(cli::STARTUP_MARKER).into()));
-            }
-            if self.config.startup_animations == Some(false) {
-                options.env.push((tron_startup::ANIMATIONS_ENV.into(), "0".into()));
-            }
-            if let Some(tab) = launch.tab {
-                options.env.push((tron_startup::TAB_ENV.into(), tab.into()));
+            let dirty = self.config_dirty.clone();
+            let proxy = self.proxy.clone();
+            self._watcher = Watcher::new(paths, move || {
+                if !dirty.swap(true, Ordering::AcqRel) {
+                    proxy.wake_up();
+                }
+            })
+            .map_err(|error| log::warn!("config hot reload disabled: {error}"))
+            .ok();
+        }
+        if self.config.updates.check
+            && std::env::var_os("TRON_SCREENSHOT").is_none()
+            && let Some(data_dir) = self.paths.as_ref().map(|paths| paths.data_dir.clone())
+        {
+            let (found, proxy) = (self.update_found.clone(), self.proxy.clone());
+            let spawned = thread::Builder::new().name("update-check".into()).spawn(move || {
+                #[cfg(target_os = "macos")]
+                macos::set_thread_qos(macos::ThreadQos::Background);
+                if let Some(version) = update::newer_release(&data_dir) {
+                    log::info!("tron {version} is out");
+                    *found.lock() = Some(version);
+                    proxy.wake_up();
+                }
+            });
+            if let Err(error) = spawned {
+                log::warn!("cannot check for updates: {error}");
             }
         }
-        options
     }
 
     fn reload_config(&mut self) {
@@ -1552,15 +1650,24 @@ impl ApplicationHandler for App {
             let a11y_initial =
                 session.accessibility.as_ref().is_some_and(accessibility::Accessibility::has_pending_initial);
             if output || read_delta > 0 || newly_exited || restored || harness_changed {
-                session.update_password_prompt();
-                let (events, modes) = {
-                    let mut term = session.shared.term.lock();
-                    (term.take_events(), term.modes())
+                let now = Instant::now();
+                if newly_exited || restored || now.duration_since(session.last_password_check) >= PASSWORD_PROMPT_POLL {
+                    session.last_password_check = now;
+                    session.update_password_prompt();
+                }
+                let events = if newly_exited || restored || session.shared.events_pending.swap(false, Ordering::AcqRel)
+                {
+                    session.shared.term.lock().take_events()
+                } else {
+                    Vec::new()
                 };
-                let had_program_status = events.iter().any(|e| matches!(e, TermEvent::ProgramStatus(_)));
-                session.handle_events(events);
-                if had_program_status && session.update_harness() && self.preview.is_none() {
-                    session.apply_appearance(&self.config, self.paths.as_ref());
+                let modes = Modes::from_bits_truncate(session.shared.modes_bits.load(Ordering::Acquire));
+                if !events.is_empty() {
+                    let had_program_status = events.iter().any(|e| matches!(e, TermEvent::ProgramStatus(_)));
+                    session.handle_events(events);
+                    if had_program_status && session.update_harness() && self.preview.is_none() {
+                        session.apply_appearance(&self.config, self.paths.as_ref());
+                    }
                 }
                 session.update_pointer_icon(modes);
                 if output {
@@ -1596,8 +1703,9 @@ impl App {
     fn open_window(&mut self, event_loop: &dyn ActiveEventLoop, launch: Launch) {
         match self.create_session(event_loop, launch) {
             Ok(session) => {
-                // Output may have arrived while the session was being created.
-                session.shared.wake_pending.store(false, Ordering::Release);
+                // Output or early exit may have arrived while the session was being created.
+                let pending_early = session.shared.wake_pending.swap(false, Ordering::AcqRel)
+                    || session.shared.exited.load(Ordering::Acquire);
                 session.window.request_redraw();
                 #[cfg(target_os = "macos")]
                 if self.sessions.is_empty() {
@@ -1608,6 +1716,9 @@ impl App {
                 self.sessions.insert(id, session);
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.set_update_notice(self.update_notice.clone());
+                }
+                if pending_early {
+                    self.proxy.wake_up();
                 }
             }
             Err(error) => {
@@ -1759,10 +1870,16 @@ impl App {
         match event {
             WindowEvent::CloseRequested => self.close_window(event_loop, id),
             WindowEvent::RedrawRequested => {
-                session.redraw(event_loop);
+                let presented = session.redraw(event_loop);
+                if presented && !session.post_first_frame_done {
+                    session.finish_first_frame();
+                }
                 if let Some(request) = session.preview_request.take() {
                     self.preview(request);
                     return;
+                }
+                if presented && !self.post_first_frame_done {
+                    self.finish_first_frame();
                 }
                 let Some(session) = self.sessions.get_mut(&id) else { return };
                 if session.renderer.is_device_lost() {
@@ -2111,16 +2228,22 @@ impl Session {
     }
 
     fn apply_config(&mut self, config: &Config, paths: Option<&Paths>) {
-        self.settings = Settings::new(config);
-        // Smooth scrolling starts from wherever the viewport stands now.
-        let offset = self.shared.term.lock().grid().display_offset();
-        self.smooth =
-            SmoothScroll { position: offset as f32, target: offset as f32, applied: offset, stepped_at: None };
-        self.animation_fps = config.shader.fps;
-        self.pause_after = pause_after(config.shader.pause_after);
+        self.apply_config_inner(config, paths, false);
+    }
+
+    fn apply_config_inner(&mut self, config: &Config, paths: Option<&Paths>, initial: bool) {
+        if !initial {
+            self.settings = Settings::new(config);
+            // Smooth scrolling starts from wherever the viewport stands now.
+            let offset = self.shared.term.lock().grid().display_offset();
+            self.smooth =
+                SmoothScroll { position: offset as f32, target: offset as f32, applied: offset, stepped_at: None };
+            self.animation_fps = config.shader.fps;
+            self.pause_after = pause_after(config.shader.pause_after);
+            self.harness_watch.set_names(harness::names(&config.harness));
+            self.harness_config = config.harness.clone();
+        }
         self.note_activity();
-        self.harness_watch.set_names(harness::names(&config.harness));
-        self.harness_config = config.harness.clone();
         self.harness_turn.set_idle_timeout(config.harness.idle_timeout());
         if !config.harness.idle_notify {
             self.harness_notify_at = None;
@@ -2139,14 +2262,18 @@ impl Session {
 
         // Font changes rebuild the glyph atlases, which is slow. Previews that only
         // change colors or shaders, like browsing themes, keep them.
-        let font_key = font_config_key(config);
-        if font_key != self.applied_font {
-            self.applied_font = font_key;
-            self.apply_font_config(config, &mut problems);
+        if !initial {
+            let font_key = font_config_key(config);
+            if font_key != self.applied_font {
+                self.applied_font = font_key;
+                self.apply_font_config(config, &mut problems);
+            }
         }
         self.renderer.set_bidi(config.font.bidi);
         self.renderer.set_vsync(config.window.vsync);
-        self.renderer.set_center_grid(config.window.center_grid);
+        if !initial {
+            self.renderer.set_center_grid(config.window.center_grid);
+        }
         self.renderer.set_exit_marks(config.scrollback.exit_marks);
         self.renderer.set_command_dividers(config.scrollback.command_dividers);
         self.renderer.set_command_highlight(config.scrollback.command_highlight);
@@ -2175,8 +2302,12 @@ impl Session {
         }
         self.config_problems = problems.clone();
         problems.extend(self.shader_errors.iter().cloned());
-        self.show_config_errors(problems);
-        self.window.request_redraw();
+        if !initial || !problems.is_empty() {
+            self.show_config_errors(problems);
+        }
+        if !initial {
+            self.window.request_redraw();
+        }
     }
 
     fn apply_appearance(&mut self, config: &Config, paths: Option<&Paths>) {
@@ -2551,16 +2682,16 @@ impl Session {
                 }
                 TermEvent::ClipboardStore { primary, text } => {
                     if self.settings.osc52 != Osc52::Disabled {
-                        self.clipboard.store(primary, text);
+                        self.clipboard().store(primary, text);
                     }
                 }
                 TermEvent::ClipboardLoad { primary, target, terminator } => {
                     if self.settings.osc52 == Osc52::CopyPaste {
-                        if self.clipboard.needs_event_loop(primary) {
+                        if self.clipboard().needs_event_loop(primary) {
                             self.clipboard_requests.push_back(ClipboardTarget::Osc52 { target, terminator });
                             continue;
                         }
-                        let text = self.clipboard.load(primary).unwrap_or_default();
+                        let text = self.clipboard().load(primary).unwrap_or_default();
                         let reply = {
                             let mut term = self.shared.term.lock();
                             term.clipboard_reply(&target, &text, terminator);
@@ -2713,7 +2844,37 @@ impl Session {
         }
     }
 
-    fn redraw(&mut self, event_loop: &dyn ActiveEventLoop) {
+    /// Completes deferred per-window setup (window icon, accessibility, clipboard,
+    /// harness watcher) immediately after the first frame is presented.
+    fn finish_first_frame(&mut self) {
+        self.post_first_frame_done = true;
+        #[cfg(not(target_os = "macos"))]
+        if let Some(icon) = window_icon() {
+            self.window.set_window_icon(Some(icon));
+        }
+        let _ = self.clipboard();
+        if self.accessibility.is_none() && std::env::var_os("TRON_ACCESSIBILITY").is_none_or(|v| v != "0") {
+            self.accessibility = accessibility::Accessibility::new(self.proxy.clone(), self.window.as_ref());
+        }
+        // In a Flatpak the shell's processes are on the host, out of sight.
+        if !tron_pty::in_flatpak()
+            && let Some(tty) = self.pty.tty_path()
+        {
+            let io_shared = self.shared.clone();
+            harness::spawn(tty, self.pty.child_id(), &self.harness_watch, self.proxy.clone(), move || {
+                io_shared
+                    .read_bytes
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(io_shared.written_bytes.load(Ordering::Relaxed))
+            });
+        }
+    }
+
+    fn clipboard(&self) -> &Clipboard {
+        self.clipboard.get_or_init(|| Clipboard::new(self.window.as_ref()))
+    }
+
+    fn redraw(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
         // Mouse motion, hover and other input can ask for frames faster than the
         // display shows them. One that comes clearly early waits for its turn.
         let now = Instant::now();
@@ -2732,14 +2893,14 @@ impl Session {
             } else {
                 self.wake_at = Some(self.wake_at.map_or(self.next_frame, |at| at.min(self.next_frame)));
             }
-            return;
+            return false;
         }
         // Skip locking the terminal and rebuilding/staging cells when the GPU
         // has not finished the previous frame yet.
         if self.pending_size.is_none() && !self.capture_requested && self.renderer.is_gpu_busy() {
             let retry = now + GPU_BUSY_POLL;
             self.wake_at = Some(self.wake_at.map_or(retry, |at| at.min(retry)));
-            return;
+            return false;
         }
         self.apply_pending_resize();
         #[cfg(target_os = "macos")]
@@ -2749,6 +2910,7 @@ impl Session {
         }
         let scroll_wake;
         let alt_screen;
+        let pending_title;
         {
             let mut waited_sync = false;
             self.shared.ui_waiting.store(true, Ordering::Release);
@@ -2771,7 +2933,7 @@ impl Session {
                         drop(retry);
                         self.shared.sync.finish_wait();
                         self.wake_at = Some(Instant::now() + SYNC_POLL);
-                        return;
+                        return false;
                     }
                 }
                 term = retry;
@@ -2787,15 +2949,7 @@ impl Session {
                 &mut term,
                 now,
             );
-            if let Some(title) = term.take_title() {
-                self.program_title = (!title.is_empty()).then_some(title);
-                self.window.set_title(&window_title(
-                    self.program_title.as_deref(),
-                    self.title_directory(),
-                    std::env::home_dir().as_deref(),
-                    &self.settings.title,
-                ));
-            }
+            pending_title = term.take_title();
             term.snapshot(&mut self.snapshot);
             let grid = term.grid();
             let (scrollback, offset) = (grid.scrollback_len(), grid.display_offset());
@@ -2821,6 +2975,15 @@ impl Session {
             if waited_sync {
                 self.shared.sync.finish_wait();
             }
+        }
+        if let Some(title) = pending_title {
+            self.program_title = (!title.is_empty()).then_some(title);
+            self.window.set_title(&window_title(
+                self.program_title.as_deref(),
+                self.title_directory(),
+                std::env::home_dir().as_deref(),
+                &self.settings.title,
+            ));
         }
         let has_display_link = self.has_display_link();
         let frame_interval = self.frame_interval;
@@ -3000,7 +3163,7 @@ impl Session {
         // The capture is saved with the next presented frame, which a busy GPU can delay.
         if self.capture_requested && presented {
             event_loop.exit();
-            return;
+            return true;
         }
         if let Some((_, due)) = &self.screenshot {
             schedule(*due, false);
@@ -3031,6 +3194,7 @@ impl Session {
             }
         }
         self.wake_at = next_wake;
+        presented
     }
 
     /// Tells the input method where the cursor is, so its popup appears there.
@@ -3219,9 +3383,9 @@ impl Session {
                 };
                 if let Some(text) = text {
                     if action == Action::CopyCommandOutput {
-                        self.clipboard.store(false, text);
+                        self.clipboard().store(false, text);
                     } else if self.settings.copy_on_select {
-                        self.clipboard.store(true, text);
+                        self.clipboard().store(true, text);
                     }
                 }
                 self.window.request_redraw();
@@ -3284,7 +3448,7 @@ impl Session {
                     self.update_overlays();
                     self.window.request_redraw();
                     if copy {
-                        self.clipboard.store(false, link.uri);
+                        self.clipboard().store(false, link.uri);
                     } else if let Some(file) = link.file {
                         self.open_file_link(&file);
                     } else {
@@ -3660,18 +3824,9 @@ impl Session {
         let mut term = Terminal::new(cols, rows, 0);
         term.set_cell_pixels(metrics.width, metrics.height);
         let pty = Pty::spawn(options, window_size(cols, rows, metrics))?;
-        let shared = Arc::new(Shared {
-            term: Mutex::new(term),
-            wake_pending: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
-            fast_wake: AtomicBool::new(false),
-            ui_waiting: AtomicBool::new(false),
-            read_bytes: AtomicU64::new(0),
-            written_bytes: AtomicU64::new(0),
-            sync: SyncHandoff::default(),
-        });
+        let shared = Arc::new(Shared::new(term));
         let input = spawn_writer(pty.writer()?, shared.clone())?;
-        spawn_reader(pty.reader()?, shared.clone(), proxy.clone(), input.clone())?;
+        spawn_reader(pty.reader()?, shared.clone(), WakeProxy::bound(proxy.clone()), input.clone())?;
         // A delayed clipboard result belongs to the terminal that requested it.
         self.clipboard_requests.clear();
         self.clipboard_pending = None;
@@ -3924,16 +4079,16 @@ impl Session {
 
     fn copy_selection(&self, primary: bool) {
         if let Some(text) = self.shared.term.lock().selection_text() {
-            self.clipboard.store(primary, text);
+            self.clipboard().store(primary, text);
         }
     }
 
     fn paste_from(&mut self, primary: bool) {
-        if self.clipboard.needs_event_loop(primary) {
+        if self.clipboard().needs_event_loop(primary) {
             self.clipboard_requests.push_back(ClipboardTarget::Paste);
             return;
         }
-        match self.clipboard.load(primary) {
+        match self.clipboard().load(primary) {
             Some(text) if !text.is_empty() => self.paste(&text),
             _ if !primary => self.try_paste_image(),
             _ => {}
@@ -3941,7 +4096,7 @@ impl Session {
     }
 
     fn try_paste_image(&mut self) {
-        let Some(png) = self.clipboard.load_image_png() else { return };
+        let Some(png) = self.clipboard().load_image_png() else { return };
         match save_temp_png(&png) {
             Ok(path) => {
                 let quoted = shell_quote(&path.to_string_lossy());
@@ -4342,7 +4497,7 @@ impl Session {
                 } else if let Some(text) = text
                     && self.settings.copy_on_select
                 {
-                    self.clipboard.store(true, text);
+                    self.clipboard().store(true, text);
                 }
                 self.window.request_redraw();
             }
@@ -4991,7 +5146,7 @@ impl Session {
         let Some(inspector) = &mut self.inspector else { return };
         self.inspector_wake = Some(inspector.draw(report));
         if let Some(text) = inspector.take_copied() {
-            self.clipboard.store(false, text);
+            self.clipboard().store(false, text);
         }
     }
 
@@ -5275,7 +5430,7 @@ fn spawn_writer(mut writer: File, shared: Arc<Shared>) -> io::Result<mpsc::Sende
         macos::set_thread_qos(macos::ThreadQos::UserInteractive);
         for bytes in receiver {
             shared.written_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            if let Err(error) = writer.write_all(&bytes) {
+            if let Err(error) = tron_pty::write_all_nonblocking(&mut writer, &bytes) {
                 log::warn!("pty write failed: {error}");
                 break;
             }
@@ -5290,6 +5445,10 @@ struct Inbox {
     bytes: Vec<u8>,
     /// The pty closed; nothing more will arrive.
     closed: bool,
+    /// True while `pty-parser` is blocked in `filled.wait*`, avoiding redundant futex wakes.
+    parser_waiting: bool,
+    /// True while `pty-reader` is blocked in `drained.wait`, avoiding redundant futex wakes.
+    reader_waiting: bool,
 }
 
 #[derive(Default)]
@@ -5306,10 +5465,87 @@ struct Pipe {
 /// The kernel holds only about 4 KiB of pty output, and the shell's writes wait
 /// while that is full. Reading without parsing in between frees it as soon as
 /// possible; the parser takes everything that arrived meanwhile in one batch.
+fn build_spawn_options(
+    config: &Config,
+    paths: Option<&Paths>,
+    launch: &Launch,
+    max_fps: Option<u32>,
+    startup_token: &str,
+) -> SpawnOptions {
+    let shell = &config.shell;
+    let (program, args) = match &launch.command {
+        Some(command) => (Some(command[0].clone()), command[1..].to_vec()),
+        None => (shell.program.clone(), shell.args.clone()),
+    };
+    let mut options = SpawnOptions {
+        program,
+        args,
+        term: shell.term.clone(),
+        cwd: launch.cwd.clone(),
+        env: Vec::new(),
+        remove_env: vec![DEBUG_STARTUP_TOKEN_ENV.into()],
+    };
+    let data_dir = paths.map(|p| p.data_dir.as_path());
+    if options.term == "xterm-tron" && !terminfo::is_system_installed() {
+        match data_dir.and_then(terminfo::install) {
+            Some(dir) => options.env.push(("TERMINFO_DIRS".into(), terminfo::search_path(&dir))),
+            None => {
+                log::warn!("xterm-tron terminfo unavailable, using TERM=xterm-256color");
+                options.term = "xterm-256color".into();
+            }
+        }
+    }
+    // `tron` in the shell runs this tron, `ssh` copies the terminfo entry to hosts,
+    // and `tmux` resets the cursor to the configured one.
+    if let Some(bin) = data_dir.and_then(|dir| launcher::install(dir, options.term == "xterm-tron")) {
+        options.env.push(("PATH".into(), terminfo::path_with(&bin)));
+    }
+    options.env.extend(shell.env.iter().map(|(k, v)| (k.into(), v.into())));
+    if let Some(fps) = max_fps {
+        options.env.push((tron_startup::MAX_FPS_ENV.into(), fps.to_string().into()));
+    }
+    // Lets `tron --startup` in this window talk to it.
+    options.env.push((tron_startup::TOKEN_ENV.into(), startup_token.into()));
+    if let Some(paths) = paths {
+        options.env.push((tron_startup::CONFIG_DIR_ENV.into(), paths.config_dir.clone().into()));
+    }
+    // In a Flatpak, shells and commands run on the host, where the user's tools are.
+    // The startup screen below stays in the sandbox, where tron is.
+    if tron_pty::in_flatpak() {
+        let (program, args) = tron_pty::host_command(&options);
+        options.program = Some(program);
+        options.args = args;
+    }
+    if launch.startup
+        && let Ok(exe) = std::env::current_exe()
+    {
+        // The startup screen runs first and then replaces itself with the shell.
+        let program = options
+            .program
+            .take()
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        let mut args = vec!["startup-screen".to_owned(), "--".to_owned(), program];
+        args.append(&mut options.args);
+        options.args = args;
+        options.program = Some(exe.to_string_lossy().into_owned());
+        if let Some(paths) = paths {
+            options.env.push((tron_startup::MARKER_ENV.into(), paths.data_dir.join(cli::STARTUP_MARKER).into()));
+        }
+        if config.startup_animations == Some(false) {
+            options.env.push((tron_startup::ANIMATIONS_ENV.into(), "0".into()));
+        }
+        if let Some(tab) = launch.tab {
+            options.env.push((tron_startup::TAB_ENV.into(), tab.into()));
+        }
+    }
+    options
+}
+
 fn spawn_reader(
-    mut reader: File,
+    reader: File,
     shared: Arc<Shared>,
-    proxy: EventLoopProxy,
+    proxy: WakeProxy,
     responses: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
     let pipe = Arc::new(Pipe::default());
@@ -5322,23 +5558,32 @@ fn spawn_reader(
         let mut parser = Parser::new();
         let mut batch = Vec::new();
         loop {
-            {
+            let wake_reader = {
                 let mut inbox = pipe.inbox.lock();
                 while inbox.bytes.is_empty() && !inbox.closed {
+                    inbox.parser_waiting = true;
                     pipe.filled.wait(&mut inbox);
+                    inbox.parser_waiting = false;
                 }
                 if inbox.bytes.is_empty() {
                     break;
                 }
                 std::mem::swap(&mut batch, &mut inbox.bytes);
+                let wake = inbox.reader_waiting;
+                inbox.reader_waiting = false;
+                wake
+            };
+            if wake_reader {
+                pipe.drained.notify_one();
             }
-            pipe.drained.notify_one();
             // Interactive typing echoes (e.g. fish/zsh syntax highlighting or vim
             // cursor updates) wake immediately without waiting through PTY_COALESCE.
-            let interactive_echo =
-                shared.fast_wake.swap(false, Ordering::AcqRel) && batch.len() <= 256 && !batch.contains(&b'\n');
+            let interactive_echo = shared.fast_wake.load(Ordering::Relaxed)
+                && shared.fast_wake.swap(false, Ordering::AcqRel)
+                && batch.len() <= 256
+                && !batch.contains(&b'\n');
             let should_coalesce = !interactive_echo && should_coalesce_pty(&batch);
-            let deadline = Instant::now() + PTY_COALESCE_CAP;
+            let mut deadline: Option<Instant> = None;
             loop {
                 let mut saw_sync_end = false;
                 let mut in_sync = false;
@@ -5384,6 +5629,10 @@ fn spawn_reader(
                             if term.take_sync_ended() || (was_sync && !in_sync) {
                                 saw_sync_end = true;
                             }
+                            shared.modes_bits.store(term.modes().bits(), Ordering::Release);
+                            if term.has_events() {
+                                shared.events_pending.store(true, Ordering::Release);
+                            }
                             let reply = term.take_responses();
                             if shared.ui_waiting.load(Ordering::Acquire) {
                                 MutexGuard::unlock_fair(term);
@@ -5407,21 +5656,31 @@ fn spawn_reader(
                     break;
                 }
                 let now = Instant::now();
+                let deadline = *deadline.get_or_insert(now + PTY_COALESCE_CAP);
                 if now >= deadline {
                     break;
                 }
                 let wait = PTY_COALESCE.min(deadline - now);
-                let mut inbox = pipe.inbox.lock();
-                if inbox.bytes.is_empty() && !inbox.closed {
-                    if pipe.filled.wait_for(&mut inbox, wait).timed_out() || inbox.bytes.is_empty() {
+                let wake_reader = {
+                    let mut inbox = pipe.inbox.lock();
+                    if inbox.bytes.is_empty() && !inbox.closed {
+                        inbox.parser_waiting = true;
+                        let timed_out = pipe.filled.wait_for(&mut inbox, wait).timed_out();
+                        inbox.parser_waiting = false;
+                        if timed_out || inbox.bytes.is_empty() {
+                            break;
+                        }
+                    } else if inbox.bytes.is_empty() {
                         break;
                     }
-                } else if inbox.bytes.is_empty() {
-                    break;
+                    std::mem::swap(&mut batch, &mut inbox.bytes);
+                    let wake = inbox.reader_waiting;
+                    inbox.reader_waiting = false;
+                    wake
+                };
+                if wake_reader {
+                    pipe.drained.notify_one();
                 }
-                std::mem::swap(&mut batch, &mut inbox.bytes);
-                drop(inbox);
-                pipe.drained.notify_one();
             }
             if !shared.wake_pending.swap(true, Ordering::AcqRel) {
                 proxy.wake_up();
@@ -5433,30 +5692,91 @@ fn spawn_reader(
     thread::Builder::new().name("pty-reader".into()).spawn(move || {
         #[cfg(target_os = "macos")]
         macos::set_thread_qos(macos::ThreadQos::UserInteractive);
+        let mut source = tron_pty::ReadWaiter::new(reader);
         let mut buffer = vec![0u8; 1 << 16];
         loop {
-            let n = match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    if !tron_pty::is_closed_error(&error) {
-                        log::error!("pty read failed: {error}");
+            let mut len = 0usize;
+            let mut eof = false;
+            let mut blocked = false;
+            match &mut source {
+                Ok(waiter) => {
+                    // Read first without an upfront wait syscall: during bulk output
+                    // the PTY already has bytes waiting, so draining up to
+                    // `PTY_DRAIN_TARGET` amortizes `inbox` locks and only sleeps in
+                    // persistent `epoll`/`kqueue` after `read()` hits `WouldBlock`.
+                    while len < PTY_DRAIN_TARGET {
+                        match waiter.read(&mut buffer[len..]) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(n) => len += n,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                blocked = true;
+                                break;
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(error) => {
+                                if !tron_pty::is_closed_error(&error) {
+                                    log::error!("pty read failed: {error}");
+                                }
+                                eof = true;
+                                break;
+                            }
+                        }
                     }
-                    break;
                 }
-            };
-            shared.read_bytes.fetch_add(n as u64, Ordering::Relaxed);
-            let mut inbox = pipe.inbox.lock();
-            while inbox.bytes.len() >= INBOX_LIMIT {
-                pipe.drained.wait(&mut inbox);
+                Err((file, _)) => match file.read(&mut buffer) {
+                    Ok(0) => eof = true,
+                    Ok(n) => len = n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        if !tron_pty::is_closed_error(&error) {
+                            log::error!("pty read failed: {error}");
+                        }
+                        eof = true;
+                    }
+                },
             }
-            inbox.bytes.extend_from_slice(&buffer[..n]);
-            drop(inbox);
+            if len > 0 {
+                shared.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                let wake_parser = {
+                    let mut inbox = pipe.inbox.lock();
+                    while inbox.bytes.len() >= INBOX_LIMIT {
+                        inbox.reader_waiting = true;
+                        pipe.drained.wait(&mut inbox);
+                        inbox.reader_waiting = false;
+                    }
+                    inbox.bytes.extend_from_slice(&buffer[..len]);
+                    let wake = inbox.parser_waiting;
+                    inbox.parser_waiting = false;
+                    wake
+                };
+                if wake_parser {
+                    pipe.filled.notify_one();
+                }
+            }
+            if eof {
+                break;
+            }
+            if blocked
+                && let Ok(waiter) = &source
+                && let Err(error) = waiter.wait_readable()
+            {
+                log::error!("pty wait failed: {error}");
+                break;
+            }
+        }
+        let wake_parser = {
+            let mut inbox = pipe.inbox.lock();
+            inbox.closed = true;
+            let wake = inbox.parser_waiting;
+            inbox.parser_waiting = false;
+            wake
+        };
+        if wake_parser {
             pipe.filled.notify_one();
         }
-        pipe.inbox.lock().closed = true;
-        pipe.filled.notify_one();
     })?;
     Ok(())
 }

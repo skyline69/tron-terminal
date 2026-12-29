@@ -32,6 +32,14 @@ pub trait Perform {
         }
     }
 
+    /// Called at the start of [`Parser::advance`].
+    #[inline]
+    fn begin_advance(&mut self) {}
+
+    /// Called before [`Parser::advance`] returns, even on early exit.
+    #[inline]
+    fn finish_advance(&mut self) {}
+
     /// A run of printable characters, possibly non-ASCII. Override for speed.
     fn print_str(&mut self, text: &str) {
         for c in text.chars() {
@@ -39,8 +47,32 @@ pub trait Perform {
         }
     }
 
+    /// Single-pass UTF-8 fast path starting at a non-ASCII byte in Ground state.
+    /// Returns the number of complete, valid UTF-8 bytes consumed (`0` falls back
+    /// to [`Perform::print_str`]).
+    #[inline]
+    fn print_utf8(&mut self, _bytes: &[u8]) -> usize {
+        0
+    }
+
     /// A C0 control character.
     fn execute(&mut self, byte: u8);
+
+    /// Combined `\r\n` (CR followed immediately by LF) in Ground state.
+    #[inline]
+    fn crlf(&mut self) {
+        self.execute(b'\r');
+        self.execute(b'\n');
+    }
+
+    /// Fast path for a complete plain SGR sequence (`ESC [ <params> m`) with no
+    /// private markers or intermediates. `rest` starts immediately after `ESC [`.
+    /// Returns `Some(bytes_consumed)` (including the final `'m'`) if handled,
+    /// or `None` with zero side effects to fall back to general CSI parsing.
+    #[inline]
+    fn csi_sgr_raw(&mut self, _rest: &[u8]) -> Option<usize> {
+        None
+    }
 
     /// A complete CSI sequence. Private markers (`?`, `>`, `<`, `=`) are part of
     /// `intermediates`. `ignore` is set when limits were exceeded.
@@ -244,30 +276,68 @@ impl Parser {
 
     /// Parses `bytes`, calling into `performer` for every action.
     pub fn advance<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
+        struct AdvanceGuard<'a, P: Perform>(&'a mut P);
+        impl<P: Perform> Drop for AdvanceGuard<'_, P> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.finish_advance();
+            }
+        }
+        performer.begin_advance();
+        let guard = AdvanceGuard(performer);
+        let performer = &mut *guard.0;
+
         let mut i = 0;
         while i < bytes.len() {
             if self.state == State::Ground && self.utf8_need == 0 {
-                let rest = &bytes[i..];
-                let first = rest[0];
-                if (0x20..=0x7e).contains(&first) {
-                    let run = printable_ascii_len(rest);
-                    performer.print_ascii(&rest[..run]);
-                    i += run;
-                    continue;
-                }
-                if first == 0x1b {
-                    if rest.get(1) == Some(&b'[')
-                        && let Some(used) = self.fast_csi(performer, &rest[2..])
-                    {
-                        i += 2 + used;
+                // Tight inner loop while remaining in Ground state with no pending UTF-8.
+                while i < bytes.len() {
+                    let rest = &bytes[i..];
+                    let first = rest[0];
+                    if (0x20..=0x7e).contains(&first) {
+                        let run = printable_ascii_len(rest);
+                        performer.print_ascii(&rest[..run]);
+                        i += run;
+                        if i + 1 < bytes.len() && bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+                            performer.crlf();
+                            i += 2;
+                        }
                         continue;
                     }
-                } else if first < 0x20 {
-                    performer.execute(first);
-                    i += 1;
-                    continue;
-                } else if first >= 0x80 {
-                    // Printable UTF-8, up to the next control character.
+                    if first == 0x1b {
+                        if rest.get(1) == Some(&b'[')
+                            && let Some(used) = self.fast_csi(performer, &rest[2..])
+                        {
+                            i += 2 + used;
+                            continue;
+                        }
+                        break;
+                    }
+                    if first < 0x20 {
+                        if first == b'\r' && rest.get(1) == Some(&b'\n') {
+                            performer.crlf();
+                            i += 2;
+                        } else {
+                            performer.execute(first);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if first == 0x7f {
+                        i += 1;
+                        continue;
+                    }
+                    // first >= 0x80: try single-pass UTF-8 fast path first.
+                    let used = performer.print_utf8(rest);
+                    if used > 0 {
+                        i += used;
+                        if i + 1 < bytes.len() && bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+                            performer.crlf();
+                            i += 2;
+                        }
+                        continue;
+                    }
+                    // Fallback: printable UTF-8 up to the next control character.
                     let run = control_position(rest);
                     let valid = match std::str::from_utf8(&rest[..run]) {
                         Ok(text) => {
@@ -289,6 +359,10 @@ impl Parser {
                         continue;
                     }
                     // Invalid or truncated sequence: fall through to the state machine.
+                    break;
+                }
+                if i >= bytes.len() {
+                    break;
                 }
             } else if self.state == State::DcsPassthrough {
                 let rest = &bytes[i..];
@@ -549,7 +623,15 @@ impl Parser {
     /// Parses a complete CSI sequence without intermediates in one pass, which
     /// covers nearly all SGR and cursor movement traffic. Returns the bytes
     /// consumed after `ESC [`, or `None` to fall back to the state machine.
+    #[inline(always)]
     fn fast_csi<P: Perform>(&mut self, p: &mut P, rest: &[u8]) -> Option<usize> {
+        if let Some(used) = p.csi_sgr_raw(rest) {
+            return Some(used);
+        }
+        self.fast_csi_general(p, rest)
+    }
+
+    fn fast_csi_general<P: Perform>(&mut self, p: &mut P, rest: &[u8]) -> Option<usize> {
         self.params.clear();
         self.intermediate_len = 0;
         self.ignoring = false;
@@ -749,25 +831,22 @@ fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
 }
 
 /// Length of the leading run of printable ASCII bytes (`0x20..=0x7e`).
-#[inline]
+#[inline(always)]
 fn printable_ascii_len(bytes: &[u8]) -> usize {
-    // Only the SSE2 path advances `i`. Elsewhere, like Apple Silicon, LLVM
-    // vectorizes the byte loop as well as hand-written NEON did.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-    let mut i = 0;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
     {
         use std::arch::x86_64::{
             _mm_and_si128, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
         };
-        // SAFETY: SSE2 is part of the x86_64 baseline. Loads are unaligned and
-        // stay in bounds because `i + 16 <= len`.
+        let mut i = 0;
+        let len = bytes.len();
+        // Inline SSE2 avoids non-inlined AVX2 calls and `vzeroupper` stalls on short runs.
+        // SAFETY: SSE2 is part of the x86_64 baseline; loads stay in bounds (`i + 16 <= len`).
         unsafe {
             let low = _mm_set1_epi8(0x1f);
             let high = _mm_set1_epi8(0x7f);
-            while i + 16 <= bytes.len() {
+            while i + 16 <= len {
                 let block = _mm_loadu_si128(bytes.as_ptr().add(i).cast());
-                // Signed compares: bytes of 0x80 and above are negative and fail `> 0x1f`.
                 let printable = _mm_and_si128(_mm_cmpgt_epi8(block, low), _mm_cmplt_epi8(block, high));
                 let mask = _mm_movemask_epi8(printable) as u32;
                 if mask != 0xffff {
@@ -776,28 +855,30 @@ fn printable_ascii_len(bytes: &[u8]) -> usize {
                 i += 16;
             }
         }
+        i + bytes[i..].iter().position(|&b| !(0x20..0x7f).contains(&b)).unwrap_or(len - i)
     }
-    i + bytes[i..].iter().position(|&b| !(0x20..0x7f).contains(&b)).unwrap_or(bytes.len() - i)
+    #[cfg(not(all(target_arch = "x86_64", not(miri), not(kani))))]
+    {
+        bytes.iter().position(|&b| !(0x20..0x7f).contains(&b)).unwrap_or(bytes.len())
+    }
 }
 
 /// Index of the first C0 control or DEL byte, or the length when there is none.
-#[inline]
+#[inline(always)]
 fn control_position(bytes: &[u8]) -> usize {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-    let mut i = 0;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
     {
         use std::arch::x86_64::{
             _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
         };
-        // SAFETY: SSE2 is part of the x86_64 baseline. Loads are unaligned and
-        // stay in bounds because `i + 16 <= len`.
+        let mut i = 0;
+        let len = bytes.len();
+        // SAFETY: SSE2 is part of the x86_64 baseline; loads stay in bounds (`i + 16 <= len`).
         unsafe {
             let c0_max = _mm_set1_epi8(0x1f);
             let del = _mm_set1_epi8(0x7f);
-            while i + 16 <= bytes.len() {
+            while i + 16 <= len {
                 let block = _mm_loadu_si128(bytes.as_ptr().add(i).cast());
-                // Unsigned `byte <= 0x1f` is `min(byte, 0x1f) == byte`.
                 let c0 = _mm_cmpeq_epi8(_mm_min_epu8(block, c0_max), block);
                 let mask = _mm_movemask_epi8(_mm_or_si128(c0, _mm_cmpeq_epi8(block, del))) as u32;
                 if mask != 0 {
@@ -806,8 +887,12 @@ fn control_position(bytes: &[u8]) -> usize {
                 i += 16;
             }
         }
+        i + bytes[i..].iter().position(|&b| b < 0x20 || b == 0x7f).unwrap_or(len - i)
     }
-    i + bytes[i..].iter().position(|&b| b < 0x20 || b == 0x7f).unwrap_or(bytes.len() - i)
+    #[cfg(not(all(target_arch = "x86_64", not(miri), not(kani))))]
+    {
+        bytes.iter().position(|&b| b < 0x20 || b == 0x7f).unwrap_or(bytes.len())
+    }
 }
 
 #[cfg(test)]

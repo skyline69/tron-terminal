@@ -59,7 +59,7 @@ export const SITE = {
   troubleshootingUrl: "https://github.com/skyline69/tron-terminal/wiki/Troubleshooting",
   title: "tron | GPU terminal emulator in Rust",
   description:
-    "tron is a GPU-accelerated Rust terminal emulator for Linux and macOS. Starts in 36 ms with wgpu shaders, harfrust shaping, Kitty graphics, and formal proofs.",
+    "tron is a GPU-accelerated Rust terminal emulator for Linux and macOS. Starts in 5 ms with wgpu shaders, harfrust shaping, Kitty graphics, and formal proofs.",
   ogImagePath: "/og-card.png",
   ogImageWidth: 1200,
   ogImageHeight: 630,
@@ -72,7 +72,7 @@ export const SITE = {
 export const HERO = {
   headline: "Run your shell on the GPU",
   subline:
-    "tron is a Rust terminal emulator for Linux and macOS. It opens in 36 ms and stays out of your way.",
+    "tron is a Rust terminal emulator for Linux and macOS. It opens in 5 ms and stays out of your way.",
   ctaLabel: "Install tron",
   ctaHref: "#install",
 } as const;
@@ -109,30 +109,30 @@ export const BENCHMARKS: readonly BenchmarkRow[] = [
   {
     workload: "Launch until a command runs",
     note: "Cold start to first shell command",
-    tronMs: 36,
-    alacrittyMs: 119,
-    ghosttyMs: 385,
+    tronMs: 5,
+    alacrittyMs: 134,
+    ghosttyMs: 337,
   },
   {
     workload: "Unicode and CJK, 31 MiB",
     note: "Wide glyphs and UTF-8 parsing",
-    tronMs: 340,
-    alacrittyMs: 403,
-    ghosttyMs: 379,
+    tronMs: 329,
+    alacrittyMs: 462,
+    ghosttyMs: 401,
   },
   {
     workload: "True color SGR, 44 MiB",
     note: "24-bit color escape sequences",
-    tronMs: 562,
-    alacrittyMs: 589,
-    ghosttyMs: 1157,
+    tronMs: 511,
+    alacrittyMs: 661,
+    ghosttyMs: 1161,
   },
   {
     workload: "Plain ASCII, 54 MiB",
     note: "Bulk throughput at 100x30",
-    tronMs: 690,
-    alacrittyMs: 752,
-    ghosttyMs: 730,
+    tronMs: 624,
+    alacrittyMs: 844,
+    ghosttyMs: 769,
   },
 ];
 
@@ -392,23 +392,23 @@ export const CRATES: readonly CrateEntry[] = [
 export const VERIFICATION_LAYERS: readonly VerificationLayer[] = [
   {
     tool: "TLA+",
-    target: "3 models",
-    scope: "Lock-ordering, fair-unlock snapshot handoff, per-session redraw liveness, and tmux -CC invariants.",
+    target: "4 models",
+    scope: "Lock-ordering, fair-unlock snapshot handoff, PTY pipe handoff, per-session redraw liveness, and tmux -CC invariants.",
   },
   {
     tool: "Lean 4",
-    target: "20 theorems, 0 sorry",
-    scope: "Scroll and scrollback snapshots, forward/reverse GPU ring rotation, Row::occupied, paste sanitization, and blink holds.",
+    target: "25 theorems, 0 sorry",
+    scope: "Scroll/scrollback snapshots, slab-ring reclamation, deferred clear, GPU ring rotation & bit-packing, Row::occupied, paste sanitization, and blink holds.",
   },
   {
     tool: "Kani",
-    target: "15 harnesses",
+    target: "18 harnesses",
     scope: "Bounded model checking across tron-core, tron-render, and tron.",
   },
   {
     tool: "Loom + Miri",
     target: "Concurrency & UB",
-    scope: "Exhaustive SyncHandoff thread interleavings and stacked-borrows checks on unsafe paths.",
+    scope: "Exhaustive SyncHandoff and PtyPipe thread interleavings and stacked-borrows checks on unsafe paths.",
   },
   {
     tool: "libFuzzer",

@@ -701,6 +701,158 @@ pub fn is_closed_error(error: &io::Error) -> bool {
     error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
 }
 
+/// Switches a PTY master file handle to non-blocking mode (`O_NONBLOCK`).
+///
+/// Because `reader()` and `writer()` duplicate the same open file description,
+/// callers using `set_nonblocking` must also write via [`write_all_nonblocking`].
+pub fn set_nonblocking(file: &File) -> io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(file)?;
+    if !flags.contains(OFlags::NONBLOCK) {
+        rustix::fs::fcntl_setfl(file, flags | OFlags::NONBLOCK)?;
+    }
+    Ok(())
+}
+
+/// Persistent readiness waiter for a non-blocking PTY reader.
+///
+/// On Linux this keeps a single level-triggered `epoll` registration on the PTY
+/// master for the lifetime of the reader, eliminating per-call `poll()` waitqueue
+/// setup/teardown against `n_tty` (`tty->read_wait`). On macOS this keeps a
+/// persistent `kqueue` `EVFILT_READ` registration.
+pub struct ReadWaiter {
+    // Dropped before `file` so the registered fd always outlives the waiter.
+    #[cfg(target_os = "linux")]
+    epoll: OwnedFd,
+    #[cfg(target_os = "macos")]
+    kqueue: OwnedFd,
+    file: File,
+}
+
+impl ReadWaiter {
+    /// Switches `file` to non-blocking mode and registers persistent read readiness.
+    pub fn new(file: File) -> Result<Self, (File, io::Error)> {
+        if let Err(err) = set_nonblocking(&file) {
+            return Err((file, err));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::event::epoll;
+            let epoll = match epoll::create(epoll::CreateFlags::CLOEXEC) {
+                Ok(fd) => fd,
+                Err(err) => return Err((file, io::Error::from(err))),
+            };
+            if let Err(err) = epoll::add(&epoll, &file, epoll::EventData::new_u64(0), epoll::EventFlags::IN) {
+                return Err((file, io::Error::from(err)));
+            }
+            Ok(Self { epoll, file })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use rustix::event::kqueue::{self, Event, EventFilter, EventFlags};
+            use std::os::fd::AsRawFd;
+            let kqueue = match kqueue::kqueue() {
+                Ok(fd) => fd,
+                Err(err) => return Err((file, io::Error::from(err))),
+            };
+            let _ = rustix::io::fcntl_setfd(&kqueue, rustix::io::FdFlags::CLOEXEC);
+            let change = [Event::new(
+                EventFilter::Read(file.as_raw_fd()),
+                EventFlags::ADD | EventFlags::ENABLE,
+                std::ptr::null_mut(),
+            )];
+            let mut empty: [Event; 0] = [];
+            // SAFETY: `self.file` stays owned inside `Self` and drops after `self.kqueue`.
+            let register = unsafe { kqueue::kevent(&kqueue, &change, &mut empty[..], None) };
+            if let Err(err) = register {
+                return Err((file, io::Error::from(err)));
+            }
+            Ok(Self { kqueue, file })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Ok(Self { file })
+        }
+    }
+
+    /// Reads available bytes from the non-blocking PTY master.
+    #[inline]
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read;
+        self.file.read(buf)
+    }
+
+    /// Blocks until the PTY master is readable, hung up, or errored (retrying `EINTR`).
+    #[inline]
+    pub fn wait_readable(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::event::epoll;
+            let mut events = [std::mem::MaybeUninit::<epoll::Event>::uninit(); 1];
+            loop {
+                match epoll::wait(&self.epoll, &mut events[..], None) {
+                    Ok(_) => return Ok(()),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use rustix::event::kqueue;
+            let mut events = [std::mem::MaybeUninit::<kqueue::Event>::uninit(); 1];
+            loop {
+                // SAFETY: `self.file` is kept alive inside `self` until after `self.kqueue` drops.
+                match unsafe { kqueue::kevent(&self.kqueue, &[], &mut events[..], None) } {
+                    Ok(_) => return Ok(()),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            poll_readable(&self.file)
+        }
+    }
+}
+
+/// Blocks until `file` is readable, hung up, or errored (retrying `EINTR`).
+pub fn poll_readable(file: &File) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        let mut fds = [PollFd::new(file, PollFlags::IN)];
+        match poll(&mut fds, None) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
+/// Writes all of `data` to `file`, waiting with `poll(POLLOUT)` on `WouldBlock`
+/// so writing works cleanly even when `O_NONBLOCK` is enabled on the PTY master.
+pub fn write_all_nonblocking(file: &mut File, mut data: &[u8]) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use std::io::Write;
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(n) => data = &data[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => loop {
+                let mut fds = [PollFd::new(&*file, PollFlags::OUT)];
+                match poll(&mut fds, None) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(poll_err) => return Err(io::Error::from(poll_err)),
+                }
+            },
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,6 +990,55 @@ mod tests {
             }
         }
         assert_eq!(String::from_utf8_lossy(&output), "cols=97");
+    }
+
+    #[test]
+    fn nonblocking_read_and_write_handle_large_bursts() {
+        let options = SpawnOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "stty raw -echo; printf R; dd bs=1024 count=64 iflag=fullblock 2>/dev/null".into()],
+            ..Default::default()
+        };
+        let pty = Pty::spawn(&options, WindowSize { cols: 80, rows: 24, ..Default::default() }).expect("spawn");
+        let mut reader = ReadWaiter::new(pty.reader().unwrap()).expect("read waiter");
+        let mut writer = pty.writer().unwrap();
+
+        // Wait until the child has switched the PTY to raw -echo before writing.
+        let mut ready = [0u8; 1];
+        loop {
+            reader.wait_readable().unwrap();
+            match reader.read(&mut ready) {
+                Ok(1) if ready[0] == b'R' => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        let payload: Vec<u8> = (0..(64 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+        let expected = payload.clone();
+        let writer_thread = std::thread::spawn(move || {
+            write_all_nonblocking(&mut writer, &payload).expect("nonblocking write_all");
+        });
+
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buf = [0u8; 8192];
+        while received.len() < expected.len() {
+            reader.wait_readable().unwrap();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if is_closed_error(&e) => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        writer_thread.join().unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
     }
 
     #[cfg(target_os = "macos")]

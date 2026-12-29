@@ -17,7 +17,7 @@ pub mod text;
 
 pub use cell::{Cell, Color, ColorKind, Extended, ExtendedTable, Flags, TextSize};
 pub use graphics::{Graphics, Image, PLACEHOLDER, PlaceholderCell, Placement, placeholder_cell};
-pub use grid::{Grid, LineSize, Row};
+pub use grid::{Grid, LineSize, Row, RowRef};
 pub use palette::Palette;
 pub use parser::{Params, Parser, Perform};
 pub use selection::{Point, Selection, SelectionKind, SelectionRange};

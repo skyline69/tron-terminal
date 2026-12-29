@@ -23,7 +23,7 @@ use fontique::{
     QueryFamily, QueryStatus, SourceCache, Synthesis,
 };
 #[cfg(not(target_os = "macos"))]
-use fontique::{FallbackKey, Script};
+use fontique::{FallbackKey, Script, SourceKind};
 use swash::proxy::CharmapProxy;
 use swash::scale::image::{Content, Image as SwashImage};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
@@ -260,6 +260,8 @@ pub struct FontSystem {
     size_px: f32,
     hint: bool,
     metrics: CellMetrics,
+    #[cfg(not(target_os = "macos"))]
+    system_fonts_loaded: bool,
     #[cfg(target_os = "macos")]
     system_fallback: SystemFallback,
     #[cfg(target_os = "macos")]
@@ -285,21 +287,17 @@ struct SystemFallback {
 }
 
 /// Read-only `MAP_PRIVATE` mapping of a font file so system fonts (including
-/// 183 MB Apple Color Emoji) use clean shared pages with zero dirty heap RAM.
-#[cfg(target_os = "macos")]
+/// large color emoji fonts) use clean shared pages with zero dirty heap RAM.
 struct MappedFont {
     ptr: *mut std::ffi::c_void,
     len: usize,
 }
 
-#[cfg(target_os = "macos")]
 // SAFETY: read-only private file mapping; bytes stay valid and immutable until `Drop`.
 unsafe impl Send for MappedFont {}
-#[cfg(target_os = "macos")]
 // SAFETY: read-only private file mapping; bytes stay valid and immutable until `Drop`.
 unsafe impl Sync for MappedFont {}
 
-#[cfg(target_os = "macos")]
 impl MappedFont {
     fn open(path: &std::path::Path) -> std::io::Result<Self> {
         use rustix::mm::{MapFlags, ProtFlags, mmap};
@@ -309,14 +307,13 @@ impl MappedFont {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty font file"));
         }
         // SAFETY: mapping a read-only private view of an open file descriptor;
-        // unmapped in `Drop`. System font files are immutable on macOS.
+        // unmapped in `Drop`.
         let ptr = unsafe { mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::PRIVATE, &file, 0) }
             .map_err(std::io::Error::from)?;
         Ok(Self { ptr, len })
     }
 }
 
-#[cfg(target_os = "macos")]
 impl AsRef<[u8]> for MappedFont {
     fn as_ref(&self) -> &[u8] {
         // SAFETY: `self.ptr` is valid for `self.len` read-only bytes for the lifetime of `self`.
@@ -324,7 +321,6 @@ impl AsRef<[u8]> for MappedFont {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for MappedFont {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` and `self.len` came directly from `rustix::mm::mmap`.
@@ -346,10 +342,10 @@ struct FontFile {
 impl FontSystem {
     /// Loads `family` at `size_pt` points for a display with `scale_factor`.
     pub fn new(family: &str, size_pt: f32, scale_factor: f64) -> Result<Self, FontError> {
-        #[cfg(target_os = "macos")]
+        // Start without scanning system fonts on Linux as well: a warm on-disk
+        // primary-font cache resolves the 4 primary styles in <0.2 ms via direct
+        // mmap, deferring fontconfig/dlopen until a fallback miss or cache miss.
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        #[cfg(not(target_os = "macos"))]
-        let collection = shared_linux_collection();
         let mut system = Self {
             collection,
             source_cache: SourceCache::default(),
@@ -388,6 +384,8 @@ impl FontSystem {
                 underline_thickness: 1,
                 strikeout_position: 1,
             },
+            #[cfg(not(target_os = "macos"))]
+            system_fonts_loaded: false,
             #[cfg(target_os = "macos")]
             system_fallback: SystemFallback::default(),
             #[cfg(target_os = "macos")]
@@ -399,8 +397,19 @@ impl FontSystem {
         Ok(system)
     }
 
+    /// Attaches the shared system fontconfig collection lazily on first cache miss
+    /// or fallback query on Linux.
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_system_collection(&mut self) {
+        if !self.system_fonts_loaded {
+            self.collection = shared_linux_collection();
+            self.system_fonts_loaded = true;
+        }
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn ensure_family(&mut self, name: &str) -> Option<FamilyId> {
+        self.ensure_system_collection();
         self.collection.family_id(name)
     }
 
@@ -516,9 +525,30 @@ impl FontSystem {
 
     /// Resolves the primary face of each style from the configured families.
     fn reload_faces(&mut self) -> Result<(), FontError> {
+        #[cfg(not(target_os = "macos"))]
+        let cache_key = linux_cache_key(&self.family, &self.style_families);
+        #[cfg(not(target_os = "macos"))]
+        let cache_stamp = if !self.system_fonts_loaded && cache_key.is_some() {
+            let stamp = linux_fontconfig_stamp();
+            if let Some(key) = cache_key.as_deref()
+                && self.try_load_linux_cache(key, stamp)
+            {
+                self.reset_face_caches();
+                return Ok(());
+            }
+            Some(stamp)
+        } else {
+            None
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        self.ensure_system_collection();
+
         // Resolve the configured family once without eagerly loading Menlo on macOS
         // unless the configured family fails to match a style.
         let base_families = self.families(false);
+        #[cfg(not(target_os = "macos"))]
+        let mut resolved_cache: Vec<LinuxCachedFace> = Vec::with_capacity(4);
         for style in [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic] {
             let mut families = Vec::with_capacity(base_families.len() + 1);
             if let Some(name) = self.style_families[style as usize].clone() {
@@ -528,6 +558,17 @@ impl FontSystem {
                 }
             }
             families.extend_from_slice(&base_families);
+            #[cfg(not(target_os = "macos"))]
+            let (face, cached) = {
+                let res = self.query_with_meta(&families, style, None).or_else(|| {
+                    let mut mono = Vec::with_capacity(1);
+                    self.push_monospace(&mut mono);
+                    self.query_with_meta(&mono, style, None)
+                });
+                let (face, meta) = res.ok_or_else(|| FontError::NotFound(self.family.clone()))?;
+                (face, meta)
+            };
+            #[cfg(target_os = "macos")]
             let face = self
                 .query(&families, style, None)
                 .or_else(|| {
@@ -537,7 +578,25 @@ impl FontSystem {
                 })
                 .ok_or_else(|| FontError::NotFound(self.family.clone()))?;
             self.primary[style as usize] = face;
+            #[cfg(not(target_os = "macos"))]
+            if let Some(entry) = cached {
+                resolved_cache.push(entry);
+            }
         }
+        #[cfg(not(target_os = "macos"))]
+        if resolved_cache.len() == 4
+            && let Some(key) = cache_key.as_deref()
+        {
+            let stamp = cache_stamp.unwrap_or_else(linux_fontconfig_stamp);
+            if let Ok(entries) = <[LinuxCachedFace; 4]>::try_from(resolved_cache) {
+                save_linux_font_cache(key, stamp, &entries);
+            }
+        }
+        self.reset_face_caches();
+        Ok(())
+    }
+
+    fn reset_face_caches(&mut self) {
         self.glyphs.clear();
         for list in &mut self.fallback_faces {
             list.clear();
@@ -548,7 +607,6 @@ impl FontSystem {
         self.invalidate_ascii_tables();
         #[cfg(target_os = "macos")]
         self.system_fallback.faces.clear();
-        Ok(())
     }
 
     fn invalidate_ascii_tables(&mut self) {
@@ -575,10 +633,52 @@ impl FontSystem {
 
     fn build_ascii_table(&mut self, style: Style) -> AsciiTable {
         let face = self.primary[style as usize];
-        let has_sub = {
+        let mut glyphs = [None; 96];
+        for b in 0x21u8..=0x7eu8 {
+            glyphs[(b - 0x20) as usize] = self.map(face, b as char);
+        }
+
+        let (has_morx, has_gsub, analysis) = {
             let font = self.faces[face as usize].font_ref();
-            font.table(swash::tag_from_bytes(b"GSUB")).is_some() || font.table(swash::tag_from_bytes(b"morx")).is_some()
+            let has_morx = font.table(swash::tag_from_bytes(b"morx")).is_some();
+            let gsub = font.table(swash::tag_from_bytes(b"GSUB"));
+            let gpos = font.table(swash::tag_from_bytes(b"GPOS"));
+            let analysis = if !has_morx { analyze_ascii_opentype(gsub, gpos, &glyphs, &self.features) } else { None };
+            (has_morx, gsub.is_some(), analysis)
         };
+
+        let mut shaped = Vec::new();
+        if let Some(info) = analysis {
+            // Only shape individual ASCII chars that are actually covered by an active GSUB lookup.
+            if info.single_sub_mask != 0 {
+                for b in 0x21u8..=0x7eu8 {
+                    if (info.single_sub_mask & (1u128 << b)) != 0 {
+                        let buf = [b];
+                        let text = std::str::from_utf8(&buf).expect("ASCII");
+                        self.shape_directional(face, text, false, &mut shaped);
+                        glyphs[(b - 0x20) as usize] = if shaped.len() == 1
+                            && shaped[0].glyph.glyph != 0
+                            && shaped[0].x_offset == 0.0
+                            && shaped[0].y_offset == 0.0
+                        {
+                            Some(shaped[0].glyph)
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+            let mut safe_mask = 0u128;
+            for b in 0x21u8..=0x7eu8 {
+                if glyphs[(b - 0x20) as usize].is_some() && (info.unsafe_mask & (1u128 << b)) == 0 {
+                    safe_mask |= 1u128 << b;
+                }
+            }
+            return AsciiTable { face, glyphs, safe_mask };
+        }
+
+        // Conservative fallback for AAT `morx`, active GPOS `kern`/`dist`, or unusual GSUB subtables.
+        let has_sub = has_gsub || has_morx;
         let disables = |tag: &[u8; 4]| {
             let tag = harfrust::Tag::new(tag);
             self.features.iter().any(|f| f.tag == tag && f.value == 0)
@@ -586,23 +686,21 @@ impl FontSystem {
         let has_enabled_custom = self.features.iter().any(|f| f.value != 0);
         let ligatures_off = disables(b"calt") && disables(b"liga") && disables(b"dlig") && !has_enabled_custom;
 
-        let mut glyphs = [None; 96];
-        let mut shaped = Vec::new();
-        for b in 0x21u8..=0x7eu8 {
-            let idx = (b - 0x20) as usize;
-            if has_sub {
+        if has_sub {
+            for b in 0x21u8..=0x7eu8 {
+                let idx = (b - 0x20) as usize;
                 let buf = [b];
                 let text = std::str::from_utf8(&buf).expect("ASCII");
                 self.shape_directional(face, text, false, &mut shaped);
-                if shaped.len() == 1
+                glyphs[idx] = if shaped.len() == 1
                     && shaped[0].glyph.glyph != 0
                     && shaped[0].x_offset == 0.0
                     && shaped[0].y_offset == 0.0
                 {
-                    glyphs[idx] = Some(shaped[0].glyph);
-                }
-            } else {
-                glyphs[idx] = self.map(face, b as char);
+                    Some(shaped[0].glyph)
+                } else {
+                    None
+                };
             }
         }
 
@@ -848,6 +946,12 @@ impl FontSystem {
 
     /// Face used to render `ch` in `style`, after fallback.
     pub fn face_for(&mut self, ch: char, style: Style) -> u32 {
+        if (0x21..=0x7e).contains(&u32::from(ch))
+            && let Some(table) = &self.ascii_tables[style as usize]
+            && table.glyph(ch as u8).is_some()
+        {
+            return table.face;
+        }
         self.glyph(ch, style).map_or(self.primary[style as usize], |key| key.face)
     }
 
@@ -983,14 +1087,45 @@ impl FontSystem {
 
     fn query(&mut self, families: &[QueryFamily<'_>], style: Style, ch: Option<char>) -> Option<u32> {
         #[cfg(not(target_os = "macos"))]
+        {
+            self.query_with_meta(families, style, ch).map(|(face, _)| face)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut found: Option<(Blob<u8>, u32, Synthesis)> = None;
+            let mut query = self.collection.query(&mut self.source_cache);
+            query.set_families(families.iter().copied());
+            query.set_attributes(style.attributes());
+            query.matches_with(|font| {
+                if let Some(ch) = ch {
+                    let covered = font.in_unicode_range(ch)
+                        && font.charmap().is_some_and(|cm| cm.map(ch).is_some_and(|g| g != 0));
+                    if !covered {
+                        return QueryStatus::Continue;
+                    }
+                }
+                found = Some((font.blob.clone(), font.index, font.synthesis));
+                QueryStatus::Stop
+            });
+            drop(query);
+            let (blob, index, synthesis) = found?;
+            self.intern_face(blob, index, synthesis)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn query_with_meta(
+        &mut self,
+        families: &[QueryFamily<'_>],
+        style: Style,
+        ch: Option<char>,
+    ) -> Option<(u32, Option<LinuxCachedFace>)> {
+        self.ensure_system_collection();
         let fallback_script = ch.map(|c| self.script_of(c));
-        let mut found: Option<(Blob<u8>, u32, Synthesis)> = None;
+        let mut found = None;
         let mut query = self.collection.query(&mut self.source_cache);
         query.set_families(families.iter().copied());
         query.set_attributes(style.attributes());
-        // After the families, the system's fallback fonts for the character's
-        // script. On macOS, Core Text handles fallback directly.
-        #[cfg(not(target_os = "macos"))]
         if let Some(script) = fallback_script {
             query.set_fallbacks(FallbackKey::new(script, None));
         }
@@ -1002,12 +1137,64 @@ impl FontSystem {
                     return QueryStatus::Continue;
                 }
             }
-            found = Some((font.blob.clone(), font.index, font.synthesis));
+            found = Some((font.family, font.blob.clone(), font.index, font.synthesis));
             QueryStatus::Stop
         });
         drop(query);
-        let (blob, index, synthesis) = found?;
-        self.intern_face(blob, index, synthesis)
+        let ((fam_id, font_idx), blob, index, synthesis) = found?;
+        let cached = self.collection.family(fam_id).and_then(|fam| {
+            let info = fam.fonts().get(font_idx)?;
+            let SourceKind::Path(path) = info.source().kind() else { return None };
+            let (mtime_secs, mtime_nanos, len) = file_mtime_and_len(path)?;
+            let variations = synthesis.variation_settings().map(|(tag, value)| (tag.to_bytes(), value)).collect();
+            Some(LinuxCachedFace {
+                path: path.to_path_buf(),
+                index,
+                embolden: synthesis.embolden(),
+                skew: synthesis.skew(),
+                variations,
+                mtime_secs,
+                mtime_nanos,
+                len,
+            })
+        });
+        let face = self.intern_face(blob, index, synthesis)?;
+        Some((face, cached))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn try_load_linux_cache(&mut self, key: &str, stamp: u64) -> bool {
+        let Some(entries) = load_linux_font_cache(key, stamp) else {
+            return false;
+        };
+        let mut blobs: HashMap<std::path::PathBuf, Blob<u8>> = HashMap::default();
+        let mut loaded = [0u32; 4];
+        for (i, entry) in entries.iter().enumerate() {
+            let Some((mtime_secs, mtime_nanos, len)) = file_mtime_and_len(&entry.path) else {
+                return false;
+            };
+            if mtime_secs != entry.mtime_secs || mtime_nanos != entry.mtime_nanos || len != entry.len {
+                return false;
+            }
+            let blob = match blobs.get(&entry.path) {
+                Some(b) => b.clone(),
+                None => {
+                    let Ok(mapped) = MappedFont::open(&entry.path) else {
+                        return false;
+                    };
+                    let b = Blob::new(Arc::new(mapped));
+                    blobs.insert(entry.path.clone(), b.clone());
+                    b
+                }
+            };
+            let Some(face) = self.intern_face_raw(blob, entry.index, entry.embolden, entry.skew, &entry.variations)
+            else {
+                return false;
+            };
+            loaded[i] = face;
+        }
+        self.primary = loaded;
+        true
     }
 
     /// Other systems have no fallback beyond fontique's.
@@ -1085,15 +1272,24 @@ impl FontSystem {
     }
 
     fn intern_face(&mut self, blob: Blob<u8>, index: u32, synthesis: Synthesis) -> Option<u32> {
-        let embolden = synthesis.embolden();
-        let skew = synthesis.skew();
-        let has_synth_vars = synthesis.variation_settings().next().is_some();
-        let (variations, id_variations) = if !has_synth_vars && self.variations.is_empty() {
+        let synth_vars: Vec<([u8; 4], f32)> =
+            synthesis.variation_settings().map(|(tag, value)| (tag.to_bytes(), value)).collect();
+        self.intern_face_raw(blob, index, synthesis.embolden(), synthesis.skew(), &synth_vars)
+    }
+
+    fn intern_face_raw(
+        &mut self,
+        blob: Blob<u8>,
+        index: u32,
+        embolden: bool,
+        skew: Option<f32>,
+        synth_vars: &[([u8; 4], f32)],
+    ) -> Option<u32> {
+        let (variations, id_variations) = if synth_vars.is_empty() && self.variations.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             // Axes chosen by the font matcher (for example wght for bold) win over user settings.
-            let mut variations: Vec<([u8; 4], f32)> =
-                synthesis.variation_settings().map(|(tag, value)| (tag.to_bytes(), value)).collect();
+            let mut variations: Vec<([u8; 4], f32)> = synth_vars.to_vec();
             for (tag, value) in &self.variations {
                 if !variations.iter().any(|(t, _)| t == tag) {
                     variations.push((*tag, *value));
@@ -1148,7 +1344,7 @@ impl FontSystem {
         let meta = {
             let face = &mut self.faces[key.face as usize];
             self.cg_rasterizer
-                .rasterize(
+                .rasterize_into(
                     &mut face.core_text,
                     face.path.as_deref(),
                     face.blob.data(),
@@ -1161,23 +1357,23 @@ impl FontSystem {
                     face.skew,
                     face.embolden,
                     self.thicken,
+                    &mut self.raster_image.data,
                 )
-                .map(|glyph| {
+                .map(|(format, width, height, left, top)| {
                     let target = (self.metrics.height as f32 * scale_y).round() as u32;
-                    if glyph.format == GlyphFormat::Color && glyph.height > target && glyph.height > 0 {
+                    if format == GlyphFormat::Color && height > target && height > 0 {
                         let (dw, dh, left, top) = downscale_into(
-                            &glyph.data,
-                            glyph.width,
-                            glyph.height,
-                            glyph.left,
-                            glyph.top,
-                            target as f32 / glyph.height as f32,
+                            &self.raster_image.data,
+                            width,
+                            height,
+                            left,
+                            top,
+                            target as f32 / height as f32,
                             &mut self.downscale_buf,
                         );
                         (GlyphFormat::Color, dw, dh, left, top, true)
                     } else {
-                        self.downscale_buf = glyph.data;
-                        (glyph.format, glyph.width, glyph.height, glyph.left, glyph.top, true)
+                        (format, width, height, left, top, false)
                     }
                 })
         };
@@ -1342,6 +1538,776 @@ fn downscale_into(
         }
     }
     (dw as u32, dh as u32, (left as f32 * scale).round() as i32, (top as f32 * scale).round() as i32)
+}
+
+struct AsciiOpenTypeInfo {
+    /// ASCII bytes (`0x21..=0x7e`) whose mapped glyph appears in an active GSUB Type 1 lookup.
+    single_sub_mask: u128,
+    /// ASCII bytes (`0x21..=0x7e`) that may participate in active multi-glyph or contextual GSUB lookups.
+    unsafe_mask: u128,
+}
+
+#[inline]
+fn ot_u16(data: &[u8], off: usize) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(bytes))
+}
+
+#[inline]
+fn ot_u32(data: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn ot_feature_active(tag: [u8; 4], default_tags: &[[u8; 4]], user: &[harfrust::Feature]) -> bool {
+    let htag = harfrust::Tag::new(&tag);
+    // Last matching user override wins, matching HarfBuzz feature list semantics.
+    if let Some(f) = user.iter().rev().find(|f| f.tag == htag) {
+        return f.value != 0;
+    }
+    default_tags.contains(&tag)
+}
+
+/// Maps glyph IDs to their ASCII byte bitmask (`1u128 << b` for `b in 0x21..=0x7e`).
+struct AsciiGlyphMap {
+    /// Sorted `(glyph_id, byte_mask)` pairs (at most 94 entries).
+    entries: Vec<(u16, u128)>,
+}
+
+impl AsciiGlyphMap {
+    fn from_glyphs(glyphs: &[Option<GlyphKey>; 96]) -> Self {
+        let mut entries: Vec<(u16, u128)> = Vec::with_capacity(94);
+        for b in 0x21u8..=0x7eu8 {
+            if let Some(key) = glyphs[(b - 0x20) as usize] {
+                let bit = 1u128 << b;
+                if let Some(slot) = entries.iter_mut().find(|(g, _)| *g == key.glyph) {
+                    slot.1 |= bit;
+                } else {
+                    entries.push((key.glyph, bit));
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|(g, _)| *g);
+        Self { entries }
+    }
+
+    #[inline]
+    fn mask_for_glyph(&self, gid: u16) -> u128 {
+        self.entries.binary_search_by_key(&gid, |(g, _)| *g).map_or(0, |i| self.entries[i].1)
+    }
+
+    #[inline]
+    fn mask_for_range(&self, start: u16, end: u16) -> u128 {
+        let mut mask = 0u128;
+        let idx = self.entries.partition_point(|(g, _)| *g < start);
+        for &(g, bit) in &self.entries[idx..] {
+            if g > end {
+                break;
+            }
+            mask |= bit;
+        }
+        mask
+    }
+}
+
+fn ot_coverage_ascii_indices(data: &[u8], off: usize, map: &AsciiGlyphMap) -> Option<Vec<(usize, u128)>> {
+    let format = ot_u16(data, off)?;
+    let mut out = Vec::new();
+    match format {
+        1 => {
+            let count = usize::from(ot_u16(data, off + 2)?);
+            for i in 0..count {
+                let gid = ot_u16(data, off + 4 + i * 2)?;
+                let mask = map.mask_for_glyph(gid);
+                if mask != 0 {
+                    out.push((i, mask));
+                }
+            }
+        }
+        2 => {
+            let count = usize::from(ot_u16(data, off + 2)?);
+            for i in 0..count {
+                let rec = off + 4 + i * 6;
+                let start = ot_u16(data, rec)?;
+                let end = ot_u16(data, rec + 2)?;
+                let start_cov_idx = usize::from(ot_u16(data, rec + 4)?);
+                let idx = map.entries.partition_point(|(g, _)| *g < start);
+                for &(g, bit) in &map.entries[idx..] {
+                    if g > end {
+                        break;
+                    }
+                    out.push((start_cov_idx + usize::from(g - start), bit));
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn ot_coverage_mask(data: &[u8], off: usize, map: &AsciiGlyphMap) -> Option<u128> {
+    let format = ot_u16(data, off)?;
+    let mut mask = 0u128;
+    match format {
+        1 => {
+            let count = usize::from(ot_u16(data, off + 2)?);
+            for i in 0..count {
+                let gid = ot_u16(data, off + 4 + i * 2)?;
+                mask |= map.mask_for_glyph(gid);
+            }
+        }
+        2 => {
+            let count = usize::from(ot_u16(data, off + 2)?);
+            for i in 0..count {
+                let rec = off + 4 + i * 6;
+                let start = ot_u16(data, rec)?;
+                let end = ot_u16(data, rec + 2)?;
+                mask |= map.mask_for_range(start, end);
+            }
+        }
+        _ => return None,
+    }
+    Some(mask)
+}
+
+fn ot_classdef_mask(data: &[u8], off: usize, map: &AsciiGlyphMap) -> Option<u128> {
+    let format = ot_u16(data, off)?;
+    let mut mask = 0u128;
+    match format {
+        1 => {
+            let start = ot_u16(data, off + 2)?;
+            let count = usize::from(ot_u16(data, off + 4)?);
+            for i in 0..count {
+                if ot_u16(data, off + 6 + i * 2)? != 0
+                    && let Some(gid) = start.checked_add(i as u16)
+                {
+                    mask |= map.mask_for_glyph(gid);
+                }
+            }
+        }
+        2 => {
+            let count = usize::from(ot_u16(data, off + 2)?);
+            for i in 0..count {
+                let rec = off + 4 + i * 6;
+                let start = ot_u16(data, rec)?;
+                let end = ot_u16(data, rec + 2)?;
+                let class = ot_u16(data, rec + 4)?;
+                if class != 0 {
+                    mask |= map.mask_for_range(start, end);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(mask)
+}
+
+fn ot_active_feature_indices(data: &[u8], default_tags: &[[u8; 4]], user: &[harfrust::Feature]) -> Option<Vec<usize>> {
+    let script_list_off = usize::from(ot_u16(data, 4)?);
+    let feature_list_off = usize::from(ot_u16(data, 6)?);
+    let feature_count = usize::from(ot_u16(data, feature_list_off)?);
+
+    let mut active = vec![false; feature_count];
+    // Pure ASCII runs always shape under script `DFLT` or `latn` with the default
+    // language system (never regional `locl` tags like `TRK`/`NLD`/`CAT`).
+    let script_count = usize::from(ot_u16(data, script_list_off)?);
+    let mut matched_script = false;
+    for i in 0..script_count {
+        let rec = script_list_off + 2 + i * 6;
+        let tag: [u8; 4] = data.get(rec..rec + 4)?.try_into().ok()?;
+        if tag != *b"DFLT" && tag != *b"latn" {
+            continue;
+        }
+        let s_off = script_list_off + usize::from(ot_u16(data, rec + 4)?);
+        let default_lang = usize::from(ot_u16(data, s_off)?);
+        if default_lang == 0 {
+            continue;
+        }
+        matched_script = true;
+        let lang_off = s_off + default_lang;
+        let req = usize::from(ot_u16(data, lang_off + 2)?);
+        if req < feature_count {
+            active[req] = true;
+        }
+        let feat_idx_count = usize::from(ot_u16(data, lang_off + 4)?);
+        for j in 0..feat_idx_count {
+            let f_idx = usize::from(ot_u16(data, lang_off + 6 + j * 2)?);
+            if f_idx >= feature_count {
+                continue;
+            }
+            let f_rec = feature_list_off + 2 + f_idx * 6;
+            let f_tag: [u8; 4] = data.get(f_rec..f_rec + 4)?.try_into().ok()?;
+            if ot_feature_active(f_tag, default_tags, user) {
+                active[f_idx] = true;
+            }
+        }
+    }
+
+    if !matched_script {
+        for (idx, slot) in active.iter_mut().enumerate() {
+            let rec = feature_list_off + 2 + idx * 6;
+            let tag: [u8; 4] = data.get(rec..rec + 4)?.try_into().ok()?;
+            if ot_feature_active(tag, default_tags, user) {
+                *slot = true;
+            }
+        }
+    }
+
+    let mut lookups = Vec::new();
+    for (idx, &is_active) in active.iter().enumerate() {
+        if !is_active {
+            continue;
+        }
+        let f_off = feature_list_off + usize::from(ot_u16(data, feature_list_off + 2 + idx * 6 + 4)?);
+        let l_count = usize::from(ot_u16(data, f_off + 2)?);
+        for j in 0..l_count {
+            lookups.push(usize::from(ot_u16(data, f_off + 4 + j * 2)?));
+        }
+    }
+    lookups.sort_unstable();
+    lookups.dedup();
+    Some(lookups)
+}
+
+/// Inspects OpenType `GSUB` and `GPOS` tables to determine precisely which
+/// printable ASCII bytes are unaffected by active ligature/contextual/positioning
+/// features. Returns `None` to fall back to HarfBuzz probing when active GPOS
+/// kerning/positioning is present or a subtable format cannot be analyzed.
+fn analyze_ascii_opentype(
+    gsub: Option<&[u8]>,
+    gpos: Option<&[u8]>,
+    glyphs: &[Option<GlyphKey>; 96],
+    user_features: &[harfrust::Feature],
+) -> Option<AsciiOpenTypeInfo> {
+    const GPOS_DEFAULTS: &[[u8; 4]] = &[*b"kern", *b"dist", *b"curs", *b"abvm", *b"blwm"];
+    const GSUB_DEFAULTS: &[[u8; 4]] =
+        &[*b"ccmp", *b"locl", *b"rlig", *b"calt", *b"clig", *b"liga", *b"rclt", *b"rvrn", *b"ltra", *b"ltrm"];
+
+    // If GPOS has any active non-mark positioning feature, fall back to probing.
+    if let Some(gpos_data) = gpos {
+        let gpos_lookups = ot_active_feature_indices(gpos_data, GPOS_DEFAULTS, user_features)?;
+        if !gpos_lookups.is_empty() {
+            return None;
+        }
+    }
+
+    let Some(data) = gsub else {
+        return Some(AsciiOpenTypeInfo { single_sub_mask: 0, unsafe_mask: 0 });
+    };
+
+    let map = AsciiGlyphMap::from_glyphs(glyphs);
+    let active_lookups = ot_active_feature_indices(data, GSUB_DEFAULTS, user_features)?;
+    if active_lookups.is_empty() {
+        return Some(AsciiOpenTypeInfo { single_sub_mask: 0, unsafe_mask: 0 });
+    }
+
+    let lookup_list_off = usize::from(ot_u16(data, 8)?);
+    let lookup_count = usize::from(ot_u16(data, lookup_list_off)?);
+    let mut single_sub_mask = 0u128;
+    let mut unsafe_mask = 0u128;
+    let mut has_multi_lookup = false;
+
+    for lookup_idx in active_lookups {
+        if lookup_idx >= lookup_count {
+            return None;
+        }
+        let l_off = lookup_list_off + usize::from(ot_u16(data, lookup_list_off + 2 + lookup_idx * 2)?);
+        let l_type = ot_u16(data, l_off)?;
+        let sub_count = usize::from(ot_u16(data, l_off + 4)?);
+        for s in 0..sub_count {
+            let mut st_off = l_off + usize::from(ot_u16(data, l_off + 6 + s * 2)?);
+            let mut st_type = l_type;
+            if st_type == 7 {
+                // Extension Substitution (format 1)
+                if ot_u16(data, st_off)? != 1 {
+                    return None;
+                }
+                st_type = ot_u16(data, st_off + 2)?;
+                st_off = st_off.checked_add(ot_u32(data, st_off + 4)? as usize)?;
+            }
+            match st_type {
+                1 => {
+                    let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                    single_sub_mask |= ot_coverage_mask(data, cov_off, &map)?;
+                }
+                2 | 3 => {
+                    has_multi_lookup = true;
+                    let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                    unsafe_mask |= ot_coverage_mask(data, cov_off, &map)?;
+                }
+                4 => {
+                    has_multi_lookup = true;
+                    let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                    let set_count = usize::from(ot_u16(data, st_off + 4)?);
+                    for (si, first_mask) in ot_coverage_ascii_indices(data, cov_off, &map)? {
+                        if si >= set_count {
+                            continue;
+                        }
+                        let set_off = st_off + usize::from(ot_u16(data, st_off + 6 + si * 2)?);
+                        let lig_count = usize::from(ot_u16(data, set_off)?);
+                        for li in 0..lig_count {
+                            let lig_off = set_off + usize::from(ot_u16(data, set_off + 2 + li * 2)?);
+                            let comp_count = usize::from(ot_u16(data, lig_off + 2)?);
+                            let mut lig_mask = first_mask;
+                            let mut all_ascii = true;
+                            for ci in 0..comp_count.saturating_sub(1) {
+                                let gid = ot_u16(data, lig_off + 4 + ci * 2)?;
+                                let m = map.mask_for_glyph(gid);
+                                if m == 0 {
+                                    all_ascii = false;
+                                    break;
+                                }
+                                lig_mask |= m;
+                            }
+                            if all_ascii {
+                                unsafe_mask |= lig_mask;
+                            }
+                        }
+                    }
+                }
+                5 => {
+                    has_multi_lookup = true;
+                    let fmt = ot_u16(data, st_off)?;
+                    match fmt {
+                        1 => {
+                            let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                            let set_count = usize::from(ot_u16(data, st_off + 4)?);
+                            for (si, first_mask) in ot_coverage_ascii_indices(data, cov_off, &map)? {
+                                if si >= set_count {
+                                    continue;
+                                }
+                                let rel = usize::from(ot_u16(data, st_off + 6 + si * 2)?);
+                                if rel == 0 {
+                                    continue;
+                                }
+                                let set_off = st_off + rel;
+                                let rule_count = usize::from(ot_u16(data, set_off)?);
+                                for ri in 0..rule_count {
+                                    let r_off = set_off + usize::from(ot_u16(data, set_off + 2 + ri * 2)?);
+                                    let glyph_count = usize::from(ot_u16(data, r_off)?);
+                                    let mut rule_mask = first_mask;
+                                    let mut all_ascii = true;
+                                    for gi in 0..glyph_count.saturating_sub(1) {
+                                        let m = map.mask_for_glyph(ot_u16(data, r_off + 4 + gi * 2)?);
+                                        if m == 0 {
+                                            all_ascii = false;
+                                            break;
+                                        }
+                                        rule_mask |= m;
+                                    }
+                                    if all_ascii {
+                                        unsafe_mask |= rule_mask;
+                                    }
+                                }
+                            }
+                        }
+                        2 => {
+                            let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                            let cov_mask = ot_coverage_mask(data, cov_off, &map)?;
+                            if cov_mask != 0 {
+                                let cls_off = st_off + usize::from(ot_u16(data, st_off + 4)?);
+                                unsafe_mask |= cov_mask | ot_classdef_mask(data, cls_off, &map)?;
+                            }
+                        }
+                        3 => {
+                            let glyph_count = usize::from(ot_u16(data, st_off + 2)?);
+                            let mut sub_mask = 0u128;
+                            let mut all_ascii = glyph_count > 0;
+                            for gi in 0..glyph_count {
+                                let cov_off = st_off + usize::from(ot_u16(data, st_off + 6 + gi * 2)?);
+                                let m = ot_coverage_mask(data, cov_off, &map)?;
+                                if m == 0 {
+                                    all_ascii = false;
+                                    break;
+                                }
+                                sub_mask |= m;
+                            }
+                            if all_ascii {
+                                unsafe_mask |= sub_mask;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                6 => {
+                    has_multi_lookup = true;
+                    let fmt = ot_u16(data, st_off)?;
+                    match fmt {
+                        1 => {
+                            let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                            let set_count = usize::from(ot_u16(data, st_off + 4)?);
+                            for (si, first_mask) in ot_coverage_ascii_indices(data, cov_off, &map)? {
+                                if si >= set_count {
+                                    continue;
+                                }
+                                let rel = usize::from(ot_u16(data, st_off + 6 + si * 2)?);
+                                if rel == 0 {
+                                    continue;
+                                }
+                                let set_off = st_off + rel;
+                                let rule_count = usize::from(ot_u16(data, set_off)?);
+                                for ri in 0..rule_count {
+                                    let r_off = set_off + usize::from(ot_u16(data, set_off + 2 + ri * 2)?);
+                                    let back_n = usize::from(ot_u16(data, r_off)?);
+                                    let mut cur = r_off + 2;
+                                    let mut rule_mask = first_mask;
+                                    let mut all_ascii = true;
+                                    for _ in 0..back_n {
+                                        let m = map.mask_for_glyph(ot_u16(data, cur)?);
+                                        if m == 0 {
+                                            all_ascii = false;
+                                        }
+                                        rule_mask |= m;
+                                        cur += 2;
+                                    }
+                                    let in_n = usize::from(ot_u16(data, cur)?);
+                                    cur += 2;
+                                    for _ in 0..in_n.saturating_sub(1) {
+                                        let m = map.mask_for_glyph(ot_u16(data, cur)?);
+                                        if m == 0 {
+                                            all_ascii = false;
+                                        }
+                                        rule_mask |= m;
+                                        cur += 2;
+                                    }
+                                    let look_n = usize::from(ot_u16(data, cur)?);
+                                    cur += 2;
+                                    for _ in 0..look_n {
+                                        let m = map.mask_for_glyph(ot_u16(data, cur)?);
+                                        if m == 0 {
+                                            all_ascii = false;
+                                        }
+                                        rule_mask |= m;
+                                        cur += 2;
+                                    }
+                                    if all_ascii {
+                                        unsafe_mask |= rule_mask;
+                                    }
+                                }
+                            }
+                        }
+                        2 => {
+                            let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                            let cov_mask = ot_coverage_mask(data, cov_off, &map)?;
+                            if cov_mask != 0 {
+                                let back_cls = st_off + usize::from(ot_u16(data, st_off + 4)?);
+                                let in_cls = st_off + usize::from(ot_u16(data, st_off + 6)?);
+                                let look_cls = st_off + usize::from(ot_u16(data, st_off + 8)?);
+                                unsafe_mask |= cov_mask
+                                    | ot_classdef_mask(data, back_cls, &map)?
+                                    | ot_classdef_mask(data, in_cls, &map)?
+                                    | ot_classdef_mask(data, look_cls, &map)?;
+                            }
+                        }
+                        3 => {
+                            let mut sub_mask = 0u128;
+                            let mut all_ascii = true;
+                            let back_n = usize::from(ot_u16(data, st_off + 2)?);
+                            let mut cur = st_off + 4;
+                            for _ in 0..back_n {
+                                let cov_off = st_off + usize::from(ot_u16(data, cur)?);
+                                let m = ot_coverage_mask(data, cov_off, &map)?;
+                                if m == 0 {
+                                    all_ascii = false;
+                                }
+                                sub_mask |= m;
+                                cur += 2;
+                            }
+                            let in_n = usize::from(ot_u16(data, cur)?);
+                            cur += 2;
+                            for _ in 0..in_n {
+                                let cov_off = st_off + usize::from(ot_u16(data, cur)?);
+                                let m = ot_coverage_mask(data, cov_off, &map)?;
+                                if m == 0 {
+                                    all_ascii = false;
+                                }
+                                sub_mask |= m;
+                                cur += 2;
+                            }
+                            let look_n = usize::from(ot_u16(data, cur)?);
+                            cur += 2;
+                            for _ in 0..look_n {
+                                let cov_off = st_off + usize::from(ot_u16(data, cur)?);
+                                let m = ot_coverage_mask(data, cov_off, &map)?;
+                                if m == 0 {
+                                    all_ascii = false;
+                                }
+                                sub_mask |= m;
+                                cur += 2;
+                            }
+                            if all_ascii && in_n > 0 {
+                                unsafe_mask |= sub_mask;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                8 => {
+                    has_multi_lookup = true;
+                    let cov_off = st_off + usize::from(ot_u16(data, st_off + 2)?);
+                    let mut sub_mask = ot_coverage_mask(data, cov_off, &map)?;
+                    let mut all_ascii = sub_mask != 0;
+                    let back_n = usize::from(ot_u16(data, st_off + 4)?);
+                    let mut cur = st_off + 6;
+                    for _ in 0..back_n {
+                        let c_off = st_off + usize::from(ot_u16(data, cur)?);
+                        let m = ot_coverage_mask(data, c_off, &map)?;
+                        if m == 0 {
+                            all_ascii = false;
+                        }
+                        sub_mask |= m;
+                        cur += 2;
+                    }
+                    let look_n = usize::from(ot_u16(data, cur)?);
+                    cur += 2;
+                    for _ in 0..look_n {
+                        let c_off = st_off + usize::from(ot_u16(data, cur)?);
+                        let m = ot_coverage_mask(data, c_off, &map)?;
+                        if m == 0 {
+                            all_ascii = false;
+                        }
+                        sub_mask |= m;
+                        cur += 2;
+                    }
+                    if all_ascii {
+                        unsafe_mask |= sub_mask;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    // If a single substitution transforms an ASCII glyph and multi-glyph lookups exist,
+    // conservatively exclude that byte from the fast path in case it feeds a ligature.
+    if has_multi_lookup && single_sub_mask != 0 {
+        unsafe_mask |= single_sub_mask;
+    }
+
+    Some(AsciiOpenTypeInfo { single_sub_mask, unsafe_mask })
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq)]
+struct LinuxCachedFace {
+    path: std::path::PathBuf,
+    index: u32,
+    embolden: bool,
+    skew: Option<f32>,
+    variations: Vec<([u8; 4], f32)>,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    len: u64,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linux_cache_key(family: &str, style_families: &[Option<String>; 4]) -> Option<String> {
+    let valid = |s: &str| !s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x1f));
+    if !valid(family) {
+        return None;
+    }
+    let mut key = String::from(family);
+    for opt in style_families {
+        key.push('\x1f');
+        if let Some(name) = opt {
+            if !valid(name) {
+                return None;
+            }
+            key.push_str(name);
+        }
+    }
+    Some(key)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linux_font_cache_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))
+        .map(|dir| dir.join("tron").join("font-match-v1"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn file_mtime_and_len(path: &std::path::Path) -> Option<(u64, u32, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Some((modified.as_secs(), modified.subsec_nanos(), meta.len()))
+}
+
+/// Fast mtime hash of standard fontconfig config and cache directories so any
+/// newly installed font or fontconfig edit immediately invalidates the cache.
+#[cfg(not(target_os = "macos"))]
+fn linux_fontconfig_stamp() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    let mut probe = |path: &std::path::Path| match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(time) => {
+            let d = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            mix(1);
+            mix(d.as_secs());
+            mix(u64::from(d.subsec_nanos()));
+        }
+        Err(_) => mix(0),
+    };
+    probe(std::path::Path::new("/etc/fonts/fonts.conf"));
+    probe(std::path::Path::new("/etc/fonts/conf.d"));
+    probe(std::path::Path::new("/var/cache/fontconfig"));
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+    {
+        probe(&cache.join("fontconfig"));
+    }
+    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+    {
+        probe(&cfg.join("fontconfig/fonts.conf"));
+        probe(&cfg.join("fontconfig/conf.d"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        probe(&std::path::PathBuf::from(home).join(".local/share/fonts"));
+    }
+    hash
+}
+
+#[cfg(not(target_os = "macos"))]
+fn format_cached_face(f: &LinuxCachedFace) -> Option<String> {
+    let path = f.path.to_str()?;
+    if path.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        return None;
+    }
+    let skew = f.skew.map_or_else(|| "-".to_owned(), |s| format!("{:08x}", s.to_bits()));
+    let mut vars = String::new();
+    for (i, (tag, val)) in f.variations.iter().enumerate() {
+        if i > 0 {
+            vars.push(',');
+        }
+        vars.push_str(&format!("{:08x}={:08x}", u32::from_be_bytes(*tag), val.to_bits()));
+    }
+    Some(format!(
+        "{path}\t{}\t{}\t{skew}\t{vars}\t{}\t{}\t{}",
+        f.index,
+        u8::from(f.embolden),
+        f.mtime_secs,
+        f.mtime_nanos,
+        f.len
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_cached_face(line: &str) -> Option<LinuxCachedFace> {
+    let mut parts = line.split('\t');
+    let path = std::path::PathBuf::from(parts.next()?);
+    let index = parts.next()?.parse::<u32>().ok()?;
+    let embolden = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let skew = match parts.next()? {
+        "-" => None,
+        hex => Some(f32::from_bits(u32::from_str_radix(hex, 16).ok()?)),
+    };
+    let vars_str = parts.next()?;
+    let mut variations = Vec::new();
+    if !vars_str.is_empty() {
+        for pair in vars_str.split(',') {
+            let (tag_hex, val_hex) = pair.split_once('=')?;
+            let tag = u32::from_str_radix(tag_hex, 16).ok()?.to_be_bytes();
+            let val = f32::from_bits(u32::from_str_radix(val_hex, 16).ok()?);
+            variations.push((tag, val));
+        }
+    }
+    let mtime_secs = parts.next()?.parse::<u64>().ok()?;
+    let mtime_nanos = parts.next()?.parse::<u32>().ok()?;
+    let len = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(LinuxCachedFace { path, index, embolden, skew, variations, mtime_secs, mtime_nanos, len })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_linux_font_cache(key: &str, expected_stamp: u64) -> Option<[LinuxCachedFace; 4]> {
+    let path = linux_font_cache_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    let expected_header = format!("v1\t{expected_stamp:016x}");
+    if header != expected_header {
+        return None;
+    }
+    while let Some(entry_key) = lines.next() {
+        let f0 = lines.next()?;
+        let f1 = lines.next()?;
+        let f2 = lines.next()?;
+        let f3 = lines.next()?;
+        if entry_key == key {
+            return Some([
+                parse_cached_face(f0)?,
+                parse_cached_face(f1)?,
+                parse_cached_face(f2)?,
+                parse_cached_face(f3)?,
+            ]);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn save_linux_font_cache(key: &str, stamp: u64, faces: &[LinuxCachedFace; 4]) {
+    let Some(path) = linux_font_cache_path() else { return };
+    let Some(f0) = format_cached_face(&faces[0]) else { return };
+    let Some(f1) = format_cached_face(&faces[1]) else { return };
+    let Some(f2) = format_cached_face(&faces[2]) else { return };
+    let Some(f3) = format_cached_face(&faces[3]) else { return };
+
+    // Preserve up to 16 existing entries for the current stamp so switching families stays warm.
+    let header = format!("v1\t{stamp:016x}");
+    let mut out = String::new();
+    out.push_str(&header);
+    out.push('\n');
+    out.push_str(key);
+    out.push('\n');
+    for line in [&f0, &f1, &f2, &f3] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let mut lines = existing.lines();
+        if lines.next() == Some(header.as_str()) {
+            let mut kept = 0usize;
+            while let (Some(k), Some(a), Some(b), Some(c), Some(d)) =
+                (lines.next(), lines.next(), lines.next(), lines.next(), lines.next())
+            {
+                if k != key && kept < 16 {
+                    out.push_str(k);
+                    out.push('\n');
+                    for line in [a, b, c, d] {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                    kept += 1;
+                }
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&temp, out).is_ok() {
+        let _ = std::fs::rename(&temp, &path);
+    } else {
+        let _ = std::fs::remove_file(&temp);
+    }
 }
 
 /// Installed families whose default face is monospaced, queried from Core Text
@@ -1520,5 +2486,51 @@ mod tests {
         assert!(scaled.baseline >= natural.baseline);
         fonts.set_cell_scale(f32::NAN, f32::INFINITY);
         assert_eq!(fonts.metrics(), natural);
+    }
+
+    #[test]
+    fn ascii_table_safe_mask_matches_harfbuzz_pairwise() {
+        let mut fonts = FontSystem::new("monospace", 12.0, 1.0).unwrap();
+        let table = fonts.ascii_table(Style::Regular).clone();
+        let safe_bytes: Vec<u8> = (0x21u8..=0x7eu8).filter(|&b| table.is_run_safe(b)).collect();
+        assert!(safe_bytes.len() >= 52, "expected at least ASCII alphanumerics safe, got {}", safe_bytes.len());
+        // Verify punctuation on non-ligature system monospace is kept on the fast path.
+        let mut shaped = Vec::new();
+        for &a in &safe_bytes {
+            for &b in &safe_bytes {
+                let pair = [a, b];
+                let text = std::str::from_utf8(&pair).unwrap();
+                fonts.shape(table.face, text, &mut shaped);
+                assert_eq!(shaped.len(), 2, "pair {text:?} changed glyph count");
+                assert_eq!(Some(shaped[0].glyph), table.glyph(a), "pair {text:?} glyph 0");
+                assert_eq!(Some(shaped[1].glyph), table.glyph(b), "pair {text:?} glyph 1");
+                assert_eq!(shaped[0].x_offset, 0.0, "pair {text:?} x_offset 0");
+                assert_eq!(shaped[0].y_offset, 0.0, "pair {text:?} y_offset 0");
+                assert_eq!(shaped[1].x_offset, 0.0, "pair {text:?} x_offset 1");
+                assert_eq!(shaped[1].y_offset, 0.0, "pair {text:?} y_offset 1");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_font_cache_roundtrips_and_matches_fontique() {
+        // First load populates the on-disk primary cache if cold; second load hits it
+        // directly without attaching fontique's system collection.
+        let mut first = FontSystem::new("monospace", 12.0, 1.0).unwrap();
+        let mut cached = FontSystem::new("monospace", 12.0, 1.0).unwrap();
+        assert!(!cached.system_fonts_loaded, "second load should hit on-disk primary cache");
+        assert_eq!(first.metrics(), cached.metrics());
+        for style in [Style::Regular, Style::Bold, Style::Italic, Style::BoldItalic] {
+            for ch in ['A', 'g', '0', '-', '='] {
+                let k1 = first.glyph(ch, style).unwrap();
+                let k2 = cached.glyph(ch, style).unwrap();
+                assert_eq!(k1.glyph, k2.glyph);
+                assert_same_glyph(&first.rasterize(k1).unwrap(), &cached.rasterize(k2).unwrap());
+            }
+        }
+        // Fallback character lazily loads the system collection on demand.
+        assert!(cached.glyph('中', Style::Regular).is_some() || cached.glyph('λ', Style::Regular).is_some());
+        assert!(cached.system_fonts_loaded);
     }
 }

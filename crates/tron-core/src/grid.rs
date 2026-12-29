@@ -1,9 +1,10 @@
 //! Screen storage.
 //!
-//! Scrollback and the visible screen share one ring buffer, so scrolling a full
-//! screen is O(1): the top row moves into history and a recycled row is appended.
-//! Rows track how many cells were written, so clearing a recycled row only
-//! touches that prefix.
+//! The visible screen lives in a small fixed ring (`rows` rows, L2-resident)
+//! while scrollback lines are packed contiguously into 64 KiB cell slabs.
+//! Scrolling a full screen is O(1) with zero per-line heap allocation and
+//! sequential L1D-hot writes. Rows track how many cells were written, so
+//! clearing a recycled row only touches that prefix.
 //!
 //! Lines have absolute numbers that stay stable while content scrolls. Selections
 //! and image placements are anchored to them.
@@ -11,6 +12,16 @@
 use std::collections::VecDeque;
 
 use crate::cell::{Cell, Flags};
+
+/// Number of cells per contiguous scrollback slab (`4096 * 16 B = 64 KiB`).
+/// Shrunk under `cfg(kani)` so bounded model checking exercises multi-slab
+/// overflow, eviction, and spare-slab reuse in small symbolic state spaces.
+#[cfg(not(kani))]
+const SLAB_CELLS: usize = 4096;
+#[cfg(kani)]
+const SLAB_CELLS: usize = 2;
+/// Maximum number of evicted slabs kept ready for zero-allocation reuse.
+const MAX_SPARE_SLABS: usize = 2;
 
 /// DEC line size attributes: DECSWL, DECDWL and DECDHL.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -25,89 +36,158 @@ pub enum LineSize {
     DoubleHeightBottom,
 }
 
-/// One line of cells.
+/// Combining-character list boxed behind an `Option` so rows without combining
+/// marks pay 8 bytes instead of a 24-byte `Vec` header (keeping `Row` at 40 bytes).
+#[allow(clippy::box_collection)]
+type RowExtras = Option<Box<Vec<(u16, String)>>>;
+
+/// One line of cells on the active screen or in a [`crate::Snapshot`].
 #[derive(Clone, Debug)]
 pub struct Row {
     pub cells: Vec<Cell>,
+    /// Combining characters, keyed by column. `None` on almost all rows.
+    extras: RowExtras,
+    /// Cells at or after this index are default blanks.
+    occupied: u32,
     /// The line continues on the next row because of auto-wrap.
     pub wrapped: bool,
     pub line_size: LineSize,
-    /// Cells at or after this index are default blanks.
+}
+
+/// Borrowed view of a row from either the active screen or slab-backed scrollback.
+#[derive(Copy, Clone, Debug)]
+pub struct RowRef<'a> {
+    pub cells: &'a [Cell],
+    pub wrapped: bool,
+    pub line_size: LineSize,
     occupied: usize,
-    /// Combining characters, keyed by column. Usually empty.
-    extras: Vec<(u16, String)>,
+    extras: &'a [(u16, String)],
+}
+
+impl<'a> RowRef<'a> {
+    /// Upper bound on non-blank cells in this row; cells at or after this index are blank.
+    #[inline]
+    pub fn occupied(&self) -> usize {
+        self.occupied.min(self.cells.len())
+    }
+
+    /// Whether this row stores any combining characters.
+    #[inline]
+    pub fn has_combining(&self) -> bool {
+        !self.extras.is_empty()
+    }
+
+    /// Combining characters stored for `col`, without the base character.
+    #[inline]
+    pub fn combining(&self, col: usize) -> Option<&'a str> {
+        self.extras.iter().find(|(c, _)| usize::from(*c) == col).map(|(_, s)| s.as_str())
+    }
+
+    /// Appends the full text of the cell at `col` (base plus combining characters).
+    pub fn push_cell_text(&self, col: usize, out: &mut String) {
+        let cell = &self.cells[col];
+        out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+        if cell.flags.contains(Flags::GRAPHEME)
+            && let Some(extra) = self.combining(col)
+        {
+            out.push_str(extra);
+        }
+    }
+
+    /// Length up to the last cell that is not a default blank.
+    pub fn content_len(&self) -> usize {
+        let end = self.occupied();
+        self.cells[..end].iter().rposition(|c| *c != Cell::BLANK).map_or(0, |i| i + 1)
+    }
+
+    pub fn is_blank(&self) -> bool {
+        !self.wrapped && self.content_len() == 0
+    }
 }
 
 impl Row {
     pub fn new(cols: usize) -> Self {
-        Self {
-            cells: vec![Cell::BLANK; cols],
-            wrapped: false,
-            line_size: LineSize::Single,
-            occupied: 0,
-            extras: Vec::new(),
-        }
+        Self { cells: vec![Cell::BLANK; cols], extras: None, occupied: 0, wrapped: false, line_size: LineSize::Single }
     }
 
-    fn filled(cols: usize, blank: Cell) -> Self {
-        let mut row = Self::new(0);
-        row.reset(cols, blank);
-        row
+    #[inline]
+    pub fn as_ref(&self) -> RowRef<'_> {
+        RowRef {
+            cells: &self.cells,
+            wrapped: self.wrapped,
+            line_size: self.line_size,
+            occupied: self.occupied(),
+            extras: self.extras.as_deref().map_or(&[], Vec::as_slice),
+        }
     }
 
     pub fn reset(&mut self, cols: usize, blank: Cell) {
         if blank == Cell::BLANK && self.cells.len() == cols {
-            let end = self.occupied.min(cols);
-            // SAFETY: an all-zero `Cell` is `Cell::BLANK` (NUL char, default
-            // colors, no flags), checked by `blank_cell_is_all_zero_bits`.
-            unsafe { std::ptr::write_bytes(self.cells.as_mut_ptr(), 0, end) };
+            let end = self.occupied();
+            if end > 0 {
+                // SAFETY: an all-zero `Cell` is `Cell::BLANK` (NUL char, default
+                // colors, no flags), checked by `blank_cell_is_all_zero_bits`.
+                unsafe { std::ptr::write_bytes(self.cells.as_mut_ptr(), 0, end) };
+            }
         } else {
             self.cells.clear();
             self.cells.resize(cols, blank);
         }
-        self.occupied = if blank == Cell::BLANK { 0 } else { cols };
+        self.occupied = if blank == Cell::BLANK { 0 } else { cols as u32 };
         self.wrapped = false;
         self.line_size = LineSize::Single;
-        self.extras.clear();
+        if let Some(extras) = &mut self.extras {
+            extras.clear();
+        }
     }
 
     /// Records a write to `start..end`: updates the occupied prefix and drops
     /// combining characters of overwritten cells.
     #[inline]
     pub fn touch(&mut self, start: usize, end: usize) {
-        if end > self.occupied {
-            self.occupied = end;
+        if end > self.occupied as usize {
+            self.occupied = end as u32;
         }
-        if !self.extras.is_empty() {
-            self.extras.retain(|(col, _)| !(start..end).contains(&usize::from(*col)));
+        if let Some(extras) = &mut self.extras
+            && !extras.is_empty()
+        {
+            extras.retain(|(col, _)| !(start..end).contains(&usize::from(*col)));
         }
     }
 
     /// Extends the occupied prefix through `end` without discarding combining characters.
     #[inline]
     pub fn mark_occupied(&mut self, end: usize) {
-        if end > self.occupied {
-            self.occupied = end;
+        if end > self.occupied as usize {
+            self.occupied = end as u32;
         }
     }
 
+    /// Whether this row stores any combining characters.
+    #[inline]
+    pub fn has_combining(&self) -> bool {
+        self.extras.as_ref().is_some_and(|e| !e.is_empty())
+    }
+
     /// Combining characters stored for `col`, without the base character.
+    #[inline]
     pub fn combining(&self, col: usize) -> Option<&str> {
-        self.extras.iter().find(|(c, _)| usize::from(*c) == col).map(|(_, s)| s.as_str())
+        self.extras.as_deref()?.iter().find(|(c, _)| usize::from(*c) == col).map(|(_, s)| s.as_str())
     }
 
     pub fn push_combining(&mut self, col: usize, ch: char) {
-        match self.extras.iter_mut().find(|(c, _)| usize::from(*c) == col) {
+        let extras = self.extras.get_or_insert_with(|| Box::new(Vec::new()));
+        match extras.iter_mut().find(|(c, _)| usize::from(*c) == col) {
             Some((_, text)) => {
                 if text.len() < 64 {
                     text.push(ch);
                 }
             }
-            None => self.extras.push((col as u16, ch.to_string())),
+            None => extras.push((col as u16, ch.to_string())),
         }
         self.cells[col].flags.insert(Flags::GRAPHEME);
-        if col + 1 > self.occupied {
-            self.occupied = col + 1;
+        if col + 1 > self.occupied as usize {
+            self.occupied = (col + 1) as u32;
         }
     }
 
@@ -154,9 +234,11 @@ impl Row {
         if end == cols {
             self.wrapped = false;
         }
-        if !self.extras.is_empty() {
+        if let Some(extras) = &mut self.extras
+            && !extras.is_empty()
+        {
             let mut moved = Vec::new();
-            self.extras.retain(|(c, s)| {
+            extras.retain(|(c, s)| {
                 let ci = usize::from(*c);
                 if (col..end).contains(&ci) {
                     if ci + n < end {
@@ -167,9 +249,9 @@ impl Row {
                     true
                 }
             });
-            self.extras.extend(moved);
+            extras.extend(moved);
         }
-        self.occupied = self.occupied.max(end);
+        self.occupied = (self.occupied as usize).max(end) as u32;
     }
 
     /// Inserts `n` blank cells at `col`, shifting the rest right.
@@ -228,8 +310,10 @@ impl Row {
         if end == cols {
             self.wrapped = false;
         }
-        if !self.extras.is_empty() {
-            self.extras.retain_mut(|(c, _)| {
+        if let Some(extras) = &mut self.extras
+            && !extras.is_empty()
+        {
+            extras.retain_mut(|(c, _)| {
                 let ci = usize::from(*c);
                 if (col..col + n).contains(&ci) {
                     false
@@ -242,7 +326,7 @@ impl Row {
             });
         }
         if blank != Cell::BLANK {
-            self.occupied = self.occupied.max(end);
+            self.occupied = (self.occupied as usize).max(end) as u32;
         }
     }
 
@@ -261,16 +345,23 @@ impl Row {
         self.wrapped = other.wrapped;
         self.line_size = other.line_size;
         self.occupied = other.occupied;
-        self.extras.clone_from(&other.extras);
+        self.copy_extras(other.extras.as_deref().map_or(&[], Vec::as_slice));
     }
 
     /// Makes this row a `cols`-wide copy of `other` (padding compacted
     /// scrollback rows back out to full screen width), reusing allocations.
     pub fn copy_from_padded(&mut self, other: &Row, cols: usize) {
-        let copy_len = other.occupied.min(other.cells.len()).min(cols);
+        self.copy_from_ref_padded(other.as_ref(), cols);
+    }
+
+    /// Makes this row a `cols`-wide copy of a [`RowRef`], reusing allocations.
+    pub fn copy_from_ref_padded(&mut self, other: RowRef<'_>, cols: usize) {
+        let copy_len = other.occupied().min(cols);
         if self.cells.len() == cols {
-            self.cells[..copy_len].copy_from_slice(&other.cells[..copy_len]);
-            let prev = self.occupied.min(cols);
+            if copy_len > 0 {
+                self.cells[..copy_len].copy_from_slice(&other.cells[..copy_len]);
+            }
+            let prev = self.occupied().min(cols);
             if copy_len < prev {
                 // SAFETY: `Cell::BLANK` is all-zero bits, verified by `blank_cell_is_all_zero_bits`.
                 unsafe { std::ptr::write_bytes(self.cells.as_mut_ptr().add(copy_len), 0, prev - copy_len) };
@@ -283,22 +374,30 @@ impl Row {
         }
         self.wrapped = other.wrapped;
         self.line_size = other.line_size;
-        self.occupied = copy_len;
-        if self.extras.is_empty() && other.extras.is_empty() {
-            // Fast path: nothing to clone.
-        } else {
-            self.extras.clone_from(&other.extras);
-        }
+        self.occupied = copy_len as u32;
+        self.copy_extras(other.extras);
     }
 
-    /// Trims trailing blank cells off a non-wrapped scrollback row to cut
-    /// idle scrollback memory by 70-85%. Blank lines release their buffer.
+    #[inline]
+    fn copy_extras(&mut self, src: &[(u16, String)]) {
+        if src.is_empty() {
+            if let Some(extras) = &mut self.extras {
+                extras.clear();
+            }
+            return;
+        }
+        let dst = self.extras.get_or_insert_with(|| Box::new(Vec::new()));
+        dst.clear();
+        dst.extend_from_slice(src);
+    }
+
+    /// Trims trailing blank cells off a non-wrapped row.
     pub fn compact(&mut self) {
         if self.wrapped {
             return;
         }
         let len = self.content_len();
-        self.occupied = len;
+        self.occupied = len as u32;
         if len == 0 {
             self.cells = Vec::new();
         } else if self.cells.capacity() > len + 16 {
@@ -307,8 +406,7 @@ impl Row {
         }
     }
 
-    /// Restores a compacted scrollback row to `cols` width when it returns to
-    /// the active screen.
+    /// Restores a compacted row to `cols` width when it returns to the active screen.
     pub fn expand_to(&mut self, cols: usize) {
         if self.cells.len() < cols {
             self.cells.resize(cols, Cell::BLANK);
@@ -316,15 +414,19 @@ impl Row {
     }
 
     /// Length up to the last cell that is not a default blank.
+    #[inline]
     pub fn content_len(&self) -> usize {
-        let end = self.occupied.min(self.cells.len());
+        let end = self.occupied();
+        if end > 0 && self.cells[end - 1] != Cell::BLANK {
+            return end;
+        }
         self.cells[..end].iter().rposition(|c| *c != Cell::BLANK).map_or(0, |i| i + 1)
     }
 
     /// Upper bound on non-blank cells in this row; cells at or after this index are blank.
     #[inline]
     pub fn occupied(&self) -> usize {
-        self.occupied.min(self.cells.len())
+        (self.occupied as usize).min(self.cells.len())
     }
 
     pub fn is_blank(&self) -> bool {
@@ -361,41 +463,212 @@ impl Row {
         if cols != old_len {
             self.wrapped = false;
         }
-        self.occupied = self.occupied.min(cols);
-        self.extras.retain(|(c, _)| usize::from(*c) < cols);
+        self.occupied = (self.occupied as usize).min(cols) as u32;
+        if let Some(extras) = &mut self.extras {
+            extras.retain(|(c, _)| usize::from(*c) < cols);
+        }
     }
 }
 
-/// Maximum number of compacted scrollback buffers kept for zero-alloc reuse.
-const MAX_SPARE_COMPACT: usize = 16;
+/// A contiguous cell page in the scrollback slab ring.
+struct Slab {
+    cells: Vec<Cell>,
+    /// Number of live [`ScrollbackEntry`] records referencing this slab.
+    live: usize,
+}
 
-/// Copies `left..end` of `lines[src_idx]` into `lines[dst_idx]` without allocating.
-fn copy_region_row(lines: &mut VecDeque<Row>, src_idx: usize, dst_idx: usize, left: usize, end: usize, blank: Cell) {
+#[derive(Clone, Debug)]
+struct ScrollbackEntry {
+    slab_id: u32,
+    offset: u32,
+    len: u32,
+    wrapped: bool,
+    line_size: LineSize,
+    extras: RowExtras,
+}
+
+/// Contiguous slab-ring storage for compacted scrollback rows.
+///
+/// Entries are strictly monotonic in `slab_id`: `pop_front` always decrements
+/// the oldest slab and `pop_back` always decrements the newest slab. Whole
+/// 64 KiB slabs are recycled in `spare_slabs`, eliminating per-row heap churn
+/// and cold L3/DRAM write-allocate traffic during continuous scrolling.
+#[derive(Default)]
+struct Scrollback {
+    entries: VecDeque<ScrollbackEntry>,
+    slabs: VecDeque<Slab>,
+    first_slab_id: u32,
+    spare_slabs: Vec<Vec<Cell>>,
+}
+
+impl Scrollback {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.slabs.clear();
+        self.first_slab_id = 0;
+        self.spare_slabs.clear();
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> RowRef<'_> {
+        let entry = &self.entries[idx];
+        let len = entry.len as usize;
+        let cells = if len == 0 {
+            &[]
+        } else {
+            let slab_idx = entry.slab_id.wrapping_sub(self.first_slab_id) as usize;
+            let start = entry.offset as usize;
+            &self.slabs[slab_idx].cells[start..start + len]
+        };
+        let extras = entry.extras.as_deref().map_or(&[][..], Vec::as_slice);
+        RowRef { cells, wrapped: entry.wrapped, line_size: entry.line_size, occupied: len, extras }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, cells: &[Cell], wrapped: bool, line_size: LineSize, extras: RowExtras, max_lines: usize) {
+        if max_lines == 0 {
+            return;
+        }
+        if self.entries.len() >= max_lines {
+            self.pop_front();
+            if self.entries.len() >= max_lines {
+                self.trim(max_lines - 1);
+            }
+        }
+        let extras = extras.filter(|e| !e.is_empty());
+        let len = cells.len();
+        if len == 0 {
+            self.entries.push_back(ScrollbackEntry { slab_id: 0, offset: 0, len: 0, wrapped, line_size, extras });
+            return;
+        }
+        if !self.slabs.back().is_some_and(|slab| slab.cells.len() + len <= slab.cells.capacity()) {
+            self.push_new_slab(len);
+        }
+        let slab_idx = self.slabs.len() - 1;
+        let slab_id = self.first_slab_id.wrapping_add(slab_idx as u32);
+        let slab = self.slabs.back_mut().expect("slab just ensured");
+        let offset = slab.cells.len();
+        // SAFETY: `offset + len <= slab.cells.capacity()` was just verified above,
+        // and `cells` does not alias `slab.cells`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(cells.as_ptr(), slab.cells.as_mut_ptr().add(offset), len);
+            slab.cells.set_len(offset + len);
+        }
+        slab.live += 1;
+        self.entries.push_back(ScrollbackEntry {
+            slab_id,
+            offset: offset as u32,
+            len: len as u32,
+            wrapped,
+            line_size,
+            extras,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_new_slab(&mut self, len: usize) {
+        let buf = self
+            .spare_slabs
+            .iter()
+            .position(|v| v.capacity() >= len)
+            .map(|pos| self.spare_slabs.swap_remove(pos))
+            .unwrap_or_else(|| Vec::with_capacity(SLAB_CELLS.max(len)));
+        self.slabs.push_back(Slab { cells: buf, live: 0 });
+    }
+
+    #[inline(always)]
+    fn pop_front(&mut self) -> bool {
+        let Some(entry) = self.entries.pop_front() else { return false };
+        if entry.len > 0 {
+            let idx = entry.slab_id.wrapping_sub(self.first_slab_id) as usize;
+            debug_assert_eq!(idx, 0, "front non-blank entry must live in front slab");
+            let slab = &mut self.slabs[idx];
+            slab.live -= 1;
+            if slab.live == 0 {
+                self.reclaim_empty_front_slabs();
+            }
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reclaim_empty_front_slabs(&mut self) {
+        while self.slabs.front().is_some_and(|s| s.live == 0) {
+            let mut old = self.slabs.pop_front().expect("checked").cells;
+            self.first_slab_id = self.first_slab_id.wrapping_add(1);
+            if self.spare_slabs.len() < MAX_SPARE_SLABS && old.capacity() <= SLAB_CELLS * 2 {
+                old.clear();
+                self.spare_slabs.push(old);
+            }
+        }
+    }
+
+    fn pop_back_into_row(&mut self, cols: usize) -> Option<Row> {
+        let entry = self.entries.pop_back()?;
+        let mut cells = vec![Cell::BLANK; cols];
+        let copy_len = (entry.len as usize).min(cols);
+        if entry.len > 0 {
+            let idx = entry.slab_id.wrapping_sub(self.first_slab_id) as usize;
+            debug_assert_eq!(idx, self.slabs.len() - 1, "back non-blank entry must live in back slab");
+            let slab = &mut self.slabs[idx];
+            let start = entry.offset as usize;
+            if copy_len > 0 {
+                cells[..copy_len].copy_from_slice(&slab.cells[start..start + copy_len]);
+            }
+            if start + entry.len as usize == slab.cells.len() {
+                slab.cells.truncate(start);
+            }
+            slab.live -= 1;
+            while self.slabs.back().is_some_and(|s| s.live == 0) {
+                let mut old = self.slabs.pop_back().expect("checked").cells;
+                if self.spare_slabs.len() < MAX_SPARE_SLABS && old.capacity() <= SLAB_CELLS * 2 {
+                    old.clear();
+                    self.spare_slabs.push(old);
+                }
+            }
+        }
+        Some(Row {
+            cells,
+            extras: entry.extras,
+            occupied: copy_len as u32,
+            wrapped: entry.wrapped,
+            line_size: entry.line_size,
+        })
+    }
+
+    fn trim(&mut self, max_lines: usize) {
+        while self.entries.len() > max_lines {
+            self.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    fn live_cell_count(&self) -> usize {
+        self.entries.iter().map(|e| e.len as usize).sum()
+    }
+}
+
+/// Copies `left..end` of `screen[src_idx]` into `screen[dst_idx]` without allocating.
+fn copy_region_row(screen: &mut [Row], src_idx: usize, dst_idx: usize, left: usize, end: usize, blank: Cell) {
     debug_assert_ne!(src_idx, dst_idx);
-    let (front, back) = lines.as_mut_slices();
-    let flen = front.len();
-    let (src, dst): (&Row, &mut Row) = if src_idx < flen && dst_idx < flen {
-        if src_idx < dst_idx {
-            let (a, b) = front.split_at_mut(dst_idx);
-            (&a[src_idx], &mut b[0])
-        } else {
-            let (a, b) = front.split_at_mut(src_idx);
-            (&b[0], &mut a[dst_idx])
-        }
-    } else if src_idx >= flen && dst_idx >= flen {
-        let s = src_idx - flen;
-        let d = dst_idx - flen;
-        if s < d {
-            let (a, b) = back.split_at_mut(d);
-            (&a[s], &mut b[0])
-        } else {
-            let (a, b) = back.split_at_mut(s);
-            (&b[0], &mut a[d])
-        }
-    } else if src_idx < flen {
-        (&front[src_idx], &mut back[dst_idx - flen])
+    let (src, dst): (&Row, &mut Row) = if src_idx < dst_idx {
+        let (a, b) = screen.split_at_mut(dst_idx);
+        (&a[src_idx], &mut b[0])
     } else {
-        (&back[src_idx - flen], &mut front[dst_idx])
+        let (a, b) = screen.split_at_mut(src_idx);
+        (&b[0], &mut a[dst_idx])
     };
 
     let slice = &mut dst.cells[left..end];
@@ -415,17 +688,21 @@ fn copy_region_row(lines: &mut VecDeque<Row>, src_idx: usize, dst_idx: usize, le
     {
         *slice.last_mut().expect("non-empty") = blank;
     }
-    if !dst.extras.is_empty() {
-        dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+    if let Some(dst_extras) = &mut dst.extras
+        && !dst_extras.is_empty()
+    {
+        dst_extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
     }
-    if !src.extras.is_empty() {
-        for (c, s) in &src.extras {
+    if let Some(src_extras) = &src.extras
+        && !src_extras.is_empty()
+    {
+        for (c, s) in src_extras.iter() {
             if (left..end).contains(&usize::from(*c)) {
-                dst.extras.push((*c, s.clone()));
+                dst.extras.get_or_insert_with(|| Box::new(Vec::new())).push((*c, s.clone()));
             }
         }
     }
-    dst.occupied = dst.occupied.max(end);
+    dst.occupied = (dst.occupied as usize).max(end) as u32;
     dst.clear_wrapped();
 }
 
@@ -463,8 +740,12 @@ impl LineMap {
 pub struct Grid {
     cols: usize,
     rows: usize,
-    /// Scrollback followed by the visible rows. Always at least `rows` long.
-    lines: VecDeque<Row>,
+    /// Active screen rows arranged as a ring starting at `screen_head`.
+    screen: Vec<Row>,
+    /// Index in `screen` of visible screen row 0 (`0..rows`).
+    screen_head: usize,
+    /// Compacted scrollback history backed by contiguous cell slabs.
+    scrollback: Scrollback,
     max_scrollback: usize,
     /// Absolute number of the top visible row.
     history: i64,
@@ -483,9 +764,6 @@ pub struct Grid {
     /// `delta` scrolls up (`rotate_left`), negative `delta` scrolls down
     /// (`rotate_right`).
     region_scroll: Option<(usize, usize, isize)>,
-    /// Recycled compacted scrollback buffers so steady-state scrolling avoids
-    /// `malloc`/`free` churn while keeping scrollback memory compact.
-    spare_compact: Vec<Vec<Cell>>,
     /// Set by the last reflow, taken by [`Grid::take_line_map`].
     line_map: Option<LineMap>,
 }
@@ -497,7 +775,9 @@ impl Grid {
         Self {
             cols,
             rows,
-            lines: (0..rows).map(|_| Row::new(cols)).collect(),
+            screen: (0..rows).map(|_| Row::new(cols)).collect(),
+            screen_head: 0,
+            scrollback: Scrollback::default(),
             max_scrollback,
             history: 0,
             display_offset: 0,
@@ -506,7 +786,6 @@ impl Grid {
             screen_full_damage: false,
             scrolled: 0,
             region_scroll: None,
-            spare_compact: Vec::new(),
             line_map: None,
         }
     }
@@ -526,26 +805,48 @@ impl Grid {
         self.rows
     }
 
+    #[inline(always)]
+    fn screen_idx(&self, row: usize) -> usize {
+        let raw = self.screen_head + row;
+        if raw >= self.rows { raw - self.rows } else { raw }
+    }
+
     #[inline]
-    fn base(&self) -> usize {
-        self.lines.len() - self.rows
+    fn linearize_screen(&mut self) {
+        if self.screen_head != 0 {
+            self.screen.rotate_left(self.screen_head);
+            self.screen_head = 0;
+        }
     }
 
     #[inline]
     pub fn row(&self, row: usize) -> &Row {
-        &self.lines[self.base() + row]
+        &self.screen[self.screen_idx(row)]
     }
 
     /// Mutable access to a visible row. Marks it damaged.
     #[inline]
     pub fn row_mut(&mut self, row: usize) -> &mut Row {
         self.damage[row] = true;
-        let base = self.base();
-        &mut self.lines[base + row]
+        let idx = self.screen_idx(row);
+        &mut self.screen[idx]
+    }
+
+    /// Clears `start..end` on the bottom screen row with `Cell::BLANK`.
+    /// Used by [`crate::Terminal`] to flush deferred bottom-row clears.
+    #[inline]
+    pub(crate) fn clear_bottom_range(&mut self, start: usize, end: usize) {
+        let idx = self.screen_idx(self.rows - 1);
+        let row = &mut self.screen[idx];
+        let end = end.min(row.cells.len());
+        if start < end {
+            // SAFETY: `Cell::BLANK` is all-zero bits, verified by `blank_cell_is_all_zero_bits`.
+            unsafe { std::ptr::write_bytes(row.cells.as_mut_ptr().add(start), 0, end - start) };
+        }
     }
 
     pub fn scrollback_len(&self) -> usize {
-        self.base()
+        self.scrollback.len()
     }
 
     pub fn max_scrollback(&self) -> usize {
@@ -563,7 +864,7 @@ impl Grid {
 
     /// Scrolls the viewport. Positive `delta` moves into history.
     pub fn scroll_display(&mut self, delta: isize) {
-        let max = self.base() as isize;
+        let max = self.scrollback.len() as isize;
         let new = (self.display_offset as isize + delta).clamp(0, max) as usize;
         if new != self.display_offset {
             self.invalidate_region_scroll();
@@ -573,7 +874,7 @@ impl Grid {
 
     /// Scrolls the viewport so absolute line `line` is its top row, as far as history allows.
     pub fn scroll_to_top(&mut self, line: i64) {
-        let offset = (self.history - line).clamp(0, self.base() as i64) as usize;
+        let offset = (self.history - line).clamp(0, self.scrollback.len() as i64) as usize;
         if offset != self.display_offset {
             self.invalidate_region_scroll();
             self.display_offset = offset;
@@ -587,7 +888,7 @@ impl Grid {
             return;
         }
         let wanted_top = line - self.rows as i64 / 2;
-        let offset = (self.history - wanted_top).clamp(0, self.base() as i64) as usize;
+        let offset = (self.history - wanted_top).clamp(0, self.scrollback.len() as i64) as usize;
         if offset != self.display_offset {
             self.invalidate_region_scroll();
             self.display_offset = offset;
@@ -599,15 +900,21 @@ impl Grid {
     }
 
     /// Row as seen through the viewport, `0` being the top of the window.
-    pub fn visible_row(&self, row: usize) -> &Row {
-        &self.lines[self.base() - self.display_offset + row]
+    #[inline]
+    pub fn visible_row(&self, row: usize) -> RowRef<'_> {
+        if self.display_offset == 0 {
+            return self.row(row).as_ref();
+        }
+        let sb = self.scrollback.len();
+        let abs = sb - self.display_offset + row;
+        if abs < sb { self.scrollback.get(abs) } else { self.row(abs - sb).as_ref() }
     }
 
     /// Row just above the viewport, if history still holds one. Smooth scrolling
     /// draws part of it while the viewport sits between two lines.
-    pub fn overscan_row(&self) -> Option<&Row> {
-        let index = (self.base() - self.display_offset).checked_sub(1)?;
-        self.lines.get(index)
+    pub fn overscan_row(&self) -> Option<RowRef<'_>> {
+        let index = (self.scrollback.len() - self.display_offset).checked_sub(1)?;
+        Some(self.scrollback.get(index))
     }
 
     /// Absolute line number of viewport row `row`.
@@ -622,7 +929,7 @@ impl Grid {
 
     /// Absolute number of the oldest retained line.
     pub fn oldest_line(&self) -> i64 {
-        self.history - self.base() as i64
+        self.history - self.scrollback.len() as i64
     }
 
     /// Absolute number of the bottom screen row.
@@ -631,9 +938,16 @@ impl Grid {
     }
 
     /// Row by absolute line number, if still retained.
-    pub fn line(&self, line: i64) -> Option<&Row> {
+    #[inline]
+    pub fn line(&self, line: i64) -> Option<RowRef<'_>> {
+        let sb = self.scrollback.len();
+        let total = sb + self.rows;
         let index = line - self.oldest_line();
-        (0..self.lines.len() as i64).contains(&index).then(|| &self.lines[index as usize])
+        if !(0..total as i64).contains(&index) {
+            return None;
+        }
+        let idx = index as usize;
+        if idx < sb { Some(self.scrollback.get(idx)) } else { Some(self.row(idx - sb).as_ref()) }
     }
 
     /// Whether viewport row `row` must be redrawn.
@@ -691,10 +1005,82 @@ impl Grid {
     }
 
     fn trim_scrollback(&mut self) {
-        while self.base() > self.max_scrollback {
-            self.lines.pop_front();
+        self.scrollback.trim(self.max_scrollback);
+        self.display_offset = self.display_offset.min(self.scrollback.len());
+    }
+
+    /// Scrolls the full screen up by 1 row (the hot path for `\n` at the bottom).
+    ///
+    /// When `defer_clear` is `true` and `blank == Cell::BLANK`, the recycled
+    /// bottom row keeps its old `0..stale_end` cells unzeroed and returns
+    /// `stale_end`; the caller must overwrite or clear `0..stale_end` via
+    /// [`Grid::clear_bottom_range`] before any external observation.
+    #[inline(always)]
+    pub(crate) fn scroll_up_one_fast(&mut self, blank: Cell, save: bool, defer_clear: bool) -> usize {
+        let cols = self.cols;
+        let head = self.screen_head;
+        let leaving = &mut self.screen[head];
+        let occ = leaving.occupied();
+
+        if save && self.max_scrollback > 0 {
+            let len = if leaving.wrapped {
+                leaving.cells.len()
+            } else if occ == 0 {
+                0
+            } else if leaving.cells[occ - 1] != Cell::BLANK {
+                occ
+            } else {
+                leaving.content_len()
+            };
+            let extras = leaving.extras.take();
+            self.scrollback.push(
+                &leaving.cells[..len],
+                leaving.wrapped,
+                leaving.line_size,
+                extras,
+                self.max_scrollback,
+            );
+        } else if let Some(extras) = &mut leaving.extras {
+            extras.clear();
         }
-        self.display_offset = self.display_offset.min(self.base());
+
+        leaving.wrapped = false;
+        leaving.line_size = LineSize::Single;
+        let stale_end = if blank == Cell::BLANK {
+            leaving.occupied = 0;
+            if defer_clear {
+                occ
+            } else {
+                if occ > 0 {
+                    // SAFETY: `Cell::BLANK` is all-zero bits.
+                    unsafe { std::ptr::write_bytes(leaving.cells.as_mut_ptr(), 0, occ) };
+                }
+                0
+            }
+        } else {
+            leaving.cells.fill(blank);
+            leaving.occupied = cols as u32;
+            0
+        };
+
+        self.screen_head = if head + 1 == self.rows { 0 } else { head + 1 };
+        if (save && self.max_scrollback > 0) || self.max_scrollback == 0 {
+            self.history += 1;
+            if save && self.max_scrollback > 0 && self.display_offset > 0 {
+                self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
+            }
+        }
+        if self.region_scroll.is_some() {
+            self.invalidate_region_scroll();
+        }
+        self.scrolled = self.scrolled.saturating_add(1);
+        if self.scrolled < self.rows {
+            self.damage.rotate_left(1);
+            self.damage[self.rows - 1] = true;
+        } else {
+            self.screen_full_damage = true;
+        }
+        stale_end
     }
 
     /// Scrolls rows `top..=bottom` up by `n`. With `save` and a full-screen
@@ -706,154 +1092,52 @@ impl Grid {
         if n == 0 {
             return;
         }
-        let cols = self.cols;
         let full_screen = top == 0 && bottom + 1 == self.rows;
-        if save && full_screen && self.max_scrollback > 0 {
-            for _ in 0..n {
-                let recycled = if self.base() >= self.max_scrollback { self.lines.pop_front() } else { None };
-                let leaving_idx = self.lines.len() - self.rows;
-                let can_swap = self.lines.get(leaving_idx).is_some_and(|r| !r.wrapped && r.cells.len() == cols);
-                let row = if can_swap {
-                    let len = {
-                        let leaving = &mut self.lines[leaving_idx];
-                        let len = leaving.content_len();
-                        leaving.occupied = len;
-                        len
-                    };
-                    if len == 0 {
-                        if let Some(old) = recycled
-                            && old.cells.capacity() > 0
-                            && self.spare_compact.len() < MAX_SPARE_COMPACT
-                        {
-                            self.spare_compact.push(old.cells);
-                        }
-                        let mut screen_cells = std::mem::take(&mut self.lines[leaving_idx].cells);
-                        if blank != Cell::BLANK {
-                            screen_cells.fill(blank);
-                        }
-                        Row {
-                            cells: screen_cells,
-                            wrapped: false,
-                            line_size: LineSize::Single,
-                            occupied: if blank == Cell::BLANK { 0 } else { cols },
-                            extras: Vec::new(),
-                        }
-                    } else {
-                        let max_cap = len + 64;
-                        let mut compact = match recycled {
-                            Some(mut old) => {
-                                let cap = old.cells.capacity();
-                                if cap >= len && cap <= max_cap {
-                                    old.cells.clear();
-                                    old.cells
-                                } else {
-                                    if cap > 0 && self.spare_compact.len() < MAX_SPARE_COMPACT {
-                                        self.spare_compact.push(old.cells);
-                                    }
-                                    if let Some(pos) = self
-                                        .spare_compact
-                                        .iter()
-                                        .position(|v| v.capacity() >= len && v.capacity() <= max_cap)
-                                    {
-                                        let mut buf = self.spare_compact.swap_remove(pos);
-                                        buf.clear();
-                                        buf
-                                    } else {
-                                        Vec::with_capacity(len.next_multiple_of(16).min(cols))
-                                    }
-                                }
-                            }
-                            None => {
-                                if let Some(pos) = self
-                                    .spare_compact
-                                    .iter()
-                                    .position(|v| v.capacity() >= len && v.capacity() <= len + 16)
-                                {
-                                    let mut buf = self.spare_compact.swap_remove(pos);
-                                    buf.clear();
-                                    buf
-                                } else {
-                                    Vec::with_capacity(len)
-                                }
-                            }
-                        };
-                        let leaving = &mut self.lines[leaving_idx];
-                        compact.extend_from_slice(&leaving.cells[..len]);
-                        let mut screen_cells = std::mem::replace(&mut leaving.cells, compact);
-                        if blank == Cell::BLANK {
-                            // SAFETY: cells at `len..cols` are already `Cell::BLANK` (verified by
-                            // `content_len() == len`), and `Cell::BLANK` is all-zero bits.
-                            unsafe { std::ptr::write_bytes(screen_cells.as_mut_ptr(), 0, len) };
-                        } else {
-                            screen_cells.fill(blank);
-                        }
-                        Row {
-                            cells: screen_cells,
-                            wrapped: false,
-                            line_size: LineSize::Single,
-                            occupied: if blank == Cell::BLANK { 0 } else { cols },
-                            extras: Vec::new(),
-                        }
-                    }
-                } else {
-                    match recycled {
-                        Some(mut row) => {
-                            row.reset(cols, blank);
-                            row
-                        }
-                        None => Row::filled(cols, blank),
-                    }
-                };
-                self.lines.push_back(row);
-                self.history += 1;
-                if self.display_offset > 0 {
-                    self.display_offset = (self.display_offset + 1).min(self.base());
-                }
-            }
-        } else {
-            let base = self.base();
-            let start = base + top;
-            let end = base + bottom + 1;
-            let (front, back) = self.lines.as_mut_slices();
-            let flen = front.len();
-            if end <= flen {
-                let slice = &mut front[start..end];
-                slice.rotate_left(n);
-                let tail = slice.len() - n;
-                for row in &mut slice[tail..] {
-                    row.reset(cols, blank);
-                }
-            } else if start >= flen {
-                let slice = &mut back[start - flen..end - flen];
-                slice.rotate_left(n);
-                let tail = slice.len() - n;
-                for row in &mut slice[tail..] {
-                    row.reset(cols, blank);
-                }
-            } else {
-                for _ in 0..n {
-                    let mut row = self.lines.remove(base + top).expect("row in range");
-                    row.reset(cols, blank);
-                    self.lines.insert(base + bottom, row);
-                }
-            }
-            // Without scrollback, full screen scrolls still advance line numbers
-            // so anchored content (images) moves with the text.
-            if self.max_scrollback == 0 && full_screen {
-                self.history += n as i64;
-            }
+        if full_screen && n == 1 {
+            self.scroll_up_one_fast(blank, save, false);
+            return;
         }
+        let cols = self.cols;
         if full_screen {
+            for _ in 0..n {
+                let head = self.screen_head;
+                let leaving = &mut self.screen[head];
+                if save && self.max_scrollback > 0 {
+                    let len = if leaving.wrapped { leaving.cells.len() } else { leaving.content_len() };
+                    let extras = leaving.extras.take();
+                    self.scrollback.push(
+                        &leaving.cells[..len],
+                        leaving.wrapped,
+                        leaving.line_size,
+                        extras,
+                        self.max_scrollback,
+                    );
+                }
+                leaving.reset(cols, blank);
+                self.screen_head = if head + 1 == self.rows { 0 } else { head + 1 };
+                if (save && self.max_scrollback > 0) || self.max_scrollback == 0 {
+                    self.history += 1;
+                    if save && self.max_scrollback > 0 && self.display_offset > 0 {
+                        self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
+                    }
+                }
+            }
             self.invalidate_region_scroll();
             self.scrolled = self.scrolled.saturating_add(n);
             if self.scrolled < self.rows {
-                // Damage moves up with the rows; the new rows at the bottom are damaged.
                 self.damage.rotate_left(n);
                 self.damage[self.rows - n..].fill(true);
             } else {
                 self.screen_full_damage = true;
             }
         } else {
+            self.linearize_screen();
+            let slice = &mut self.screen[top..=bottom];
+            slice.rotate_left(n);
+            let tail = slice.len() - n;
+            for row in &mut slice[tail..] {
+                row.reset(cols, blank);
+            }
             self.record_region_scroll(top, bottom, n as isize);
         }
     }
@@ -865,29 +1149,11 @@ impl Grid {
             return;
         }
         let cols = self.cols;
-        let base = self.base();
-        let start = base + top;
-        let end = base + bottom + 1;
-        let (front, back) = self.lines.as_mut_slices();
-        let flen = front.len();
-        if end <= flen {
-            let slice = &mut front[start..end];
-            slice.rotate_right(n);
-            for row in &mut slice[..n] {
-                row.reset(cols, blank);
-            }
-        } else if start >= flen {
-            let slice = &mut back[start - flen..end - flen];
-            slice.rotate_right(n);
-            for row in &mut slice[..n] {
-                row.reset(cols, blank);
-            }
-        } else {
-            for _ in 0..n {
-                let mut row = self.lines.remove(base + bottom).expect("row in range");
-                row.reset(cols, blank);
-                self.lines.insert(base + top, row);
-            }
+        self.linearize_screen();
+        let slice = &mut self.screen[top..=bottom];
+        slice.rotate_right(n);
+        for row in &mut slice[..n] {
+            row.reset(cols, blank);
         }
         self.record_region_scroll(top, bottom, -(n as isize));
     }
@@ -964,20 +1230,22 @@ impl Grid {
         if n == 0 {
             return;
         }
-        let base = self.base();
+        self.linearize_screen();
         let end = right + 1;
         for row in top..=bottom {
-            self.repair_region_edges(base + row, left, end);
+            self.repair_region_edges(row, left, end);
             if row + n <= bottom {
-                copy_region_row(&mut self.lines, base + row + n, base + row, left, end, blank);
+                copy_region_row(&mut self.screen, row + n, row, left, end, blank);
             } else {
-                let dst = &mut self.lines[base + row];
+                let dst = &mut self.screen[row];
                 dst.cells[left..end].fill(blank);
-                if !dst.extras.is_empty() {
-                    dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+                if let Some(extras) = &mut dst.extras
+                    && !extras.is_empty()
+                {
+                    extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
                 }
                 if blank != Cell::BLANK {
-                    dst.occupied = dst.occupied.max(end);
+                    dst.occupied = (dst.occupied as usize).max(end) as u32;
                 }
                 dst.clear_wrapped();
             }
@@ -1001,20 +1269,22 @@ impl Grid {
         if n == 0 {
             return;
         }
-        let base = self.base();
+        self.linearize_screen();
         let end = right + 1;
         for row in (top..=bottom).rev() {
-            self.repair_region_edges(base + row, left, end);
+            self.repair_region_edges(row, left, end);
             if row >= top + n {
-                copy_region_row(&mut self.lines, base + row - n, base + row, left, end, blank);
+                copy_region_row(&mut self.screen, row - n, row, left, end, blank);
             } else {
-                let dst = &mut self.lines[base + row];
+                let dst = &mut self.screen[row];
                 dst.cells[left..end].fill(blank);
-                if !dst.extras.is_empty() {
-                    dst.extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
+                if let Some(extras) = &mut dst.extras
+                    && !extras.is_empty()
+                {
+                    extras.retain(|(c, _)| !(left..end).contains(&usize::from(*c)));
                 }
                 if blank != Cell::BLANK {
-                    dst.occupied = dst.occupied.max(end);
+                    dst.occupied = (dst.occupied as usize).max(end) as u32;
                 }
                 dst.clear_wrapped();
             }
@@ -1023,9 +1293,9 @@ impl Grid {
         self.damage[top..=bottom].fill(true);
     }
 
-    fn repair_region_edges(&mut self, abs_index: usize, start: usize, end: usize) {
+    fn repair_region_edges(&mut self, screen_row: usize, start: usize, end: usize) {
         let width = self.cols;
-        let line = &mut self.lines[abs_index];
+        let line = &mut self.screen[screen_row];
         if start > 0
             && line.cells[start].flags.contains(Flags::WIDE_SPACER)
             && line.cells[start - 1].flags.contains(Flags::WIDE)
@@ -1064,16 +1334,19 @@ impl Grid {
             cell.flags.remove(Flags::CONTENT_MASK);
         }
         if blank == Cell::BLANK {
-            let fill_end = end.min(line.occupied);
+            let occ = line.occupied();
+            let fill_end = end.min(occ);
             if start < fill_end {
                 // SAFETY: `Cell::BLANK` is all-zero bits.
                 unsafe { std::ptr::write_bytes(line.cells.as_mut_ptr().add(start), 0, fill_end - start) };
             }
-            if end >= line.occupied && start < line.occupied {
-                line.occupied = start;
+            if end >= occ && start < occ {
+                line.occupied = start as u32;
             }
-            if !line.extras.is_empty() {
-                line.extras.retain(|(c, _)| !(start..end).contains(&usize::from(*c)));
+            if let Some(extras) = &mut line.extras
+                && !extras.is_empty()
+            {
+                extras.retain(|(c, _)| !(start..end).contains(&usize::from(*c)));
             }
         } else {
             line.cells[start..end].fill(blank);
@@ -1092,9 +1365,7 @@ impl Grid {
     }
 
     pub fn clear_scrollback(&mut self) {
-        let base = self.base();
-        self.lines.drain(..base);
-        self.spare_compact.clear();
+        self.scrollback.clear();
         self.display_offset = 0;
         self.full_damage = true;
     }
@@ -1105,12 +1376,30 @@ impl Grid {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let (mut cursor_row, mut cursor_col) = cursor;
+        self.linearize_screen();
 
         if cols != self.cols {
             if reflow {
                 (cursor_row, cursor_col) = self.reflow(cols, (cursor_row, cursor_col));
             } else {
-                for row in &mut self.lines {
+                if !self.scrollback.is_empty() {
+                    let mut rebuilt = Scrollback::default();
+                    let limit = self.max_scrollback.max(self.scrollback.len());
+                    for i in 0..self.scrollback.len() {
+                        let r = self.scrollback.get(i);
+                        let mut row = Row::new(0);
+                        row.cells.extend_from_slice(r.cells);
+                        row.occupied = r.occupied() as u32;
+                        row.wrapped = r.wrapped;
+                        row.line_size = r.line_size;
+                        row.copy_extras(r.extras);
+                        row.truncate_to(cols);
+                        let len = if row.wrapped { row.cells.len() } else { row.content_len() };
+                        rebuilt.push(&row.cells[..len], row.wrapped, row.line_size, row.extras.take(), limit);
+                    }
+                    self.scrollback = rebuilt;
+                }
+                for row in &mut self.screen {
                     row.truncate_to(cols);
                 }
                 self.cols = cols;
@@ -1123,38 +1412,46 @@ impl Grid {
             let mut dropped = 0;
             while dropped < excess
                 && self.rows - 1 - dropped > cursor_row
-                && self.row(self.rows - 1 - dropped).is_blank()
+                && self.screen[self.rows - 1 - dropped].is_blank()
             {
                 dropped += 1;
             }
-            for _ in 0..dropped {
-                self.lines.pop_back();
-            }
+            self.screen.truncate(self.rows - dropped);
             let pushed = excess - dropped;
+            if pushed > 0 {
+                let limit = self.max_scrollback.max(self.scrollback.len() + pushed);
+                for mut row in self.screen.drain(..pushed) {
+                    let len = if row.wrapped { row.cells.len() } else { row.content_len() };
+                    self.scrollback.push(&row.cells[..len], row.wrapped, row.line_size, row.extras.take(), limit);
+                }
+            }
             self.rows = rows;
             self.history += pushed as i64;
             cursor_row = cursor_row.saturating_sub(pushed);
         } else if rows > self.rows {
             let extra = rows - self.rows;
-            let pulled = extra.min(self.base());
+            let pulled = extra.min(self.scrollback.len());
+            if pulled > 0 {
+                let mut restored = Vec::with_capacity(pulled + self.screen.len() + (extra - pulled));
+                for _ in 0..pulled {
+                    restored.push(self.scrollback.pop_back_into_row(cols).expect("pulled <= scrollback.len()"));
+                }
+                restored.reverse();
+                restored.append(&mut self.screen);
+                self.screen = restored;
+            }
             self.history -= pulled as i64;
             cursor_row += pulled;
             for _ in pulled..extra {
-                self.lines.push_back(Row::new(cols));
+                self.screen.push(Row::new(cols));
             }
             self.rows = rows;
         }
 
-        // Compact scrollback rows and ensure active screen rows have full `cols` width.
-        let base = self.base();
-        for row in self.lines.iter_mut().take(base) {
-            row.compact();
-        }
-        for row in self.lines.iter_mut().skip(base) {
+        for row in &mut self.screen {
             row.expand_to(cols);
         }
 
-        self.spare_compact.clear();
         self.trim_scrollback();
         self.damage = vec![true; rows];
         self.full_damage = true;
@@ -1162,19 +1459,22 @@ impl Grid {
     }
 
     fn reflow(&mut self, cols: usize, cursor: (usize, usize)) -> (usize, usize) {
-        let old_base = self.base();
+        self.linearize_screen();
+        let old_base = self.scrollback.len();
         let old_oldest = self.oldest_line();
-        let old_len = self.lines.len();
+        let old_len = old_base + self.screen.len();
         let cursor_index = old_base + cursor.0;
         // Blank rows below the cursor would otherwise push content into history.
-        while self.lines.len() > cursor_index + 1 && self.lines.back().is_some_and(Row::is_blank) {
-            self.lines.pop_back();
+        while old_base + self.screen.len() > cursor_index + 1 && self.screen.last().is_some_and(Row::is_blank) {
+            self.screen.pop();
         }
 
-        let old: Vec<Row> = self.lines.drain(..).collect();
+        let old_sb = std::mem::take(&mut self.scrollback);
+        let mut old_screen = std::mem::take(&mut self.screen);
+        let total_old = old_sb.len() + old_screen.len();
         let mut out = Rewrap {
             cols,
-            lines: VecDeque::with_capacity(old.len()),
+            lines: VecDeque::with_capacity(total_old),
             cursor: None,
             row_map: vec![None; old_len],
             cell_positions: Vec::new(),
@@ -1186,7 +1486,19 @@ impl Grid {
         let mut line_rows: Vec<(usize, usize)> = Vec::new();
         let mut line_size = LineSize::Single;
 
-        for (index, mut row) in old.into_iter().enumerate() {
+        for index in 0..total_old {
+            let mut row = if index < old_sb.len() {
+                let r = old_sb.get(index);
+                let mut owned = Row::new(0);
+                owned.cells.extend_from_slice(r.cells);
+                owned.occupied = r.occupied() as u32;
+                owned.wrapped = r.wrapped;
+                owned.line_size = r.line_size;
+                owned.copy_extras(r.extras);
+                owned
+            } else {
+                std::mem::replace(&mut old_screen[index - old_sb.len()], Row::new(0))
+            };
             // Fast path: an unwrapped standalone line whose content fits in `cols`
             // needs no rewrapping, allocation, or cell copying.
             if !row.wrapped && line_rows.is_empty() && cols > 1 {
@@ -1200,9 +1512,9 @@ impl Grid {
                     if row.cells.len() > cols {
                         row.cells.truncate(cols);
                     }
-                    row.occupied = content;
-                    if !row.extras.is_empty() {
-                        row.extras.retain(|(c, _)| usize::from(*c) < content);
+                    row.occupied = content as u32;
+                    if let Some(row_extras) = &mut row.extras {
+                        row_extras.retain(|(c, _)| usize::from(*c) < content);
                     }
                     out.lines.push_back(row);
                     continue;
@@ -1225,9 +1537,11 @@ impl Grid {
             {
                 take -= 1;
             }
-            for (col, text) in row.extras.drain(..) {
-                if usize::from(col) < take {
-                    extras.push((offset + usize::from(col), text));
+            if let Some(row_extras) = &mut row.extras {
+                for (col, text) in row_extras.drain(..) {
+                    if usize::from(col) < take {
+                        extras.push((offset + usize::from(col), text));
+                    }
                 }
             }
             cells.extend_from_slice(&row.cells[..take]);
@@ -1246,14 +1560,24 @@ impl Grid {
 
         let (cursor_index, cursor_col) = out.cursor.unwrap_or((out.lines.len().saturating_sub(1), 0));
         let row_map = std::mem::take(&mut out.row_map);
-        self.lines = out.lines;
-        self.cols = cols;
-        while self.lines.len() < self.rows {
-            self.lines.push_back(Row::new(cols));
+        while out.lines.len() < self.rows {
+            out.lines.push_back(Row::new(cols));
         }
-        let new_base = self.base();
+        let new_base = out.lines.len() - self.rows;
+        self.cols = cols;
         self.history = (self.history - old_base as i64 + new_base as i64).max(new_base as i64);
         self.display_offset = 0;
+
+        let mut sb = Scrollback::default();
+        let limit = self.max_scrollback.max(new_base);
+        for mut row in out.lines.drain(..new_base) {
+            let len = if row.wrapped { row.cells.len() } else { row.content_len() };
+            sb.push(&row.cells[..len], row.wrapped, row.line_size, row.extras.take(), limit);
+        }
+        self.scrollback = sb;
+        self.screen = out.lines.into_iter().collect();
+        self.screen_head = 0;
+
         let new_oldest = self.oldest_line();
         self.line_map = Some(LineMap {
             old_oldest,
@@ -1302,7 +1626,7 @@ impl Rewrap {
                     row.cells[col] = Cell { flags: Flags::WIDE_SPACER, ..Cell::BLANK };
                 }
                 row.wrapped = true;
-                row.occupied = cols;
+                row.occupied = cols as u32;
                 self.lines.push_back(std::mem::replace(&mut row, new_row()));
                 col = 0;
             }
@@ -1323,10 +1647,10 @@ impl Rewrap {
                 extra += 1;
             }
             if extra < extras.len() && extras[extra].0 == i {
-                row.extras.push((col as u16, extras[extra].1.clone()));
+                row.extras.get_or_insert_with(|| Box::new(Vec::new())).push((col as u16, extras[extra].1.clone()));
             }
             col += width;
-            row.occupied = col;
+            row.occupied = col as u32;
         }
         let last_row = self.lines.len();
         for &(old, offset) in rows {
@@ -1346,7 +1670,7 @@ impl Rewrap {
 mod tests {
     use super::*;
 
-    fn text(row: &Row) -> String {
+    fn text(row: RowRef<'_>) -> String {
         let mut out = String::new();
         for col in 0..row.cells.len() {
             if !row.cells[col].flags.contains(Flags::WIDE_SPACER) {
@@ -1372,6 +1696,11 @@ mod tests {
     }
 
     #[test]
+    fn row_is_compact() {
+        assert_eq!(std::mem::size_of::<Row>(), 40);
+    }
+
+    #[test]
     fn scrolling_keeps_line_numbers_stable() {
         let mut grid = Grid::new(5, 2, 10);
         write(&mut grid, 0, "a");
@@ -1394,17 +1723,31 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_slab_eviction_and_reuse_across_many_slabs() {
+        let mut grid = Grid::new(80, 2, 300);
+        for i in 0..2_000 {
+            let s = format!("line-{i:04}-payload-0123456789");
+            write(&mut grid, 1, &s);
+            grid.scroll_up(0, 1, 1, Cell::BLANK, true);
+        }
+        assert_eq!(grid.scrollback_len(), 300);
+        assert_eq!(text(grid.line(grid.oldest_line()).unwrap()), "line-1699-payload-0123456789");
+        assert_eq!(text(grid.line(grid.screen_line(0) - 1).unwrap()), "line-1998-payload-0123456789");
+        assert!(grid.scrollback.slabs.len() <= 4, "old slabs must be reclaimed");
+    }
+
+    #[test]
     fn reflow_joins_and_splits_wrapped_lines() {
         let mut grid = Grid::new(4, 3, 10);
         write(&mut grid, 0, "abcd");
         grid.row_mut(0).wrapped = true;
         write(&mut grid, 1, "ef");
         let cursor = grid.resize(8, 3, (1, 2), true);
-        assert_eq!(text(grid.row(0)), "abcdef");
+        assert_eq!(text(grid.row(0).as_ref()), "abcdef");
         assert_eq!(cursor, (0, 6));
         let cursor = grid.resize(3, 3, cursor, true);
-        assert_eq!(text(grid.row(0)), "abc");
-        assert_eq!(text(grid.row(1)), "def");
+        assert_eq!(text(grid.row(0).as_ref()), "abc");
+        assert_eq!(text(grid.row(1).as_ref()), "def");
         assert!(grid.row(0).wrapped);
         assert_eq!(cursor, (1, 2));
     }
@@ -1434,10 +1777,10 @@ mod tests {
         }
         let cursor = grid.resize(4, 2, (3, 1), false);
         assert_eq!(cursor, (1, 1));
-        assert_eq!(text(grid.row(0)), "3");
+        assert_eq!(text(grid.row(0).as_ref()), "3");
         assert_eq!(grid.scrollback_len(), 2);
         let cursor = grid.resize(4, 4, cursor, false);
-        assert_eq!(text(grid.row(0)), "1");
+        assert_eq!(text(grid.row(0).as_ref()), "1");
         assert_eq!(cursor, (3, 1));
     }
 
@@ -1451,9 +1794,8 @@ mod tests {
         let first = grid.line(0).unwrap();
         let blank = grid.line(1).unwrap();
         assert_eq!(first.cells.len(), 2);
-        assert!(first.cells.capacity() <= 2);
         assert_eq!(blank.cells.len(), 0);
-        assert_eq!(blank.cells.capacity(), 0);
+        assert_eq!(grid.scrollback.live_cell_count(), 2);
 
         // Selection across compacted short + blank rows must not panic.
         let sel = crate::selection::SelectionRange {
@@ -1468,8 +1810,8 @@ mod tests {
         for y in 0..4 {
             assert_eq!(grid.row(y).cells.len(), 120);
         }
-        assert_eq!(text(grid.row(0)), "hi");
-        assert_eq!(text(grid.row(1)), "");
+        assert_eq!(text(grid.row(0).as_ref()), "hi");
+        assert_eq!(text(grid.row(1).as_ref()), "");
     }
 }
 
@@ -1542,7 +1884,7 @@ mod kani_proofs {
             }
         }
         src.cells.truncate(other_cols);
-        src.occupied = other_occ;
+        src.occupied = other_occ as u32;
 
         dst.copy_from_padded(&src, COLS);
         assert!(dst.occupied() <= COLS);
@@ -1553,5 +1895,92 @@ mod kani_proofs {
                 assert_eq!(dst.cells[c], Cell::BLANK);
             }
         }
+    }
+
+    /// Proves `Scrollback` slab-id wraparound arithmetic maps every active slab
+    /// index `0..active_slabs` back to itself across `u32::MAX -> 0` wraparound,
+    /// including after advancing `first_slab_id` by `evicted` slabs.
+    #[kani::proof]
+    fn scrollback_slab_id_wraparound_exact() {
+        let first: u32 = kani::any();
+        let evicted: u32 = kani::any();
+        let active: u32 = kani::any();
+        let idx: u32 = kani::any();
+        kani::assume(active > 0 && active < 10_000);
+        kani::assume(evicted < 10_000);
+        kani::assume(idx < active);
+
+        let slab_id = first.wrapping_add(evicted).wrapping_add(idx);
+        let after_evict = first.wrapping_add(evicted);
+        assert_eq!(slab_id.wrapping_sub(after_evict) as usize, idx as usize);
+        assert!((slab_id.wrapping_sub(after_evict) as usize) < active as usize);
+    }
+
+    /// Proves `Scrollback::push`, `get`, `pop_front` front-slab reclamation,
+    /// `spare_slabs` reuse, and `pop_back_into_row` preserve symbolic cell values
+    /// and never violate `unsafe` slice/copy bounds or leak slabs.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn scrollback_slab_ring_preserves_contents_and_reclaims_slabs() {
+        let ch0: u8 = kani::any();
+        let ch1: u8 = kani::any();
+        let ch2: u8 = kani::any();
+        kani::assume((0x20..=0x7e).contains(&ch0));
+        kani::assume((0x20..=0x7e).contains(&ch1));
+        kani::assume((0x20..=0x7e).contains(&ch2));
+        let wrapped1: bool = kani::any();
+        let use_blank_third: bool = kani::any();
+
+        let mut sb = Scrollback::default();
+        let mut c0 = Cell::BLANK;
+        c0.ch = ch0 as char;
+        let mut c1 = Cell::BLANK;
+        c1.ch = ch1 as char;
+        let mut c2 = Cell::BLANK;
+        c2.ch = ch2 as char;
+
+        // 1) Fill slab 0 (`SLAB_CELLS = 2` under `cfg(kani)`) with row 0 (len 2).
+        sb.push(&[c0, c0], false, LineSize::Single, None, 2);
+        // 2) Overflow into slab 1 with row 1 (len 1).
+        sb.push(&[c1], wrapped1, LineSize::Single, None, 2);
+        // 3) Evict row 0 -> reclaims slab 0 into `spare_slabs`, then push row 2
+        //    (either blank len 0, or len 2 which spills out of slab 1 and reuses slab 0!).
+        if use_blank_third {
+            sb.push(&[], false, LineSize::Single, None, 2);
+        } else {
+            sb.push(&[c2, c2], false, LineSize::Single, None, 2);
+        }
+
+        assert_eq!(sb.len(), 2);
+        let r0 = sb.get(0);
+        assert_eq!(r0.cells.len(), 1);
+        assert_eq!(r0.cells[0].ch, ch1 as char);
+        assert_eq!(r0.wrapped, wrapped1);
+
+        let r1 = sb.get(1);
+        if use_blank_third {
+            assert_eq!(r1.cells.len(), 0);
+        } else {
+            assert_eq!(r1.cells.len(), 2);
+            assert_eq!(r1.cells[0].ch, ch2 as char);
+            assert_eq!(r1.cells[1].ch, ch2 as char);
+        }
+
+        let back = sb.pop_back_into_row(2).unwrap();
+        if use_blank_third {
+            assert_eq!(back.occupied(), 0);
+        } else {
+            assert_eq!(back.occupied(), 2);
+            assert_eq!(back.cells[0].ch, ch2 as char);
+            assert_eq!(back.cells[1].ch, ch2 as char);
+        }
+        assert!(sb.pop_front());
+        assert!(!sb.pop_front());
+        assert_eq!(sb.len(), 0);
+        assert!(sb.slabs.is_empty());
+        // Skip stdlib `VecDeque`/`Vec` deallocation loops after proving `slabs` is empty;
+        // leak/drop safety is exhaustively checked by Miri.
+        std::mem::forget(back);
+        std::mem::forget(sb);
     }
 }

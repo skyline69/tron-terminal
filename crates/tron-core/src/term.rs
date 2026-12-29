@@ -315,20 +315,45 @@ pub struct Stats {
 const UNHANDLED_KEPT: usize = 32;
 
 pub struct Terminal {
+    // Hot parsing fields grouped into the first cache lines.
+    cursor: Cursor,
     grids: [Grid; 2],
     active: usize,
-    cursor: Cursor,
-    saved: [Option<SavedCursor>; 2],
+    modes: Modes,
     scroll_top: usize,
     scroll_bottom: usize,
     scroll_left: usize,
     scroll_right: usize,
-    modes: Modes,
-    tabs: Vec<bool>,
-    charsets: [Charset; 4],
     active_charset: usize,
     /// Single-shift charset override (`SS2`/`SS3`), consumed by the next printed char.
     single_shift: Option<usize>,
+    charsets: [Charset; 4],
+    /// East Asian ambiguous-width character width (`1` or `2`).
+    ambiguous_width: u8,
+    /// Scaled text (OSC 66) was written, so writes must check for it.
+    multicell: bool,
+    /// True while inside [`crate::Parser::advance`], enabling deferred bottom-row clears.
+    defer_clear: bool,
+    /// Pending unzeroed leading slice `[pending_clear_start..pending_clear_end)` on the
+    /// bottom row of the active screen (always empty outside `Parser::advance`).
+    pending_clear_start: usize,
+    pending_clear_end: usize,
+    /// Cell that combining characters attach to.
+    last_cluster: Option<(usize, usize)>,
+    /// Last printed grapheme cluster base char for `REP` (`CSI Ps b`), cleared by controls/escapes.
+    last_char: Option<char>,
+    last_was_zwj: bool,
+    /// True when the last character in `last_cluster` was an Indic virama (GB9c).
+    last_was_virama: bool,
+    /// Combining/joined tail of `last_char` (reused allocation, empty in the ASCII/BMP fast path).
+    last_grapheme_extra: String,
+    stats: Stats,
+    /// A window shows the inspector: sequences it ignores are kept by name.
+    inspecting: bool,
+
+    // Warm/cold terminal state.
+    saved: [Option<SavedCursor>; 2],
+    tabs: Vec<bool>,
     default_cursor_shape: CursorShape,
     default_cursor_blink: bool,
     cursor_shape: CursorShape,
@@ -338,27 +363,16 @@ pub struct Terminal {
     title_dirty: bool,
     responses: Vec<u8>,
     events: Vec<TermEvent>,
-    /// Last printed grapheme cluster base char for `REP` (`CSI Ps b`), cleared by controls/escapes.
-    last_char: Option<char>,
-    /// Combining/joined tail of `last_char` (reused allocation, empty in the ASCII/BMP fast path).
-    last_grapheme_extra: String,
-    /// Cell that combining characters attach to.
-    last_cluster: Option<(usize, usize)>,
-    last_was_zwj: bool,
-    /// True when the last character in `last_cluster` was an Indic virama (GB9c).
-    last_was_virama: bool,
     sync_started: Option<Instant>,
     /// Set when `SYNC_TIMEOUT` expires without clearing `Modes::SYNC_OUTPUT`.
     sync_timed_out: bool,
     /// Set whenever `CSI ?2026l` ends a synchronized output block.
     sync_ended: bool,
-    /// East Asian ambiguous-width character width (`1` or `2`).
-    ambiguous_width: u8,
     /// Shared Sixel color palette when `SIXEL_PRIVATE_PALETTE` (`?1070`) is off.
     sixel_shared_palette: Option<Vec<[u8; 3]>>,
     max_scrollback: usize,
-    default_palette: Palette,
-    palette: Palette,
+    default_palette: Box<Palette>,
+    palette: Box<Palette>,
     palette_generation: u64,
     graphics: Graphics,
     cell_pixels: (u32, u32),
@@ -385,8 +399,6 @@ pub struct Terminal {
     pointer_stack: Vec<String>,
     /// iTerm2 image arriving with `MultipartFile`, still base64 encoded.
     multipart_image: Option<(InlineImageArgs, Vec<u8>)>,
-    /// Scaled text (OSC 66) was written, so writes must check for it.
-    multicell: bool,
     /// Kitty keyboard protocol flag stacks for the primary and alternate screen.
     keyboard: [Vec<u8>; 2],
     /// xterm `modifyOtherKeys` level (`CSI > 4 ; level m`), 0 when off.
@@ -397,12 +409,9 @@ pub struct Terminal {
     /// Order in which hyperlink slots were allocated, for FIFO eviction at `MAX_HYPERLINKS`.
     link_order: VecDeque<u16>,
     /// Deduplication map for explicit `id=` hyperlinks only (anonymous links are never merged).
-    link_ids: std::collections::HashMap<(String, String), u16>,
+    link_ids: foldhash::HashMap<(String, String), u16>,
     title_stack: Vec<String>,
     extended: ExtendedTable,
-    stats: Stats,
-    /// A window shows the inspector: sequences it ignores are kept by name.
-    inspecting: bool,
 }
 
 impl Terminal {
@@ -444,10 +453,14 @@ impl Terminal {
             sync_timed_out: false,
             sync_ended: false,
             ambiguous_width: 1,
+            multicell: false,
+            defer_clear: false,
+            pending_clear_start: 0,
+            pending_clear_end: 0,
             sixel_shared_palette: None,
             max_scrollback,
-            default_palette: Palette::default(),
-            palette: Palette::default(),
+            default_palette: Box::new(Palette::default()),
+            palette: Box::new(Palette::default()),
             palette_generation: 0,
             graphics: Graphics::new(),
             cell_pixels: (8, 16),
@@ -464,13 +477,12 @@ impl Terminal {
             pointer_shape_set: false,
             pointer_stack: Vec::new(),
             multipart_image: None,
-            multicell: false,
             keyboard: [Vec::new(), Vec::new()],
             modify_other_keys: 0,
             dcs: None,
             links: Vec::new(),
             link_order: VecDeque::new(),
-            link_ids: std::collections::HashMap::new(),
+            link_ids: foldhash::HashMap::default(),
             title_stack: Vec::new(),
             extended: ExtendedTable::new(),
             stats: Stats::default(),
@@ -646,14 +658,14 @@ impl Terminal {
         if full {
             for y in 0..rows {
                 snapshot.damaged[y] = true;
-                snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
+                snapshot.rows[y].copy_from_ref_padded(grid.visible_row(y), cols);
             }
         } else if at_bottom {
             for y in 0..rows {
                 let damaged = grid.is_screen_row_damaged(y);
                 snapshot.damaged[y] = damaged;
                 if damaged {
-                    snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
+                    snapshot.rows[y].copy_from_ref_padded(grid.visible_row(y), cols);
                 }
             }
         } else {
@@ -676,14 +688,14 @@ impl Terminal {
                 let damaged = newly_exposed || live_damaged;
                 snapshot.damaged[y] = damaged;
                 if damaged {
-                    snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
+                    snapshot.rows[y].copy_from_ref_padded(grid.visible_row(y), cols);
                 }
             }
         }
         match grid.overscan_row().filter(|_| snapshot.want_overscan) {
             Some(row) => {
                 let mut overscan = snapshot.overscan.take().unwrap_or_else(|| crate::grid::Row::new(0));
-                overscan.copy_from_padded(row, cols);
+                overscan.copy_from_ref_padded(row, cols);
                 snapshot.overscan = Some(overscan);
             }
             None => snapshot.overscan = None,
@@ -695,7 +707,7 @@ impl Terminal {
         snapshot.modes = Some(self.modes);
         snapshot.alt_screen = self.active == ALTERNATE;
         if snapshot.palette_generation != self.palette_generation {
-            snapshot.palette = self.palette;
+            snapshot.palette = *self.palette;
             snapshot.palette_generation = self.palette_generation;
         }
         let known = snapshot.extended.len().min(self.extended.entries().len());
@@ -1345,6 +1357,11 @@ impl Terminal {
     }
 
     /// Events for the embedding application, oldest first.
+    #[inline]
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     pub fn take_events(&mut self) -> Vec<TermEvent> {
         std::mem::take(&mut self.events)
     }
@@ -1373,8 +1390,8 @@ impl Terminal {
     /// Sets the configured colors. Application overrides are discarded.
     pub fn set_default_palette(&mut self, palette: Palette) {
         let was_dark = self.is_dark();
-        self.default_palette = palette;
-        self.palette = palette;
+        *self.default_palette = palette;
+        *self.palette = palette;
         self.palette_generation += 1;
         if self.modes.contains(Modes::COLOR_SCHEME_UPDATES) && self.is_dark() != was_dark {
             let scheme = if self.is_dark() { 1 } else { 2 };
@@ -1672,10 +1689,15 @@ impl Terminal {
     }
 
     fn linefeed(&mut self) {
+        self.linefeed_inner(false);
+    }
+
+    #[inline]
+    fn linefeed_inner(&mut self, defer: bool) {
         self.cursor.pending_wrap = false;
         let in_h = (self.scroll_left..=self.scroll_right).contains(&self.cursor.col);
         if self.cursor.row == self.scroll_bottom && in_h {
-            self.scroll_up(1);
+            self.scroll_up_inner(1, defer);
         } else if self.cursor.row + 1 < self.rows() {
             self.cursor.row += 1;
         }
@@ -1724,9 +1746,51 @@ impl Terminal {
         self.graphics.erase_cells(lines, cols, self.active == ALTERNATE, self.cell_pixels);
     }
 
+    #[inline(always)]
+    fn flush_pending_clear(&mut self) {
+        if self.pending_clear_start < self.pending_clear_end {
+            self.flush_pending_clear_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_pending_clear_slow(&mut self) {
+        let start = self.pending_clear_start;
+        let end = self.pending_clear_end;
+        self.pending_clear_start = 0;
+        self.pending_clear_end = 0;
+        self.grids[self.active].clear_bottom_range(start, end);
+    }
+
     fn scroll_up(&mut self, n: usize) {
+        self.scroll_up_inner(n, false);
+    }
+
+    fn scroll_up_inner(&mut self, n: usize, defer: bool) {
+        self.flush_pending_clear();
         let blank = self.blank();
         let full_screen = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows() && !self.has_h_margins();
+        if full_screen && n == 1 {
+            let save = self.active == PRIMARY;
+            let grid = &mut self.grids[self.active];
+            let stale_end = grid.scroll_up_one_fast(blank, save, defer);
+            if stale_end > 0 {
+                self.pending_clear_start = 0;
+                self.pending_clear_end = stale_end;
+            }
+            if !self.graphics.placements().is_empty() {
+                let oldest = grid.oldest_line();
+                self.graphics.prune(oldest, self.active == ALTERNATE);
+            }
+            if save && !self.marks.is_empty() {
+                let oldest = self.grids[self.active].oldest_line();
+                while self.marks.front().is_some_and(|m| m.prompt.max(m.output_end.unwrap_or(m.prompt)) < oldest) {
+                    self.marks.pop_front();
+                }
+            }
+            return;
+        }
         if !full_screen {
             let top = self.grids[self.active].screen_line(self.scroll_top);
             let bottom = self.grids[self.active].screen_line(self.scroll_bottom);
@@ -1753,9 +1817,12 @@ impl Terminal {
         let save = self.active == PRIMARY;
         let grid = &mut self.grids[self.active];
         grid.scroll_up(self.scroll_top, self.scroll_bottom, n, blank, save);
-        let oldest = grid.oldest_line();
-        self.graphics.prune(oldest, self.active == ALTERNATE);
+        if !self.graphics.placements().is_empty() {
+            let oldest = grid.oldest_line();
+            self.graphics.prune(oldest, self.active == ALTERNATE);
+        }
         if save && !self.marks.is_empty() {
+            let oldest = self.grids[self.active].oldest_line();
             while self.marks.front().is_some_and(|m| m.prompt.max(m.output_end.unwrap_or(m.prompt)) < oldest) {
                 self.marks.pop_front();
             }
@@ -2581,7 +2648,7 @@ impl Terminal {
         let shape = self.default_cursor_shape;
         let blink = self.default_cursor_blink;
         let ambiguous_width = self.ambiguous_width;
-        let palette = self.default_palette;
+        let palette = *self.default_palette;
         let generation = self.palette_generation + 1;
         let cell_pixels = self.cell_pixels;
         let separators = std::mem::take(&mut self.word_separators);
@@ -2605,8 +2672,8 @@ impl Terminal {
         self.modes.set(Modes::CURSOR_BLINK, blink);
         self.ambiguous_width = ambiguous_width;
         self.title = title;
-        self.default_palette = palette;
-        self.palette = palette;
+        *self.default_palette = palette;
+        *self.palette = palette;
         self.palette_generation = generation;
         self.cell_pixels = cell_pixels;
         self.word_separators = separators;
@@ -2799,24 +2866,24 @@ impl Terminal {
 
     fn sgr(&mut self, params: &Params) {
         let plain = self.cursor.link_extended;
-        let mut underline_color = self.cursor.underline_color;
-        let mut extended_changed = false;
-        let mut unhandled = [0u16; crate::parser::MAX_PARAMS];
-        let mut unhandled_len = 0usize;
-        let pen = &mut self.cursor.pen;
         if params.is_empty() {
-            *pen = Cell { extended: plain, ..Cell::BLANK };
+            self.cursor.pen = Cell { extended: plain, ..Cell::BLANK };
             self.cursor.underline_color = Color::DEFAULT;
             return;
         }
+        let mut pen = self.cursor.pen;
+        let mut underline_color = self.cursor.underline_color;
+        let mut extended_changed = false;
         if let Some(values) = params.plain_values() {
             let mut idx = 0;
             while idx < values.len() {
                 match values[idx] {
                     0 => {
-                        *pen = Cell { extended: plain, ..Cell::BLANK };
-                        underline_color = Color::DEFAULT;
-                        extended_changed = true;
+                        pen = Cell { extended: plain, ..Cell::BLANK };
+                        if !underline_color.is_default() {
+                            underline_color = Color::DEFAULT;
+                            extended_changed = true;
+                        }
                     }
                     1 => pen.flags.insert(Flags::BOLD),
                     2 => pen.flags.insert(Flags::DIM),
@@ -2881,15 +2948,14 @@ impl Terminal {
                     53 => pen.flags.insert(Flags::OVERLINE),
                     55 => pen.flags.remove(Flags::OVERLINE),
                     59 => {
-                        underline_color = Color::DEFAULT;
-                        extended_changed = true;
+                        if !underline_color.is_default() {
+                            underline_color = Color::DEFAULT;
+                            extended_changed = true;
+                        }
                     }
                     n @ 90..=97 => pen.fg = Color::indexed((n - 90 + 8) as u8),
                     n @ 100..=107 => pen.bg = Color::indexed((n - 100 + 8) as u8),
-                    n => {
-                        unhandled[unhandled_len] = n;
-                        unhandled_len += 1;
-                    }
+                    n => self.unhandled(format_args!("SGR {n}")),
                 }
                 idx += 1;
             }
@@ -2898,9 +2964,11 @@ impl Terminal {
             while let Some(group) = groups.next() {
                 match group[0] {
                     0 => {
-                        *pen = Cell { extended: plain, ..Cell::BLANK };
-                        underline_color = Color::DEFAULT;
-                        extended_changed = true;
+                        pen = Cell { extended: plain, ..Cell::BLANK };
+                        if !underline_color.is_default() {
+                            underline_color = Color::DEFAULT;
+                            extended_changed = true;
+                        }
                     }
                     1 => pen.flags.insert(Flags::BOLD),
                     2 => pen.flags.insert(Flags::DIM),
@@ -2967,21 +3035,18 @@ impl Terminal {
                     53 => pen.flags.insert(Flags::OVERLINE),
                     55 => pen.flags.remove(Flags::OVERLINE),
                     59 => {
-                        underline_color = Color::DEFAULT;
-                        extended_changed = true;
+                        if !underline_color.is_default() {
+                            underline_color = Color::DEFAULT;
+                            extended_changed = true;
+                        }
                     }
                     n @ 90..=97 => pen.fg = Color::indexed((n - 90 + 8) as u8),
                     n @ 100..=107 => pen.bg = Color::indexed((n - 100 + 8) as u8),
-                    n => {
-                        unhandled[unhandled_len] = n;
-                        unhandled_len += 1;
-                    }
+                    n => self.unhandled(format_args!("SGR {n}")),
                 }
             }
         }
-        for &n in &unhandled[..unhandled_len] {
-            self.unhandled(format_args!("SGR {n}"));
-        }
+        self.cursor.pen = pen;
         if extended_changed {
             self.cursor.underline_color = underline_color;
             if underline_color.is_default() {
@@ -2990,6 +3055,248 @@ impl Terminal {
                 self.update_pen_extended();
             }
         }
+    }
+
+    /// Transactional single-pass SGR fast path for `ESC [ <params> m`.
+    /// `rest` starts immediately after `ESC [`. Mutates only locals until the
+    /// final `'m'` is reached; returns `None` with zero side effects on any
+    /// non-SGR, truncated, or uncommon form so `fast_csi_general` handles it identically.
+    #[inline(always)]
+    fn apply_sgr_raw(&mut self, rest: &[u8]) -> Option<usize> {
+        let &first = rest.first()?;
+        let plain = self.cursor.link_extended;
+        if first == b'm' {
+            self.cursor.pen = Cell { extended: plain, ..Cell::BLANK };
+            self.cursor.underline_color = Color::DEFAULT;
+            self.stats.csi += 1;
+            self.last_cluster = None;
+            self.last_was_zwj = false;
+            self.last_was_virama = false;
+            self.last_char = None;
+            if !self.last_grapheme_extra.is_empty() {
+                self.last_grapheme_extra.clear();
+            }
+            return Some(1);
+        }
+        if first == b'0' && rest.get(1) == Some(&b'm') {
+            self.cursor.pen = Cell { extended: plain, ..Cell::BLANK };
+            self.cursor.underline_color = Color::DEFAULT;
+            self.stats.csi += 1;
+            self.last_cluster = None;
+            self.last_was_zwj = false;
+            self.last_was_virama = false;
+            self.last_char = None;
+            if !self.last_grapheme_extra.is_empty() {
+                self.last_grapheme_extra.clear();
+            }
+            return Some(2);
+        }
+        if !matches!(first, b'0'..=b'9' | b';' | b':') {
+            return None;
+        }
+
+        let mut pen = self.cursor.pen;
+        let mut underline_color = self.cursor.underline_color;
+        let mut extended_changed = false;
+        let mut unhandled_count = 0u64;
+        let mut param_count = 0usize;
+        let mut pos = 0usize;
+        let len = rest.len();
+
+        loop {
+            let (code, sep) = parse_sgr_num(rest, &mut pos);
+            param_count += 1;
+            if param_count > crate::parser::MAX_PARAMS {
+                return None;
+            }
+            if sep == b':' {
+                if code != 4 || pos >= len || !rest[pos].is_ascii_digit() {
+                    return None;
+                }
+                let (style, next_sep) = parse_sgr_num(rest, &mut pos);
+                param_count += 1;
+                if param_count > crate::parser::MAX_PARAMS || (next_sep != b';' && next_sep != b'm') {
+                    return None;
+                }
+                match style {
+                    0 => pen.flags.remove(Flags::ANY_UNDERLINE),
+                    1 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::UNDERLINE);
+                    }
+                    2 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                    }
+                    3 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::CURLY_UNDERLINE);
+                    }
+                    4 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::DOTTED_UNDERLINE);
+                    }
+                    5 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::DASHED_UNDERLINE);
+                    }
+                    _ => {}
+                }
+                if next_sep == b'm' {
+                    break;
+                }
+                // Trailing `;m` falls back to general SGR so trailing 0 param is handled identically.
+                if pos >= len || rest[pos] == b'm' {
+                    return None;
+                }
+                continue;
+            }
+            if sep != b';' && sep != b'm' {
+                return None;
+            }
+            let mut end_sep = sep;
+            match code {
+                0 => {
+                    pen = Cell { extended: plain, ..Cell::BLANK };
+                    if !underline_color.is_default() {
+                        underline_color = Color::DEFAULT;
+                        extended_changed = true;
+                    }
+                }
+                1 => pen.flags.insert(Flags::BOLD),
+                2 => pen.flags.insert(Flags::DIM),
+                3 => pen.flags.insert(Flags::ITALIC),
+                4 => {
+                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                    pen.flags.insert(Flags::UNDERLINE);
+                }
+                5 | 6 => pen.flags.insert(Flags::BLINK),
+                7 => pen.flags.insert(Flags::INVERSE),
+                8 => pen.flags.insert(Flags::HIDDEN),
+                9 => pen.flags.insert(Flags::STRIKETHROUGH),
+                21 => {
+                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                    pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                }
+                22 => pen.flags.remove(Flags::BOLD | Flags::DIM),
+                23 => pen.flags.remove(Flags::ITALIC),
+                24 => pen.flags.remove(Flags::ANY_UNDERLINE),
+                25 => pen.flags.remove(Flags::BLINK),
+                27 => pen.flags.remove(Flags::INVERSE),
+                28 => pen.flags.remove(Flags::HIDDEN),
+                29 => pen.flags.remove(Flags::STRIKETHROUGH),
+                n @ 30..=37 => pen.fg = Color::indexed((n - 30) as u8),
+                code @ (38 | 48 | 58) => {
+                    if end_sep == b';' {
+                        if pos >= len || rest[pos] == b'm' {
+                            return None;
+                        }
+                        let (mode, mode_sep) = parse_sgr_num(rest, &mut pos);
+                        param_count += 1;
+                        if param_count > crate::parser::MAX_PARAMS || (mode_sep != b';' && mode_sep != b'm') {
+                            return None;
+                        }
+                        end_sep = mode_sep;
+                        let color = match mode {
+                            5 if end_sep == b';' => {
+                                if pos >= len || rest[pos] == b'm' {
+                                    return None;
+                                }
+                                let (c, c_sep) = parse_sgr_num(rest, &mut pos);
+                                param_count += 1;
+                                if param_count > crate::parser::MAX_PARAMS || (c_sep != b';' && c_sep != b'm') {
+                                    return None;
+                                }
+                                end_sep = c_sep;
+                                Some(Color::indexed(c.min(255) as u8))
+                            }
+                            2 if end_sep == b';' => {
+                                let mut rgb = [0u16; 3];
+                                let mut got = 0usize;
+                                while got < 3 && end_sep == b';' {
+                                    if pos >= len || rest[pos] == b'm' {
+                                        return None;
+                                    }
+                                    let (v, v_sep) = parse_sgr_num(rest, &mut pos);
+                                    param_count += 1;
+                                    if param_count > crate::parser::MAX_PARAMS || (v_sep != b';' && v_sep != b'm') {
+                                        return None;
+                                    }
+                                    rgb[got] = v;
+                                    got += 1;
+                                    end_sep = v_sep;
+                                }
+                                if got == 3 {
+                                    Some(Color::rgb(
+                                        rgb[0].min(255) as u8,
+                                        rgb[1].min(255) as u8,
+                                        rgb[2].min(255) as u8,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(color) = color {
+                            match code {
+                                38 => pen.fg = color,
+                                48 => pen.bg = color,
+                                _ => {
+                                    underline_color = color;
+                                    extended_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                39 => pen.fg = Color::DEFAULT,
+                n @ 40..=47 => pen.bg = Color::indexed((n - 40) as u8),
+                49 => pen.bg = Color::DEFAULT,
+                53 => pen.flags.insert(Flags::OVERLINE),
+                55 => pen.flags.remove(Flags::OVERLINE),
+                59 => {
+                    if !underline_color.is_default() {
+                        underline_color = Color::DEFAULT;
+                        extended_changed = true;
+                    }
+                }
+                n @ 90..=97 => pen.fg = Color::indexed((n - 90 + 8) as u8),
+                n @ 100..=107 => pen.bg = Color::indexed((n - 100 + 8) as u8),
+                _ => {
+                    if self.inspecting {
+                        return None;
+                    }
+                    unhandled_count += 1;
+                }
+            }
+            if end_sep == b'm' {
+                break;
+            }
+            if pos >= len || rest[pos] == b'm' {
+                return None;
+            }
+        }
+
+        self.cursor.pen = pen;
+        if extended_changed {
+            self.cursor.underline_color = underline_color;
+            if underline_color.is_default() {
+                self.cursor.pen.extended = plain;
+            } else {
+                self.update_pen_extended();
+            }
+        }
+        self.stats.csi += 1;
+        self.stats.unhandled += unhandled_count;
+        self.last_cluster = None;
+        self.last_was_zwj = false;
+        self.last_was_virama = false;
+        self.last_char = None;
+        if !self.last_grapheme_extra.is_empty() {
+            self.last_grapheme_extra.clear();
+        }
+        Some(pos)
     }
 
     /// Recomputes the pen's extended attributes index after its link or underline color changed.
@@ -3236,9 +3543,50 @@ fn default_tabs(cols: usize) -> Vec<bool> {
     (0..cols).map(|c| c % 8 == 0).collect()
 }
 
+/// Parses one SGR decimal parameter starting at `*pos`, advancing past its
+/// trailing `;` or `:` separator and returning `(value, separator_byte_or_0)`.
+#[inline(always)]
+fn parse_sgr_num(raw: &[u8], pos: &mut usize) -> (u16, u8) {
+    let mut val: u32 = 0;
+    let mut i = *pos;
+    let len = raw.len();
+    while i < len {
+        let b = raw[i];
+        if b.is_ascii_digit() {
+            val = (val * 10 + u32::from(b - b'0')).min(u32::from(u16::MAX));
+            i += 1;
+        } else {
+            *pos = i + 1;
+            return (val as u16, b);
+        }
+    }
+    *pos = i;
+    (val as u16, 0)
+}
+
 /// Writes one cell per byte: a copy of `pen` holding that ASCII character.
 #[inline]
 fn fill_ascii(cells: &mut [Cell], bytes: &[u8], pen: Cell) {
+    debug_assert_eq!(cells.len(), bytes.len());
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
+    {
+        if bytes.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified at runtime, `cells.len() == bytes.len()`.
+            unsafe { fill_ascii_avx2(cells, bytes, pen) };
+            return;
+        }
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe { fill_ascii_sse2(cells, bytes, pen) };
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri), not(kani))))]
+    {
+        fill_ascii_scalar(cells, bytes, pen);
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(miri), not(kani))))]
+#[inline]
+fn fill_ascii_scalar(cells: &mut [Cell], bytes: &[u8], pen: Cell) {
     #[cfg(target_endian = "little")]
     {
         // SAFETY: `Cell` is `repr(C)`, 16 bytes without padding, and starts with
@@ -3252,6 +3600,104 @@ fn fill_ascii(cells: &mut [Cell], bytes: &[u8], pen: Cell) {
     #[cfg(not(target_endian = "little"))]
     for (cell, &b) in cells.iter_mut().zip(bytes) {
         *cell = Cell { ch: b as char, ..pen };
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_ascii_avx2(cells: &mut [Cell], bytes: &[u8], pen: Cell) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_or_si256,
+        _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+
+    #[repr(align(32))]
+    struct Masks([[i8; 32]; 8]);
+    const MASKS: Masks = Masks([
+        [
+            0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+        [
+            14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+        ],
+    ]);
+
+    let tpl = Cell { ch: '\0', ..pen };
+    // SAFETY: `tpl` is 16 bytes, `MASKS` rows are 32 bytes, all indices stay in bounds.
+    unsafe {
+        let tpl128 = _mm_loadu_si128((&tpl as *const Cell).cast::<__m128i>());
+        let tpl256 = _mm256_broadcastsi128_si256(tpl128);
+        let m0 = _mm256_loadu_si256(MASKS.0[0].as_ptr().cast::<__m256i>());
+        let m1 = _mm256_loadu_si256(MASKS.0[1].as_ptr().cast::<__m256i>());
+        let m2 = _mm256_loadu_si256(MASKS.0[2].as_ptr().cast::<__m256i>());
+        let m3 = _mm256_loadu_si256(MASKS.0[3].as_ptr().cast::<__m256i>());
+        let m4 = _mm256_loadu_si256(MASKS.0[4].as_ptr().cast::<__m256i>());
+        let m5 = _mm256_loadu_si256(MASKS.0[5].as_ptr().cast::<__m256i>());
+        let m6 = _mm256_loadu_si256(MASKS.0[6].as_ptr().cast::<__m256i>());
+        let m7 = _mm256_loadu_si256(MASKS.0[7].as_ptr().cast::<__m256i>());
+
+        let len = bytes.len();
+        let src = bytes.as_ptr();
+        let dst = cells.as_mut_ptr();
+        let mut i = 0;
+        while i + 16 <= len {
+            let chunk = _mm_loadu_si128(src.add(i).cast::<__m128i>());
+            let dup = _mm256_broadcastsi128_si256(chunk);
+            _mm256_storeu_si256(dst.add(i).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m0)));
+            _mm256_storeu_si256(dst.add(i + 2).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m1)));
+            _mm256_storeu_si256(dst.add(i + 4).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m2)));
+            _mm256_storeu_si256(dst.add(i + 6).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m3)));
+            _mm256_storeu_si256(dst.add(i + 8).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m4)));
+            _mm256_storeu_si256(dst.add(i + 10).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m5)));
+            _mm256_storeu_si256(dst.add(i + 12).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m6)));
+            _mm256_storeu_si256(dst.add(i + 14).cast(), _mm256_or_si256(tpl256, _mm256_shuffle_epi8(dup, m7)));
+            i += 16;
+        }
+        if i < len {
+            fill_ascii_sse2(&mut cells[i..], &bytes[i..], pen);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
+#[inline]
+unsafe fn fill_ascii_sse2(cells: &mut [Cell], bytes: &[u8], pen: Cell) {
+    use std::arch::x86_64::{__m128i, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_or_si128, _mm_storeu_si128};
+    let tpl = Cell { ch: '\0', ..pen };
+    // SAFETY: SSE2 baseline, `cells.len() == bytes.len()`, ASCII bytes are valid `char`s.
+    unsafe {
+        let tpl128 = _mm_loadu_si128((&tpl as *const Cell).cast::<__m128i>());
+        let dst = cells.as_mut_ptr();
+        for (i, &b) in bytes.iter().enumerate() {
+            let v = _mm_or_si128(tpl128, _mm_cvtsi32_si128(i32::from(b)));
+            _mm_storeu_si128(dst.add(i).cast(), v);
+        }
     }
 }
 
@@ -3339,8 +3785,96 @@ fn is_indic_consonant(c: char) -> bool {
     )
 }
 
+/// Two-level deduplicated 2-bit width + cluster-safety lookup table for all
+/// BMP codepoints (`0x0000..=0xFFFF`). Fits in ~3.5 KiB of L1D cache.
+///
+/// Encoding per codepoint:
+/// - `0`: slow path (control, width 0, surrogate, Hangul Jamo extend, Indic virama)
+/// - `1`: always width 1 and cluster-safe
+/// - `2`: always width 2 and cluster-safe
+/// - `3`: ambiguous (`1` when `ambiguous_width == 1`, `2` when `2`) and cluster-safe
+#[cfg(not(kani))]
+struct BmpWidthTable {
+    stage1: [u8; 256],
+    stage2: Vec<[u8; 64]>,
+}
+
+#[cfg(not(kani))]
+impl BmpWidthTable {
+    fn build() -> Self {
+        let mut stage1 = [0u8; 256];
+        let mut stage2: Vec<[u8; 64]> = Vec::new();
+        for hi in 0..256u32 {
+            let mut page = [0u8; 64];
+            for lo in 0..256u32 {
+                let cp = (hi << 8) | lo;
+                let cls: u8 = match char::from_u32(cp) {
+                    Some(c) if !is_hangul_jamo_extend(c) && !is_indic_virama(c) => {
+                        match (char_width(c, 1), char_width(c, 2)) {
+                            (Some(1), Some(1)) => 1,
+                            (Some(2), Some(2)) => 2,
+                            (Some(1), Some(2)) => 3,
+                            _ => 0,
+                        }
+                    }
+                    _ => 0,
+                };
+                page[(lo >> 2) as usize] |= cls << ((lo & 3) * 2);
+            }
+            if let Some(idx) = stage2.iter().position(|p| *p == page) {
+                stage1[hi as usize] = idx as u8;
+            } else {
+                stage1[hi as usize] = stage2.len() as u8;
+                stage2.push(page);
+            }
+        }
+        Self { stage1, stage2 }
+    }
+
+    #[inline(always)]
+    fn class(&self, cp: u32) -> u8 {
+        debug_assert!(cp < 0x1_0000);
+        let page = self.stage1[(cp >> 8) as usize] as usize;
+        let lo = (cp & 0xff) as usize;
+        // SAFETY: `stage1` stores valid indices into `stage2`; `lo >> 2 < 64`.
+        unsafe { (*self.stage2.get_unchecked(page).get_unchecked(lo >> 2) >> ((lo & 3) * 2)) & 3 }
+    }
+}
+
+#[cfg(not(kani))]
+static BMP_WIDTH: std::sync::LazyLock<BmpWidthTable> = std::sync::LazyLock::new(BmpWidthTable::build);
+
+#[inline(always)]
+fn bmp_fast_width(cp: u32, amb: u8) -> usize {
+    #[cfg(not(kani))]
+    {
+        let cls = BMP_WIDTH.class(cp);
+        if cls == 3 { usize::from(amb) } else { usize::from(cls) }
+    }
+    #[cfg(kani)]
+    {
+        let Some(c) = char::from_u32(cp) else { return 0 };
+        if is_hangul_jamo_extend(c) || is_indic_virama(c) {
+            return 0;
+        }
+        char_width(c, amb).unwrap_or(0)
+    }
+}
+
 impl Perform for Terminal {
+    #[inline]
+    fn begin_advance(&mut self) {
+        self.defer_clear = true;
+    }
+
+    #[inline]
+    fn finish_advance(&mut self) {
+        self.flush_pending_clear();
+        self.defer_clear = false;
+    }
+
     fn print(&mut self, c: char) {
+        self.flush_pending_clear();
         self.stats.printed += 1;
         let c = self.translate(c);
         let Some(width) = char_width(c, self.ambiguous_width) else { return };
@@ -3349,7 +3883,9 @@ impl Perform for Terminal {
             return;
         }
         self.last_char = Some(c);
-        self.last_grapheme_extra.clear();
+        if !self.last_grapheme_extra.is_empty() {
+            self.last_grapheme_extra.clear();
+        }
         self.last_was_virama = false;
         self.write_char(c, width);
     }
@@ -3360,12 +3896,14 @@ impl Perform for Terminal {
             || self.modes.contains(Modes::INSERT)
             || self.has_h_margins()
         {
+            self.flush_pending_clear();
             for &b in bytes {
                 self.print(b as char);
             }
             return;
         }
         let cols = self.cols();
+        let rows = self.rows();
         let autowrap = self.modes.contains(Modes::AUTOWRAP);
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -3373,11 +3911,11 @@ impl Perform for Terminal {
                 self.wrap();
             }
             let (row, col) = (self.cursor.row, self.cursor.col);
-            if self.grids[self.active].row(row).line_size != LineSize::Single {
-                for &b in rest {
-                    self.print(char::from(b));
-                }
-                return;
+            let pending_active = self.pending_clear_start < self.pending_clear_end;
+            let pending_match =
+                pending_active && !self.cursor.pending_wrap && row + 1 == rows && col == self.pending_clear_start;
+            if pending_active && !pending_match {
+                self.flush_pending_clear();
             }
             let chunk = if self.cursor.pending_wrap {
                 // No auto-wrap: everything lands on the last column, the last byte wins.
@@ -3391,29 +3929,183 @@ impl Perform for Terminal {
                 head
             };
             let n = chunk.len();
-            self.stats.printed += n as u64;
             let end = col + n;
             if self.multicell {
+                self.flush_pending_clear();
                 self.clear_multicells(row, col, n);
             }
-            self.erase_images(row..row + 1, col..end);
+            if !self.graphics.placements().is_empty() {
+                self.erase_images_slow(row..row + 1, col..end);
+            }
             let pen = self.cursor.pen;
             let line = self.grids[self.active].row_mut(row);
-            repair_wide(line, col, n);
+            if line.line_size != LineSize::Single {
+                self.flush_pending_clear();
+                for &b in chunk.iter().chain(rest.iter()) {
+                    self.print(char::from(b));
+                }
+                return;
+            }
+            let prev_occ = line.occupied();
+            if !pending_match && col < prev_occ {
+                repair_wide(line, col, n);
+            }
             line.touch(col, end);
             fill_ascii(&mut line.cells[col..end], chunk, pen);
+            if pending_match {
+                self.pending_clear_start = end.min(self.pending_clear_end);
+            }
+            self.stats.printed += n as u64;
             self.last_cluster = Some((row, col + n - 1));
-            if col + n >= cols {
+            if end >= cols {
                 self.cursor.col = cols - 1;
                 self.cursor.pending_wrap = true;
             } else {
-                self.cursor.col = col + n;
+                self.cursor.col = end;
             }
         }
         self.last_char = bytes.last().map(|&b| char::from(b));
-        self.last_grapheme_extra.clear();
+        if !self.last_grapheme_extra.is_empty() {
+            self.last_grapheme_extra.clear();
+        }
         self.last_was_zwj = false;
         self.last_was_virama = false;
+    }
+
+    fn print_utf8(&mut self, bytes: &[u8]) -> usize {
+        if self.single_shift.is_some()
+            || self.charsets[self.active_charset] != Charset::Ascii
+            || self.modes.contains(Modes::INSERT)
+            || self.has_h_margins()
+            || !self.modes.contains(Modes::AUTOWRAP)
+            || self.cursor.pending_wrap
+            || (self.last_was_zwj && self.last_cluster.is_some())
+            || (self.last_was_virama && self.last_cluster.is_some())
+            || self.multicell
+        {
+            return 0;
+        }
+        let cols = self.cols();
+        let rows = self.rows();
+        let (row, start) = (self.cursor.row, self.cursor.col);
+        let pending_active = self.pending_clear_start < self.pending_clear_end;
+        let pending_match = pending_active && row + 1 == rows && start == self.pending_clear_start;
+        if pending_active && !pending_match {
+            self.flush_pending_clear();
+        }
+        let amb = self.ambiguous_width;
+        let pen = self.cursor.pen;
+        let wide_pen = Cell { flags: pen.flags | Flags::WIDE, ..pen };
+        let spacer_cell = Cell { ch: '\0', flags: pen.flags | Flags::WIDE_SPACER, ..pen };
+
+        let line = self.grids[self.active].row_mut(row);
+        if line.line_size != LineSize::Single {
+            return 0;
+        }
+        let prev_occ = line.occupied();
+        let clean_from = if pending_match { start } else { prev_occ };
+        let cells = &mut line.cells[..cols];
+        let len = bytes.len();
+        let mut pos = 0usize;
+        let mut col = start;
+        let mut printed_chars = 0u64;
+        let mut last: Option<(char, usize)> = None;
+
+        while pos < len && col < cols {
+            let b0 = bytes[pos];
+            if b0 < 0x80 {
+                if b0 < 0x20 || b0 == 0x7f {
+                    break;
+                }
+                if col < clean_from && cells[col].flags.intersects(Flags::CONTENT_MASK) {
+                    break;
+                }
+                let c = char::from(b0);
+                cells[col] = Cell { ch: c, ..pen };
+                last = Some((c, col));
+                col += 1;
+                pos += 1;
+                printed_chars += 1;
+                continue;
+            }
+            let (cp, step) = if (0xC2..=0xDF).contains(&b0) {
+                if pos + 1 >= len {
+                    break;
+                }
+                let b1 = bytes[pos + 1];
+                if (b1 & 0xC0) != 0x80 {
+                    break;
+                }
+                (((u32::from(b0) & 0x1F) << 6) | (u32::from(b1) & 0x3F), 2)
+            } else if (0xE0..=0xEF).contains(&b0) {
+                if pos + 2 >= len {
+                    break;
+                }
+                let b1 = bytes[pos + 1];
+                let b2 = bytes[pos + 2];
+                let b1_ok = match b0 {
+                    0xE0 => (0xA0..=0xBF).contains(&b1),
+                    0xED => (0x80..=0x9F).contains(&b1),
+                    _ => (0x80..=0xBF).contains(&b1),
+                };
+                if !b1_ok || (b2 & 0xC0) != 0x80 {
+                    break;
+                }
+                (((u32::from(b0) & 0x0F) << 12) | ((u32::from(b1) & 0x3F) << 6) | (u32::from(b2) & 0x3F), 3)
+            } else {
+                break;
+            };
+
+            let width = bmp_fast_width(cp, amb);
+            if width == 0 || col + width > cols {
+                break;
+            }
+            if col < clean_from
+                && (cells[col].flags.intersects(Flags::CONTENT_MASK)
+                    || (width == 2 && cells[col + 1].flags.intersects(Flags::CONTENT_MASK)))
+            {
+                break;
+            }
+            // SAFETY: RFC 3629 byte checks above guarantee a valid Unicode scalar value.
+            let c = unsafe { char::from_u32_unchecked(cp) };
+            if width == 2 {
+                cells[col] = Cell { ch: c, ..wide_pen };
+                cells[col + 1] = spacer_cell;
+            } else {
+                cells[col] = Cell { ch: c, ..pen };
+            }
+            last = Some((c, col));
+            col += width;
+            pos += step;
+            printed_chars += 1;
+        }
+
+        if let Some((c, cluster_col)) = last {
+            line.touch(start, col);
+            if pending_match {
+                self.pending_clear_start = col.min(self.pending_clear_end);
+            }
+            self.stats.printed += printed_chars;
+            if !self.graphics.placements().is_empty() {
+                self.erase_images_slow(row..row + 1, start..col);
+            }
+            self.last_cluster = Some((row, cluster_col));
+            self.last_char = Some(c);
+            if !self.last_grapheme_extra.is_empty() {
+                self.last_grapheme_extra.clear();
+            }
+            self.last_was_zwj = false;
+            self.last_was_virama = false;
+            if col >= cols {
+                self.cursor.col = cols - 1;
+                self.cursor.pending_wrap = true;
+            } else {
+                self.cursor.col = col;
+            }
+            pos
+        } else {
+            0
+        }
     }
 
     fn print_str(&mut self, text: &str) {
@@ -3422,81 +4114,108 @@ impl Perform for Terminal {
             || self.modes.contains(Modes::INSERT)
             || self.has_h_margins()
         {
+            self.flush_pending_clear();
             for c in text.chars() {
                 self.print(c);
             }
             return;
         }
         let cols = self.cols();
+        let rows = self.rows();
         let autowrap = self.modes.contains(Modes::AUTOWRAP);
         let amb = self.ambiguous_width;
         let mut chars = text.chars();
         let mut next = chars.next();
         while let Some(first) = next {
-            // Fast segment: write characters straight into the current row until
-            // something needs the general path (wrapping, clusters, overwriting
-            // wide characters or graphemes).
             if autowrap
                 && !self.cursor.pending_wrap
                 && !(self.last_was_zwj && self.last_cluster.is_some())
                 && !(self.last_was_virama && self.last_cluster.is_some())
                 && !self.multicell
-                && self.grids[self.active].row(self.cursor.row).line_size == LineSize::Single
             {
                 let (row, start) = (self.cursor.row, self.cursor.col);
-                let pen = self.cursor.pen;
-                let line = self.grids[self.active].row_mut(row);
-                let mut col = start;
-                let mut current = Some(first);
-                let mut last = None;
-                while let Some(c) = current {
-                    let width = match char_width(c, amb) {
-                        Some(width @ 1..=2)
-                            if !is_regional_indicator(c) && !is_skin_tone_modifier(c) && !is_hangul_jamo_extend(c) =>
-                        {
-                            width
-                        }
-                        _ => break,
-                    };
-                    if col + width > cols
-                        || line.cells[col..col + width].iter().any(|cell| cell.flags.intersects(Flags::CONTENT_MASK))
-                    {
-                        break;
-                    }
-                    if width == 2 {
-                        line.cells[col] = Cell { ch: c, flags: pen.flags | Flags::WIDE, ..pen };
-                        line.cells[col + 1] = Cell { ch: '\0', flags: pen.flags | Flags::WIDE_SPACER, ..pen };
-                    } else {
-                        line.cells[col] = Cell { ch: c, ..pen };
-                    }
-                    last = Some((c, col));
-                    col += width;
-                    current = chars.next();
-                    if col >= cols {
-                        break;
-                    }
+                let pending_active = self.pending_clear_start < self.pending_clear_end;
+                let pending_match = pending_active && row + 1 == rows && start == self.pending_clear_start;
+                if pending_active && !pending_match {
+                    self.flush_pending_clear();
                 }
-                if let Some((c, cluster_col)) = last {
-                    line.touch(start, col);
-                    self.stats.printed += (col - start) as u64;
-                    self.erase_images(row..row + 1, start..col);
-                    self.last_cluster = Some((row, cluster_col));
-                    self.last_char = Some(c);
-                    self.last_grapheme_extra.clear();
-                    self.last_was_zwj = false;
-                    self.last_was_virama = false;
-                    if col >= cols {
-                        self.cursor.col = cols - 1;
-                        self.cursor.pending_wrap = true;
-                    } else {
-                        self.cursor.col = col;
+                let pen = self.cursor.pen;
+                let wide_pen = Cell { flags: pen.flags | Flags::WIDE, ..pen };
+                let spacer_cell = Cell { ch: '\0', flags: pen.flags | Flags::WIDE_SPACER, ..pen };
+                let line = self.grids[self.active].row_mut(row);
+                if line.line_size == LineSize::Single {
+                    let prev_occ = line.occupied();
+                    let clean_from = if pending_match { start } else { prev_occ };
+                    let cells = &mut line.cells[..cols];
+                    let mut col = start;
+                    let mut current = Some(first);
+                    let mut last = None;
+                    let mut printed_chars = 0u64;
+                    while let Some(c) = current {
+                        let cp = u32::from(c);
+                        let width = if cp < 0x1_0000 {
+                            let w = bmp_fast_width(cp, amb);
+                            if w == 0 {
+                                break;
+                            }
+                            w
+                        } else {
+                            match char_width(c, amb) {
+                                Some(width @ 1..=2) if !is_regional_indicator(c) && !is_skin_tone_modifier(c) => width,
+                                _ => break,
+                            }
+                        };
+                        if col + width > cols
+                            || (col < clean_from
+                                && (cells[col].flags.intersects(Flags::CONTENT_MASK)
+                                    || (width == 2 && cells[col + 1].flags.intersects(Flags::CONTENT_MASK))))
+                        {
+                            break;
+                        }
+                        if width == 2 {
+                            cells[col] = Cell { ch: c, ..wide_pen };
+                            cells[col + 1] = spacer_cell;
+                        } else {
+                            cells[col] = Cell { ch: c, ..pen };
+                        }
+                        last = Some((c, col));
+                        col += width;
+                        printed_chars += 1;
+                        current = chars.next();
+                        if col >= cols {
+                            break;
+                        }
                     }
-                    next = current;
-                    continue;
+                    if let Some((c, cluster_col)) = last {
+                        line.touch(start, col);
+                        if pending_match {
+                            self.pending_clear_start = col.min(self.pending_clear_end);
+                        }
+                        self.stats.printed += printed_chars;
+                        if !self.graphics.placements().is_empty() {
+                            self.erase_images_slow(row..row + 1, start..col);
+                        }
+                        self.last_cluster = Some((row, cluster_col));
+                        self.last_char = Some(c);
+                        if !self.last_grapheme_extra.is_empty() {
+                            self.last_grapheme_extra.clear();
+                        }
+                        self.last_was_zwj = false;
+                        self.last_was_virama = false;
+                        if col >= cols {
+                            self.cursor.col = cols - 1;
+                            self.cursor.pending_wrap = true;
+                        } else {
+                            self.cursor.col = col;
+                        }
+                        next = current;
+                        continue;
+                    }
                 }
             }
 
             // General path for one character.
+            self.flush_pending_clear();
             let c = first;
             next = chars.next();
             let width = match char_width(c, amb) {
@@ -3511,7 +4230,9 @@ impl Perform for Terminal {
                 continue;
             }
             self.last_char = Some(c);
-            self.last_grapheme_extra.clear();
+            if !self.last_grapheme_extra.is_empty() {
+                self.last_grapheme_extra.clear();
+            }
             self.last_was_virama = false;
             self.write_char(c, width);
         }
@@ -3521,27 +4242,52 @@ impl Perform for Terminal {
         self.stats.controls += 1;
         self.last_cluster = None;
         self.last_char = None;
-        self.last_grapheme_extra.clear();
+        if !self.last_grapheme_extra.is_empty() {
+            self.last_grapheme_extra.clear();
+        }
         self.last_was_zwj = false;
         self.last_was_virama = false;
+        if byte == 0x0d {
+            self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
+            self.cursor.pending_wrap = false;
+            return;
+        }
+        self.flush_pending_clear();
         match byte {
             0x07 => self.events.push(TermEvent::Bell),
             0x08 => self.move_left(1),
             0x09 => self.tab_forward(1),
             0x0a..=0x0c => {
-                self.linefeed();
+                self.linefeed_inner(self.defer_clear);
                 if self.modes.contains(Modes::LINEFEED_NEWLINE) {
                     self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
                 }
-            }
-            0x0d => {
-                self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
-                self.cursor.pending_wrap = false;
             }
             0x0e => self.active_charset = 1,
             0x0f => self.active_charset = 0,
             _ => {}
         }
+    }
+
+    #[inline]
+    fn crlf(&mut self) {
+        self.stats.controls += 2;
+        self.last_cluster = None;
+        self.last_char = None;
+        if !self.last_grapheme_extra.is_empty() {
+            self.last_grapheme_extra.clear();
+        }
+        self.last_was_zwj = false;
+        self.last_was_virama = false;
+        self.cursor.col = if self.cursor.col >= self.scroll_left { self.scroll_left } else { 0 };
+        self.cursor.pending_wrap = false;
+        self.flush_pending_clear();
+        self.linefeed_inner(self.defer_clear);
+    }
+
+    #[inline(always)]
+    fn csi_sgr_raw(&mut self, rest: &[u8]) -> Option<usize> {
+        self.apply_sgr_raw(rest)
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
@@ -3551,11 +4297,18 @@ impl Perform for Terminal {
         self.last_was_virama = false;
         if !(intermediates.is_empty() && action == b'b') {
             self.last_char = None;
-            self.last_grapheme_extra.clear();
+            if !self.last_grapheme_extra.is_empty() {
+                self.last_grapheme_extra.clear();
+            }
         }
         if ignore {
             return;
         }
+        if intermediates.is_empty() && action == b'm' {
+            self.sgr(params);
+            return;
+        }
+        self.flush_pending_clear();
         let n = |i: usize| params.get_or(i, 1) as usize;
         let mode = |i: usize| params.raw(i).unwrap_or(0);
         match (intermediates, action) {
@@ -3843,6 +4596,7 @@ impl Perform for Terminal {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        self.flush_pending_clear();
         self.stats.esc += 1;
         self.last_cluster = None;
         self.last_char = None;
@@ -3910,6 +4664,7 @@ impl Perform for Terminal {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        self.flush_pending_clear();
         self.stats.osc += 1;
         self.last_char = None;
         self.last_grapheme_extra.clear();
@@ -4067,6 +4822,7 @@ impl Perform for Terminal {
     }
 
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
+        self.flush_pending_clear();
         self.stats.dcs += 1;
         self.last_char = None;
         self.last_grapheme_extra.clear();
@@ -4146,6 +4902,7 @@ impl Perform for Terminal {
     }
 
     fn unhook(&mut self) {
+        self.flush_pending_clear();
         match self.dcs.take() {
             Some(DcsRequest::Decrqss(request)) => self.decrqss(&request),
             Some(DcsRequest::Xtgettcap(request)) => self.xtgettcap(&request),
@@ -4192,6 +4949,7 @@ impl Perform for Terminal {
     }
 
     fn apc_dispatch(&mut self, data: &[u8]) {
+        self.flush_pending_clear();
         self.stats.apc += 1;
         self.last_char = None;
         self.last_grapheme_extra.clear();

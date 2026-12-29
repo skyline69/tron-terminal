@@ -179,6 +179,12 @@ impl Atlas {
         }
     }
 
+    /// Whether any glyph bitmaps are staged for upload.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.is_some() || !self.pending.is_empty()
+    }
+
     /// Uploads all staged glyphs. Returns whether anything was uploaded.
     pub fn flush(&mut self, queue: &wgpu::Queue) -> bool {
         if let Some((x0, y0, x1, y1)) = self.dirty.take() {

@@ -346,7 +346,7 @@ impl Watch {
 
     /// Wakes the watcher early if it backed off while idle.
     pub fn poke(&self) {
-        if self.idle.swap(false, Ordering::AcqRel) {
+        if self.idle.load(Ordering::Acquire) && self.idle.swap(false, Ordering::AcqRel) {
             let _guard = self.wake_lock.lock();
             self.wake_cv.notify_one();
         }

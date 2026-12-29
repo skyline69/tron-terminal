@@ -42,7 +42,8 @@ impl LogicalLine {
         let mut points = Vec::new();
         for number in first..=last {
             let Some(row) = grid.line(number) else { break };
-            for (col, cell) in row.cells.iter().enumerate() {
+            let end = if row.wrapped { row.cells.len() } else { row.occupied() };
+            for (col, cell) in row.cells[..end].iter().enumerate() {
                 if cell.flags.contains(Flags::WIDE_SPACER) {
                     continue;
                 }
@@ -421,12 +422,17 @@ pub fn search_with_matcher(grid: &Grid, matcher: &SearchMatcher, from: Point, ba
         let (first, last, blank) = scratch.load_text(grid, line)?;
         if !blank {
             scratch.match_loaded(grid, first, last, &matcher.re);
-            let iter: Box<dyn Iterator<Item = &SearchMatch>> =
-                if backwards { Box::new(scratch.hits.iter().rev()) } else { Box::new(scratch.hits.iter()) };
-            for &hit in iter {
-                let after = if backwards { hit.start < from } else { hit.start > from };
-                if after || wrapped {
-                    return Some(hit);
+            if backwards {
+                for &hit in scratch.hits.iter().rev() {
+                    if hit.start < from || wrapped {
+                        return Some(hit);
+                    }
+                }
+            } else {
+                for &hit in &scratch.hits {
+                    if hit.start > from || wrapped {
+                        return Some(hit);
+                    }
                 }
             }
         }

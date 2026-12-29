@@ -22,6 +22,13 @@
      across `reset`, `touch`, `copy_from_padded`, and `erase(BLANK)`.
   8. FadeBlinkHold: constancy of `fade_blink_alpha` across both skipped hold
      phases returned by `fade_blink_next_wake`.
+  9. DeferredClear: exact pointwise equivalence of deferred bottom-row clearing
+     (`scroll_up_one_fast(defer_clear=true)` + `fill_ascii` + `clear_bottom_range`)
+     against eager `Row::reset`, plus preservation of `OccupiedInv`.
+  10. ScrollbackSlabRing: slab-ID monotonicity, safe front-slab reclamation,
+      and disjointness of lines packed into 64 KiB scrollback slabs.
+  11. InstanceBitPacking: lossless roundtrip of 32-byte `Instance` `(kind, slot, born)`
+      bitfield layout shared between Rust and `cells.wgsl`.
 -/
 
 namespace TronProofs
@@ -601,6 +608,130 @@ theorem blink_next_wake_ge_frame (k frame pos : Nat) :
 
 end FadeBlinkHold
 
+/-! ## 9. Deferred bottom-row clearing soundness (`Term::linefeed_inner` / `finish_advance`) -/
+
+section DeferredClear
+
+/-- Deferred bottom-row clear followed by writing prefix `0..w` and flushing the
+    remaining suffix `w..oldOcc` produces a row pointwise identical to eagerly
+    resetting to `blank` and writing `0..w`, while maintaining `OccupiedInv` at `w`. -/
+theorem deferred_clear_overwrite_then_flush {Cell : Type} (cols : Nat) (blank : Cell)
+    (old newVal : Fin cols → Cell) (oldOcc w : Nat)
+    (hold : OccupiedInv cols blank old oldOcc)
+    (hw : w ≤ cols) :
+    let afterWrite : Fin cols → Cell := fun c =>
+      if c.val < w then newVal c else old c
+    let afterFlush : Fin cols → Cell := fun c =>
+      if w ≤ c.val ∧ c.val < oldOcc then blank else afterWrite c
+    let eager : Fin cols → Cell := fun c =>
+      if c.val < w then newVal c else blank
+    (∀ c : Fin cols, afterFlush c = eager c) ∧ OccupiedInv cols blank afterFlush w := by
+  intro afterWrite afterFlush eager
+  have hpoint : ∀ c : Fin cols, afterFlush c = eager c := by
+    intro c
+    by_cases hlt : c.val < w
+    · have hnot : ¬ (w ≤ c.val ∧ c.val < oldOcc) := by omega
+      simp only [afterFlush, afterWrite, eager, hnot, hlt, ↓reduceIte]
+    · by_cases hocc : c.val < oldOcc
+      · have hin : w ≤ c.val ∧ c.val < oldOcc := ⟨by omega, hocc⟩
+        simp [afterFlush, eager, hin, hlt]
+      · have hnot : ¬ (w ≤ c.val ∧ c.val < oldOcc) := by omega
+        simp only [afterFlush, afterWrite, eager, hnot, hlt, ↓reduceIte]
+        exact hold.2 c (by omega)
+  refine ⟨hpoint, ⟨hw, ?_⟩⟩
+  intro c hc
+  rw [hpoint c]
+  have hnot : ¬ (c.val < w) := by omega
+  simp only [eager, hnot, ↓reduceIte]
+
+/-- Flushing an untouched deferred range `0..oldOcc` produces an all-blank row
+    satisfying `OccupiedInv cols blank _ 0`. -/
+theorem deferred_clear_flush_only {Cell : Type} (cols : Nat) (blank : Cell)
+    (old : Fin cols → Cell) (oldOcc : Nat)
+    (hold : OccupiedInv cols blank old oldOcc) :
+    let afterFlush : Fin cols → Cell := fun c =>
+      if c.val < oldOcc then blank else old c
+    (∀ c : Fin cols, afterFlush c = blank) ∧ OccupiedInv cols blank afterFlush 0 := by
+  intro afterFlush
+  have hall : ∀ c : Fin cols, afterFlush c = blank := by
+    intro c
+    by_cases h : c.val < oldOcc
+    · simp only [afterFlush, h, ↓reduceIte]
+    · simp only [afterFlush, h, ↓reduceIte]
+      exact hold.2 c (by omega)
+  exact ⟨hall, ⟨Nat.zero_le cols, fun c _ => hall c⟩⟩
+
+end DeferredClear
+
+/-! ## 10. Contiguous scrollback slab ring monotonicity & reclamation -/
+
+section ScrollbackSlabRing
+
+/-- A slab-allocated line descriptor: `(slabId, offset, len)`. -/
+structure SlabLine where
+  slabId : Nat
+  offset : Nat
+  len : Nat
+
+/-- Monotonicity invariant on the deque of active scrollback lines: slab IDs are
+    non-decreasing from oldest (`0`) to newest, and all live lines reference slabs
+    at or above `frontSlabId`. -/
+def SlabMono (frontSlabId : Nat) (lines : List SlabLine) : Prop :=
+  lines.Pairwise (fun a b => a.slabId ≤ b.slabId) ∧
+  ∀ l ∈ lines, frontSlabId ≤ l.slabId
+
+/-- When the oldest live line has `slabId > frontSlabId`, NO live line references
+    `frontSlabId`, so reclaiming the front slab to the spare pool is memory-safe
+    and preserves `SlabMono (frontSlabId + 1)`. -/
+theorem slab_reclaim_front_safe (frontSlabId : Nat) (head : SlabLine) (tail : List SlabLine)
+    (hmono : SlabMono frontSlabId (head :: tail))
+    (hpast : frontSlabId < head.slabId) :
+    (∀ l ∈ head :: tail, l.slabId ≠ frontSlabId) ∧
+    SlabMono (frontSlabId + 1) (head :: tail) := by
+  obtain ⟨hpw, _⟩ := hmono
+  have htail : ∀ l ∈ tail, head.slabId ≤ l.slabId :=
+    (List.pairwise_cons.mp hpw).1
+  have hge : ∀ l ∈ head :: tail, frontSlabId + 1 ≤ l.slabId := by
+    intro l hl
+    rcases List.mem_cons.mp hl with rfl | hmem
+    · omega
+    · have := htail l hmem; omega
+  refine ⟨fun l hl => by have := hge l hl; omega, ⟨hpw, hge⟩⟩
+
+/-- Sequential bump allocation inside a slab of capacity `slabCap` yields non-overlapping
+    slices `[used, used + len)` disjoint from every previously allocated slice in `[0, used)`. -/
+theorem slab_bump_alloc_disjoint (used len prevOff prevLen slabCap : Nat)
+    (hprev : prevOff + prevLen ≤ used)
+    (hfit : used + len ≤ slabCap) :
+    (prevOff + prevLen ≤ used) ∧ (used + len ≤ slabCap) ∧
+    ∀ idx : Nat, prevOff ≤ idx ∧ idx < prevOff + prevLen → ¬ (used ≤ idx ∧ idx < used + len) := by
+  refine ⟨hprev, hfit, ?_⟩
+  intro idx h1 h2
+  omega
+
+end ScrollbackSlabRing
+
+/-! ## 11. 32-byte `Instance` `(kind, slot, born)` bitfield packing -/
+
+section InstanceBitPacking
+
+/-- Matches `pack_kind_slot_born(kind, slot, born)` in `cells.rs` and `cells.wgsl`:
+    bits `0..4` = `kind`, bits `4..16` = `slot`, bits `16..32` = `born`. -/
+def packKindSlotBorn (kind slot born : Nat) : Nat :=
+  kind + slot * 16 + born * 65536
+
+theorem packKindSlotBorn_roundtrip (kind slot born : Nat)
+    (hkind : kind < 16) (hslot : slot < 4096) (hborn : born < 65536) :
+    let packed := packKindSlotBorn kind slot born
+    packed < 2 ^ 32 ∧
+    packed % 16 = kind ∧
+    (packed / 16) % 4096 = slot ∧
+    packed / 65536 = born := by
+  unfold packKindSlotBorn
+  omega
+
+end InstanceBitPacking
+
 end TronProofs
 
 #print axioms TronProofs.scroll_up_preserves
@@ -623,3 +754,8 @@ end TronProofs
 #print axioms TronProofs.blink_solid_hold_constant
 #print axioms TronProofs.blink_hidden_hold_constant
 #print axioms TronProofs.blink_next_wake_ge_frame
+#print axioms TronProofs.deferred_clear_overwrite_then_flush
+#print axioms TronProofs.deferred_clear_flush_only
+#print axioms TronProofs.slab_reclaim_front_safe
+#print axioms TronProofs.slab_bump_alloc_disjoint
+#print axioms TronProofs.packKindSlotBorn_roundtrip

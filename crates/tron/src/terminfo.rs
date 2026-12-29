@@ -24,6 +24,21 @@ const TMUX_WRAPPER: &str = include_str!("../terminfo/tmux");
 /// Commands that tron wraps while it uses its own terminfo entry.
 pub const WRAPPED: &[&str] = &["ssh", "tmux"];
 
+/// Fingerprint of the bundled wrapper scripts so `launcher::install` can validate
+/// all installed scripts with a single stamp read on warm launches.
+pub fn wrappers_fingerprint() -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for text in [SSH_WRAPPER, TMUX_WRAPPER] {
+        for byte in text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// Writes the `ssh` and `tmux` wrappers and returns their directory.
 pub fn install_wrappers(data_dir: &Path) -> Option<PathBuf> {
     let dir = data_dir.join("bin");

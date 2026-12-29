@@ -39,12 +39,14 @@ impl CellBench {
     pub fn frame(&mut self, snapshot: &Snapshot, fonts: &mut FontSystem) -> bool {
         let Gpu { device, queue, .. } = &self.gpu;
         self.cells.prepare(device, queue, snapshot, fonts, &self.theme, true, true, self.viewport);
+        if !self.cells.has_pending_upload() {
+            return false;
+        }
         let uploaded = self.cells.upload(device, queue);
         if uploaded {
             // Submitting hands the staged writes to the GPU, as every rendered frame
             // does; without it they would pile up across iterations.
             queue.submit([]);
-            let _ = device.poll(wgpu::PollType::Poll);
         }
         uploaded
     }

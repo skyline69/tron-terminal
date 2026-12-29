@@ -1,7 +1,7 @@
 //! Cell pipeline: backgrounds, shaped text, decorations, selection and cursor,
 //! all drawn as instances of one quad.
 
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use std::mem::size_of;
 use std::ops::Range;
 use std::time::Instant;
@@ -31,27 +31,112 @@ const KIND_GLOW: u32 = 5;
 const KIND_FADE: u32 = 6;
 const KIND_DASHED: u32 = 7;
 
+const DIRTY_BG: u8 = 1;
+const DIRTY_FG: u8 = 2;
+const DIRTY_BOTH: u8 = DIRTY_BG | DIRTY_FG;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, PartialEq)]
 struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
-    uv: [f32; 4],
+    /// Packed per-kind parameters (atlas texel origin, fixed-point decoration
+    /// parameters, or f32 rounded corner radius).
+    params: u32,
     /// Unorm16x4 color (65535 = 1.0), bit-exact for both 8-bit non-sRGB and linear sRGB.
     color: [u16; 4],
-    kind: u32,
-    /// Glyphs: the clock in milliseconds when the glyph appeared, to fade it in.
-    /// 0 for glyphs shown at once.
-    born: u32,
+    /// Bits 0..4: `kind`, bits 4..16: GPU ring `slot` (`0` = abs, `1` = overscan,
+    /// `2..=4095` = screen row ring), bits 16..32: `born` clock (mod 65536 ms; 0 = no fade).
+    kind_slot_born: u32,
 }
 
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+impl Instance {
+    #[inline(always)]
+    const fn kind(self) -> u32 {
+        self.kind_slot_born & 0xf
+    }
+
+    #[inline(always)]
+    const fn born(self) -> u16 {
+        (self.kind_slot_born >> 16) as u16
+    }
+
+    #[inline(always)]
+    fn set_born(&mut self, born: u16) {
+        self.kind_slot_born = (self.kind_slot_born & 0xffff) | (u32::from(born) << 16);
+    }
+
+    #[inline(always)]
+    const fn with_slot(self, encoded_slot: u32) -> Self {
+        Self { kind_slot_born: (self.kind_slot_born & !0xfff0) | ((encoded_slot & 0xfff) << 4), ..self }
+    }
+}
+
+#[inline(always)]
+const fn pack_kind_slot_born(kind: u32, slot: u32, born: u16) -> u32 {
+    (kind & 0xf) | ((slot & 0xfff) << 4) | ((born as u32) << 16)
+}
+
+#[inline(always)]
+const fn pack_atlas_origin(x: u32, y: u32) -> u32 {
+    (x & 0xffff) | ((y & 0xffff) << 16)
+}
+
+#[inline]
+fn pack_curly(period: f32, amplitude: f32, thickness: f32) -> u32 {
+    let p = (period * 16.0).round().clamp(16.0, 4095.0) as u32;
+    let a = (amplitude * 16.0).round().clamp(0.0, 1023.0) as u32;
+    let t = (thickness * 16.0).round().clamp(16.0, 1023.0) as u32;
+    p | (a << 12) | (t << 22)
+}
+
+#[inline]
+fn pack_glow(left_brightness: f32, right_brightness: f32, thickness: f32) -> u32 {
+    let l = (left_brightness.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let r = (right_brightness.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let t = (thickness * 16.0).round().clamp(16.0, 65535.0) as u32;
+    l | (r << 8) | (t << 16)
+}
+
+#[inline]
+fn pack_fade(from: f32, to: f32) -> u32 {
+    let f = (from.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    let t = (to.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    f | (t << 16)
+}
+
+#[inline]
+fn pack_dashed(dash: f32, period: f32) -> u32 {
+    let d = (dash * 16.0).round().clamp(0.0, 65535.0) as u32;
+    let p = (period * 16.0).round().clamp(16.0, 65535.0) as u32;
+    d | (p << 16)
+}
+
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x2,
     1 => Float32x2,
-    2 => Float32x4,
+    2 => Uint32,
     3 => Unorm16x4,
     4 => Uint32,
-    5 => Uint32,
+];
+
+/// Compile-time sRGB byte to linear UNORM16 LUT (`(channel(c, true) * 65535.0 + 0.5) as u16`).
+const LINEAR_U16: [u16; 256] = [
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562,
+    599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651,
+    1720, 1790, 1863, 1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258,
+    3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530,
+    5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500, 7666, 7834, 8004, 8177, 8352, 8528,
+    8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873,
+    12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874, 15122, 15371, 15623,
+    15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001, 18277, 18556, 18837, 19121, 19407, 19696, 19987,
+    20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990,
+    25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542, 29911, 30282, 30656,
+    31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143, 34544, 34948, 35355, 35764, 36176, 36591, 37008,
+    37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069,
+    44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341, 50844, 51349, 51858,
+    52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567, 57105, 57646, 58190, 58737, 59287, 59840, 60396,
+    60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
 ];
 
 #[inline]
@@ -59,10 +144,8 @@ fn pack_color(color: [f32; 4]) -> [u16; 4] {
     color.map(|c| (c.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16)
 }
 
-#[inline]
+#[inline(always)]
 fn pack_rgb(color: [u8; 3], alpha: u16, srgb: bool) -> [u16; 4] {
-    static LINEAR_U16: std::sync::LazyLock<[u16; 256]> =
-        std::sync::LazyLock::new(|| std::array::from_fn(|c| (channel(c as u8, true) * 65535.0 + 0.5) as u16));
     if srgb {
         [LINEAR_U16[usize::from(color[0])], LINEAR_U16[usize::from(color[1])], LINEAR_U16[usize::from(color[2])], alpha]
     } else {
@@ -123,12 +206,15 @@ impl Slots {
         above: usize,
         allow_shrink: bool,
     ) -> Self {
+        let wanted = |need: usize, min: usize| {
+            if need <= min { min } else { (need + need / 8).next_multiple_of(16) }
+        };
         let room = |need: usize, min: usize, current: usize| {
-            let wanted = need.next_power_of_two().max(min);
-            if self.count == count && current >= need && (!allow_shrink || current <= wanted * 2) {
+            let target = wanted(need, min);
+            if self.count == count && current >= need && (!allow_shrink || current <= target * 2) {
                 current
             } else {
-                wanted
+                target
             }
         };
         Self {
@@ -270,8 +356,9 @@ fn is_pane_separator(ch: char) -> bool {
 /// Segments separated by vertical box-drawing borders (such as tmux split
 /// panes) are reordered independently so RTL text never crosses pane borders.
 fn bidi_order(row: &Row, cols: usize) -> Option<(Vec<usize>, Vec<bool>)> {
+    let scan_end = row.occupied().min(cols);
     let cells = &row.cells[..cols];
-    if !cells.iter().any(|cell| is_rtl_char(cell.ch)) {
+    if !cells[..scan_end].iter().any(|cell| is_rtl_char(cell.ch)) {
         return None;
     }
     let mut visual: Vec<usize> = (0..cols).collect();
@@ -333,13 +420,14 @@ fn clip_vertical(instance: Instance, top: f32, bottom: f32) -> Option<Instance> 
     if clip_end <= clip_start {
         return None;
     }
-    let texels = (instance.uv[3] - instance.uv[1]) / instance.size[1];
     let mut clipped = instance;
     clipped.pos[1] = clip_start;
     clipped.size[1] = clip_end - clip_start;
-    if instance.kind != KIND_SOLID {
-        clipped.uv[1] = instance.uv[1] + (clip_start - start) * texels;
-        clipped.uv[3] = instance.uv[1] + (clip_end - start) * texels;
+    let kind = instance.kind();
+    if kind == KIND_MASK || kind == KIND_COLOR {
+        let atlas_x = instance.params & 0xffff;
+        let atlas_y = (instance.params >> 16) + (clip_start - start).round().max(0.0) as u32;
+        clipped.params = pack_atlas_origin(atlas_x, atlas_y);
     }
     Some(clipped)
 }
@@ -377,11 +465,55 @@ struct GlyphEntry {
     top: i32,
 }
 
+/// Pre-converted float/packed atlas entry for scale-1 ASCII glyphs so the fast
+/// row builder emits quads with zero int-to-float conversions or `.round()` calls.
+#[derive(Copy, Clone)]
+struct AsciiGlyph {
+    width: f32,
+    height: f32,
+    left: f32,
+    y: f32,
+    params: u32,
+    kind_slot_born: u32,
+}
+
+impl AsciiGlyph {
+    #[inline]
+    fn from_entry(entry: GlyphEntry, baseline: f32) -> Self {
+        let kind = match entry.format {
+            GlyphFormat::Mask => KIND_MASK,
+            GlyphFormat::Color => KIND_COLOR,
+        };
+        Self {
+            width: entry.width as f32,
+            height: entry.height as f32,
+            left: entry.left as f32,
+            y: baseline - entry.top as f32,
+            params: pack_atlas_origin(entry.x, entry.y),
+            kind_slot_born: pack_kind_slot_born(kind, 0, 0),
+        }
+    }
+}
+
 #[derive(Default, PartialEq)]
 struct RowInstances {
     background: Vec<Instance>,
     foreground: Vec<Instance>,
 }
+
+struct CachedRow {
+    instances: RowInstances,
+    has_rtl: bool,
+}
+
+const COLOR_FLAGS: Flags = Flags::BOLD.union(Flags::INVERSE).union(Flags::DIM).union(Flags::HIDDEN).union(Flags::BLINK);
+
+const FAST_BAIL_FLAGS: Flags = Flags::WIDE
+    .union(Flags::WIDE_SPACER)
+    .union(Flags::GRAPHEME)
+    .union(Flags::ANY_UNDERLINE)
+    .union(Flags::STRIKETHROUGH)
+    .union(Flags::OVERLINE);
 
 /// Text collected for one shaping call: same face and style, no gaps.
 #[derive(Default)]
@@ -546,7 +678,9 @@ pub struct CellPipeline {
     glyphs: HashMap<GlyphSource, Option<GlyphEntry>>,
     /// Direct ASCII atlas lookup tables per primary style, synced with `FontSystem::ascii_generation`.
     ascii_generation: u64,
-    ascii_entries: [[Option<GlyphEntry>; 96]; 4],
+    ascii_entries: [[Option<AsciiGlyph>; 96]; 4],
+    ascii_safe_masks: [u128; 4],
+    ascii_mask_loaded: [bool; 4],
     /// Two-generation shaping cache to avoid cliff-evicting hot runs on streaming output.
     shape_cache: HashMap<u32, HashMap<String, Vec<ShapedGlyph>>>,
     shape_cache_prev: HashMap<u32, HashMap<String, Vec<ShapedGlyph>>>,
@@ -564,14 +698,22 @@ pub struct CellPipeline {
     layout: Slots,
     /// Consecutive frames where row slot capacity far exceeded actual usage.
     shrink_frames: u32,
+    /// Cached per-row aggregate stats (`max_bg`, `max_fg`, `sum_bg`, `sum_fg`) so idle
+    /// frames skip scanning every row four times.
+    rows_stats_dirty: bool,
+    cached_max_bg: usize,
+    cached_max_fg: usize,
+    cached_row_fg_quads: usize,
     /// Total background quads across all rows in the current frame (0 skips bg row draws).
     row_bg_quads: usize,
     /// The layout changed: every slot must be written to its new offset.
     relayout: bool,
     /// Ring position of row 0: row `y` is drawn from slot `1 + (y + ring) % rows`.
     ring: usize,
-    /// Slots whose instances changed since the last upload.
-    dirty: Vec<bool>,
+    /// Per-slot dirty bitmask (`DIRTY_BG` / `DIRTY_FG`) since the last upload.
+    dirty: Vec<u8>,
+    any_dirty_bg: bool,
+    any_dirty_fg: bool,
     /// The overscan slot holds the row above the viewport.
     overscan_shown: bool,
     /// Smooth scroll offset of the frame: zero unless the overscan row shows.
@@ -587,7 +729,6 @@ pub struct CellPipeline {
     uploaded_uniforms: Uniforms,
     /// Quads in the frame, and how many of them are backgrounds and cursor.
     counts: (usize, usize),
-    scratch: Vec<Instance>,
     uniforms: Uniforms,
     metrics: CellMetrics,
     padding: [f32; 2],
@@ -601,6 +742,8 @@ pub struct CellPipeline {
     has_blinking_cells: bool,
     /// Per-row cache of whether any cell in that row carries `Flags::BLINK`.
     row_blinks: Vec<bool>,
+    /// Per-row cache of whether that row contains any RTL character (skips cursor BiDi scan).
+    row_has_rtl: Vec<bool>,
     cursor_rect: [f32; 4],
     cursor_hidden: bool,
     cursor_alpha: f32,
@@ -617,8 +760,12 @@ pub struct CellPipeline {
     last_cursor_shape: Option<CursorShape>,
     link_highlight: Option<LinkHighlight>,
     /// Instances of recently built rows, keyed by row content, reused when content scrolls.
-    row_cache: HashMap<u64, RowInstances>,
+    row_cache: HashMap<u64, CachedRow>,
+    /// Second-sight admission filter: only cache a row key after seeing it at least twice,
+    /// preventing one-shot counter/status ticks from cloning two Vecs on every frame.
+    row_cache_seen: HashSet<u64>,
     clear_row_cache: bool,
+    last_top_line: i64,
     overlays: Vec<Overlay>,
     scrollbar: Option<Scrollbar>,
     glow_line: Option<GlowLine>,
@@ -645,10 +792,12 @@ pub struct CellPipeline {
     clock: u32,
     /// The clock when the last glyph that fades in appeared.
     last_birth: Option<u32>,
+    /// Oldest non-cleared birth stamp still present in `self.rows` (for 16-bit wrap hygiene).
+    oldest_birth: Option<u32>,
     /// The grid showed history in the last frame.
     was_scrolled_back: bool,
-    /// Glyphs of a row before it changed, by position and atlas place, with when they appeared.
-    births: HashMap<[u32; 6], u32>,
+    /// Glyphs of a row before it changed, by position, size, and atlas origin, with when they appeared.
+    births: HashMap<[u32; 5], u16>,
     /// Columns of a row that showed a glyph before it changed.
     occupied: Vec<bool>,
     // Scratch buffers reused across rows.
@@ -659,14 +808,24 @@ pub struct CellPipeline {
     cursor_bidi_cache: Option<(u64, Option<Vec<usize>>)>,
 }
 
+/// GPU-side resources of [`CellPipeline`] that depend only on the surface format
+/// and can be compiled on the background `gpu-init` thread before the window exists.
+pub(crate) struct PrebuiltCells {
+    pub(crate) format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    mask_atlas: Atlas,
+    color_atlas: Atlas,
+}
+
 impl CellPipeline {
-    pub fn new(
+    pub(crate) fn prebuild(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        metrics: CellMetrics,
-        padding: [f32; 2],
         cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
+    ) -> PrebuiltCells {
         let shader = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -738,6 +897,28 @@ impl CellPipeline {
         let mask_atlas = Atlas::new(device, "mask atlas", wgpu::TextureFormat::R8Unorm, INITIAL_MASK_ATLAS_SIZE);
         let color_atlas = Atlas::new(device, "color atlas", wgpu::TextureFormat::Rgba8Unorm, INITIAL_COLOR_ATLAS_SIZE);
         let bind_group = create_bind_group(device, &bind_group_layout, &uniform_buffer, &mask_atlas, &color_atlas);
+        PrebuiltCells { format, pipeline, bind_group_layout, bind_group, uniform_buffer, mask_atlas, color_atlas }
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        metrics: CellMetrics,
+        padding: [f32; 2],
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let prebuilt = Self::prebuild(device, format, cache);
+        Self::from_prebuilt(device, prebuilt, metrics, padding)
+    }
+
+    pub(crate) fn from_prebuilt(
+        device: &wgpu::Device,
+        prebuilt: PrebuiltCells,
+        metrics: CellMetrics,
+        padding: [f32; 2],
+    ) -> Self {
+        let PrebuiltCells { pipeline, bind_group_layout, bind_group, uniform_buffer, mask_atlas, color_atlas, .. } =
+            prebuilt;
         Self {
             pipeline,
             bind_group_layout,
@@ -752,6 +933,8 @@ impl CellPipeline {
             glyphs: HashMap::default(),
             ascii_generation: 0,
             ascii_entries: [[None; 96]; 4],
+            ascii_safe_masks: [0; 4],
+            ascii_mask_loaded: [false; 4],
             shape_cache: HashMap::default(),
             shape_cache_prev: HashMap::default(),
             shape_cache_len: 0,
@@ -761,10 +944,16 @@ impl CellPipeline {
             scroll_offset: 0.0,
             layout: Slots::default(),
             shrink_frames: 0,
+            rows_stats_dirty: true,
+            cached_max_bg: 0,
+            cached_max_fg: 0,
+            cached_row_fg_quads: 0,
             row_bg_quads: 0,
             relayout: false,
             ring: 0,
             dirty: Vec::new(),
+            any_dirty_bg: false,
+            any_dirty_fg: false,
             overscan_shown: false,
             scroll: 0.0,
             spare: RowInstances::default(),
@@ -774,7 +963,6 @@ impl CellPipeline {
             uploaded_above: Vec::new(),
             uploaded_uniforms: Uniforms::zeroed(),
             counts: (0, 0),
-            scratch: Vec::new(),
             uniforms: Uniforms::zeroed(),
             metrics,
             padding,
@@ -787,6 +975,7 @@ impl CellPipeline {
             text_blink_off: false,
             has_blinking_cells: false,
             row_blinks: Vec::new(),
+            row_has_rtl: Vec::new(),
             cursor_rect: [0.0; 4],
             cursor_hidden: false,
             cursor_alpha: 1.0,
@@ -803,7 +992,9 @@ impl CellPipeline {
             last_cursor_shape: None,
             link_highlight: None,
             row_cache: HashMap::default(),
+            row_cache_seen: HashSet::default(),
             clear_row_cache: false,
+            last_top_line: i64::MIN,
             overlays: Vec::new(),
             scrollbar: None,
             glow_line: None,
@@ -824,6 +1015,7 @@ impl CellPipeline {
             fade_allowed: false,
             clock: 1,
             last_birth: None,
+            oldest_birth: None,
             was_scrolled_back: false,
             births: HashMap::default(),
             occupied: Vec::new(),
@@ -868,6 +1060,8 @@ impl CellPipeline {
         self.padding = padding;
         self.glyphs.clear();
         self.ascii_entries = [[None; 96]; 4];
+        self.ascii_safe_masks = [0; 4];
+        self.ascii_mask_loaded = [false; 4];
         self.shape_cache.clear();
         self.shape_cache_prev.clear();
         self.shape_cache_len = 0;
@@ -885,6 +1079,8 @@ impl CellPipeline {
     pub fn trim_caches(&mut self) {
         self.row_cache.clear();
         self.row_cache.shrink_to_fit();
+        self.row_cache_seen.clear();
+        self.row_cache_seen.shrink_to_fit();
         self.shape_cache.clear();
         self.shape_cache.shrink_to_fit();
         self.shape_cache_prev.clear();
@@ -974,8 +1170,8 @@ impl CellPipeline {
 
     /// Glyphs that appear fade in over `ms` milliseconds while `allowed`.
     pub fn set_fade_in(&mut self, ms: u32, allowed: bool) {
-        self.fade_in = ms;
-        self.fade_allowed = allowed && ms > 0;
+        self.fade_in = ms.min(30_000);
+        self.fade_allowed = allowed && self.fade_in > 0;
     }
 
     /// Sets the clock new glyphs are stamped with and fades are drawn at.
@@ -1076,6 +1272,9 @@ impl CellPipeline {
             if self.row_blinks.len() == rows {
                 self.row_blinks.rotate_left(shift);
             }
+            if self.row_has_rtl.len() == rows {
+                self.row_has_rtl.rotate_left(shift);
+            }
             self.ring = (self.ring + shift) % rows;
             // The row the cursor was drawn in moved too, or left the screen.
             self.last_cursor = self.last_cursor.and_then(|(row, col)| Some((row.checked_sub(shift)?, col)));
@@ -1098,6 +1297,9 @@ impl CellPipeline {
                 if self.row_blinks.len() == rows {
                     self.row_blinks.rotate_right(rshift);
                 }
+                if self.row_has_rtl.len() == rows {
+                    self.row_has_rtl.rotate_right(rshift);
+                }
                 self.ring = (self.ring + rows - rshift) % rows;
                 self.last_cursor = shift_cursor_in_region(self.last_cursor, top, bottom, delta);
                 self.cursor_snap_scroll = true;
@@ -1108,10 +1310,16 @@ impl CellPipeline {
                 if self.row_blinks.len() == rows {
                     self.row_blinks[top..=bottom].rotate_left(rshift);
                 }
+                if self.row_has_rtl.len() == rows {
+                    self.row_has_rtl[top..=bottom].rotate_left(rshift);
+                }
             } else {
                 self.rows[top..=bottom].rotate_right(rshift);
                 if self.row_blinks.len() == rows {
                     self.row_blinks[top..=bottom].rotate_right(rshift);
+                }
+                if self.row_has_rtl.len() == rows {
+                    self.row_has_rtl[top..=bottom].rotate_right(rshift);
                 }
             }
             // Existing row instances moved to new screen rows without re-shaping;
@@ -1120,9 +1328,11 @@ impl CellPipeline {
             for y in top..=bottom {
                 let slot = self.slot(y);
                 if slot < dirty_len {
-                    self.dirty[slot] = true;
+                    self.dirty[slot] |= DIRTY_BOTH;
                 }
             }
+            self.any_dirty_bg = true;
+            self.any_dirty_fg = true;
             self.last_cursor = shift_cursor_in_region(self.last_cursor, top, bottom, delta);
             self.cursor_snap_scroll = true;
         }
@@ -1141,6 +1351,8 @@ impl CellPipeline {
         self.glyphs.retain(|_, entry| entry.is_none_or(|e| e.format != format));
         if format == GlyphFormat::Mask {
             self.ascii_entries = [[None; 96]; 4];
+            self.ascii_safe_masks = [0; 4];
+            self.ascii_mask_loaded = [false; 4];
         }
         self.overscan_key = None;
         self.rebind(device);
@@ -1164,18 +1376,25 @@ impl CellPipeline {
         if ascii_gen != self.ascii_generation {
             self.ascii_generation = ascii_gen;
             self.ascii_entries = [[None; 96]; 4];
+            self.ascii_safe_masks = [0; 4];
+            self.ascii_mask_loaded = [false; 4];
         }
         let rows = snapshot.rows();
         if self.rows.len() != rows {
             self.rows.resize_with(rows, RowInstances::default);
             self.row_blinks.resize(rows, false);
+            self.row_has_rtl.resize(rows, false);
             self.ring = 0;
             self.full_rebuild = true;
+            self.rows_stats_dirty = true;
         }
         if self.row_blinks.len() != rows {
             self.row_blinks.resize(rows, false);
         }
-        self.dirty.resize(rows + 1, false);
+        if self.row_has_rtl.len() != rows {
+            self.row_has_rtl.resize(rows, false);
+        }
+        self.dirty.resize(rows + 1, 0);
         if snapshot.palette_generation != self.palette_generation {
             self.palette_generation = snapshot.palette_generation;
             self.full_rebuild = true;
@@ -1198,10 +1417,46 @@ impl CellPipeline {
         let moved = cursor_cell != self.last_cursor;
         let (old_row, new_row) = (self.last_cursor.map(|c| c.0), cursor_cell.map(|c| c.0));
 
-        let blink_off = (self.blink_epoch.elapsed().as_millis() / 530) % 2 == 1;
-        let blink_toggled = blink_off != self.text_blink_off;
-        self.text_blink_off = blink_off;
-        let mut any_blink = false;
+        // Avoid `Instant::elapsed()` syscall on idle frames when no visible cell blinks.
+        let (blink_off, blink_toggled) = if self.has_blinking_cells {
+            let off = (self.blink_epoch.elapsed().as_millis() / 530) % 2 == 1;
+            let toggled = off != self.text_blink_off;
+            self.text_blink_off = off;
+            (off, toggled)
+        } else {
+            (self.text_blink_off, false)
+        };
+
+        // Periodically strip finished 16-bit birth stamps so wraparound every 65.5 s
+        // can never re-fade static glyphs when fade-in is enabled.
+        if self.fade_in > 0
+            && let Some(oldest) = self.oldest_birth
+            && self.clock.wrapping_sub(oldest) >= 30_000
+        {
+            let mut next_oldest: Option<u32> = None;
+            let now16 = self.clock as u16;
+            for (y, row_inst) in self.rows.iter_mut().enumerate() {
+                let mut cleared = false;
+                for inst in &mut row_inst.foreground {
+                    let born = inst.born();
+                    if born != 0 {
+                        let age = now16.wrapping_sub(born);
+                        if u32::from(age) >= self.fade_in {
+                            inst.set_born(0);
+                            cleared = true;
+                        } else if next_oldest.is_none() {
+                            next_oldest = Some(self.clock.wrapping_sub(u32::from(age)));
+                        }
+                    }
+                }
+                if cleared {
+                    let slot = ring_slot(rows, self.ring, y);
+                    self.dirty[slot] |= DIRTY_FG;
+                    self.any_dirty_fg = true;
+                }
+            }
+            self.oldest_birth = next_oldest;
+        }
 
         let colors = ColorContext {
             palette: &snapshot.palette,
@@ -1214,7 +1469,10 @@ impl CellPipeline {
         };
         if self.clear_row_cache || self.row_cache.len() > rows * 2 + 64 {
             self.row_cache.clear();
+            self.row_cache_seen.clear();
             self.clear_row_cache = false;
+        } else if self.row_cache_seen.len() > rows * 8 + 256 {
+            self.row_cache_seen.clear();
         }
         // Text streaming in fades in. Not when everything is drawn again, nor when the
         // view scrolls through history, nor for screenfuls of output arriving at once.
@@ -1227,64 +1485,89 @@ impl CellPipeline {
             && damaged * 2 <= rows
             && snapshot.shift * 2 < rows
             && snapshot.region_shift.is_none_or(|(_, _, d)| d.unsigned_abs() * 2 < rows);
-        // On forward live scrolling, newly printed lines rarely repeat; skipping `row_cache`
-        // insertion avoids cloning two Vecs per scrolled line only to wipe the cache moments later.
-        let streaming = snapshot.shift > 0 && !scrolled_back;
+        // On forward live scrolling (including floods that advance >= rows lines where
+        // `shift == 0` because every row changed), newly printed lines rarely repeat;
+        // skipping `row_cache` insertion avoids cloning two Vecs per scrolled line.
+        let streaming =
+            !scrolled_back && (snapshot.shift > 0 || (damaged == rows && snapshot.top_line > self.last_top_line));
+        self.last_top_line = snapshot.top_line;
         self.was_scrolled_back = scrolled_back;
-        for y in 0..rows {
-            let row = &snapshot.rows[y];
-            let row_blinks = if self.full_rebuild || snapshot.damaged[y] {
-                let end = row.occupied().min(row.cells.len());
-                let blinks = row.cells[..end].iter().any(|c| c.flags.contains(Flags::BLINK));
-                self.row_blinks[y] = blinks;
-                blinks
-            } else {
-                self.row_blinks[y]
-            };
-            any_blink |= row_blinks;
-            let cursor_row = moved && (Some(y) == old_row || Some(y) == new_row);
-            if !(self.full_rebuild || snapshot.damaged[y] || cursor_row || (row_blinks && blink_toggled)) {
-                continue;
-            }
-            let line = snapshot.line(y);
-            let cursor_col = cursor_cell.filter(|c| c.0 == y).map(|c| c.1);
-            // Rows touched by a selection, link highlight, or SGR blink depend on more than their cells.
-            let highlighted = row_blinks
-                || snapshot.selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line))
-                || self
-                    .link_highlight
-                    .as_ref()
-                    .is_some_and(|h| h.id.is_some() || (h.start.line..=h.end.line).contains(&line));
-            let key = (!highlighted && !streaming).then(|| row_key(row, cursor_col));
-            let mut instances = std::mem::take(&mut self.spare);
-            if let Some(cached) = key.and_then(|k| self.row_cache.get(&k)) {
-                // Scrolled content: same cells as a row built earlier, reuse its instances.
-                instances.background.clone_from(&cached.background);
-                instances.foreground.clone_from(&cached.foreground);
-            } else {
-                instances.background.clear();
-                instances.foreground.clear();
-                self.build_row(device, queue, row, line, cursor_col, &colors, fonts, &mut instances);
-                if let Some(key) = key {
-                    let copy = RowInstances {
-                        background: instances.background.clone(),
-                        foreground: instances.foreground.clone(),
-                    };
-                    self.row_cache.insert(key, copy);
+
+        let mut blinks_changed = self.full_rebuild;
+        if self.full_rebuild || damaged > 0 || moved || blink_toggled {
+            for y in 0..rows {
+                let cursor_row = moved && (Some(y) == old_row || Some(y) == new_row);
+                if !(self.full_rebuild || snapshot.damaged[y] || cursor_row || (self.row_blinks[y] && blink_toggled)) {
+                    continue;
                 }
+                let row = &snapshot.rows[y];
+                let line = snapshot.line(y);
+                let cursor_col = cursor_cell.filter(|c| c.0 == y).map(|c| c.1);
+                // Rows touched by a selection or link highlight depend on more than their cells.
+                let highlighted = snapshot.selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line))
+                    || self
+                        .link_highlight
+                        .as_ref()
+                        .is_some_and(|h| h.id.is_some() || (h.start.line..=h.end.line).contains(&line));
+                let key = (!highlighted && !streaming).then(|| row_key(row, cursor_col));
+                let mut instances = std::mem::take(&mut self.spare);
+                let (has_blink, has_rtl) = if let Some(cached) = key.and_then(|k| self.row_cache.get(&k)) {
+                    // Scrolled content: same cells as a row built earlier, reuse its instances.
+                    // Blinking rows are never inserted into `row_cache`, so `has_blink` is false.
+                    instances.background.clone_from(&cached.instances.background);
+                    instances.foreground.clone_from(&cached.instances.foreground);
+                    (false, cached.has_rtl)
+                } else {
+                    instances.background.clear();
+                    instances.foreground.clear();
+                    let (has_blink, has_rtl) =
+                        self.build_row(device, queue, row, line, cursor_col, &colors, fonts, &mut instances);
+                    if !has_blink
+                        && let Some(key) = key
+                        && !self.row_cache_seen.insert(key)
+                    {
+                        let copy = CachedRow {
+                            instances: RowInstances {
+                                background: instances.background.clone(),
+                                foreground: instances.foreground.clone(),
+                            },
+                            has_rtl,
+                        };
+                        self.row_cache.insert(key, copy);
+                    }
+                    (has_blink, has_rtl)
+                };
+                if self.row_blinks[y] != has_blink {
+                    self.row_blinks[y] = has_blink;
+                    blinks_changed = true;
+                }
+                self.row_has_rtl[y] = has_rtl;
+                if fade {
+                    self.stamp_births(&mut instances.foreground, y);
+                }
+                // A row built the same as before keeps its slot as it is; split BG/FG dirty
+                // tracking avoids re-uploading unchanged empty background slots on text updates.
+                let bg_diff = instances.background != self.rows[y].background;
+                let fg_diff = instances.foreground != self.rows[y].foreground;
+                if bg_diff || fg_diff {
+                    std::mem::swap(&mut self.rows[y], &mut instances);
+                    let slot = self.slot(y);
+                    if bg_diff {
+                        self.dirty[slot] |= DIRTY_BG;
+                        self.any_dirty_bg = true;
+                    }
+                    if fg_diff {
+                        self.dirty[slot] |= DIRTY_FG;
+                        self.any_dirty_fg = true;
+                    }
+                    self.rows_stats_dirty = true;
+                }
+                self.spare = instances;
             }
-            if fade {
-                self.stamp_births(&mut instances.foreground, y);
-            }
-            // A row built the same as before keeps its slot as it is.
-            if instances != self.rows[y] {
-                std::mem::swap(&mut self.rows[y], &mut instances);
-                let slot = self.slot(y);
-                self.dirty[slot] = true;
-            }
-            self.spare = instances;
         }
-        self.has_blinking_cells = any_blink;
+        if blinks_changed {
+            self.has_blinking_cells = self.row_blinks.iter().any(|&b| b);
+        }
         self.full_rebuild = false;
         self.last_cursor = cursor_cell;
 
@@ -1297,29 +1580,49 @@ impl CellPipeline {
             if self.overscan_key != Some(key) {
                 let mut instances = std::mem::take(&mut self.overscan);
                 if let Some(cached) = self.row_cache.get(&key) {
-                    instances.background.clone_from(&cached.background);
-                    instances.foreground.clone_from(&cached.foreground);
+                    instances.background.clone_from(&cached.instances.background);
+                    instances.foreground.clone_from(&cached.instances.foreground);
                 } else {
                     instances.background.clear();
                     instances.foreground.clear();
-                    self.build_row(device, queue, row, snapshot.overscan_line(), None, &colors, fonts, &mut instances);
-                    self.row_cache.insert(
-                        key,
-                        RowInstances {
-                            background: instances.background.clone(),
-                            foreground: instances.foreground.clone(),
-                        },
+                    let (has_blink, has_rtl) = self.build_row(
+                        device,
+                        queue,
+                        row,
+                        snapshot.overscan_line(),
+                        None,
+                        &colors,
+                        fonts,
+                        &mut instances,
                     );
+                    if !has_blink {
+                        self.row_cache.insert(
+                            key,
+                            CachedRow {
+                                instances: RowInstances {
+                                    background: instances.background.clone(),
+                                    foreground: instances.foreground.clone(),
+                                },
+                                has_rtl,
+                            },
+                        );
+                    }
                 }
                 self.overscan = instances;
                 self.overscan_key = Some(key);
-                self.dirty[0] = true;
+                self.dirty[0] |= DIRTY_BOTH;
+                self.any_dirty_bg = true;
+                self.any_dirty_fg = true;
+                self.rows_stats_dirty = true;
             }
         } else if self.overscan_key.is_some() {
             self.overscan.background.clear();
             self.overscan.foreground.clear();
             self.overscan_key = None;
-            self.dirty[0] = true;
+            self.dirty[0] |= DIRTY_BOTH;
+            self.any_dirty_bg = true;
+            self.any_dirty_fg = true;
+            self.rows_stats_dirty = true;
         }
 
         let cell_h = self.metrics.height as f32;
@@ -1329,8 +1632,11 @@ impl CellPipeline {
         self.scroll = scroll;
         if (scroll > 0.0) != self.overscan_shown {
             self.overscan_shown = scroll > 0.0;
+            self.rows_stats_dirty = true;
             if self.overscan_shown {
-                self.dirty[0] = true;
+                self.dirty[0] |= DIRTY_BOTH;
+                self.any_dirty_bg = true;
+                self.any_dirty_fg = true;
             }
         }
 
@@ -1425,7 +1731,7 @@ impl CellPipeline {
                 self.cursor_quads.push(rounded(x, y, width, cell_h, (cell_h * 0.25).min(6.0), pack_color(color)));
             }
         }
-        let cursor_rect = self.push_cursor(snapshot, &colors, focused);
+        let cursor_rect = self.push_cursor(snapshot, damaged, &colors, focused);
         if scroll > 0.0 {
             clip_range(&mut self.cursor_quads, 0, top, bottom);
         }
@@ -1467,10 +1773,9 @@ impl CellPipeline {
         let fade = |y: f32, from: f32, to: f32| Instance {
             pos: [0.0, y],
             size: [viewport[0], fade_height],
-            uv: [0.0, from, 0.0, to],
+            params: pack_fade(from, to),
             color: fade_color,
-            kind: KIND_FADE,
-            born: 0,
+            kind_slot_born: pack_kind_slot_born(KIND_FADE, 0, 0),
         };
         if fade_top > 0.0 && fade_height > 0.0 {
             self.above.push(fade(top, fade_top, 0.0));
@@ -1516,15 +1821,14 @@ impl CellPipeline {
         }
         if let Some(bar) = self.scrollbar {
             let [r, g, b, _] = colors.rgba(bar.color);
-            self.above.push(Instance {
-                pos: [bar.x, bar.y],
-                size: [bar.width, bar.height],
-                // Corner radius, then the size the shader measures the rounded box in.
-                uv: [bar.width / 2.0, 0.0, bar.width, bar.height],
-                color: pack_color([r, g, b, bar.alpha]),
-                kind: KIND_ROUNDED,
-                born: 0,
-            });
+            self.above.push(rounded(
+                bar.x,
+                bar.y,
+                bar.width,
+                bar.height,
+                bar.width / 2.0,
+                pack_color([r, g, b, bar.alpha]),
+            ));
         }
         if let Some(line) = self.glow_line {
             let [r, g, b, _] = colors.rgba(line.color);
@@ -1536,11 +1840,9 @@ impl CellPipeline {
             let streak = |left: f32, right: f32, left_brightness: f32, right_brightness: f32| Instance {
                 pos: [left, line.top],
                 size: [right - left, height],
-                // The shader runs from one brightness to the other across the streak.
-                uv: [left_brightness, line.thickness, right_brightness, line.glow],
+                params: pack_glow(left_brightness, right_brightness, line.thickness),
                 color,
-                kind: KIND_GLOW,
-                born: 0,
+                kind_slot_born: pack_kind_slot_born(KIND_GLOW, 0, 0),
             };
             let near = (line.head - tail).max(0.0);
             let right_far = line.head.min(viewport[0] - line.center);
@@ -1569,10 +1871,9 @@ impl CellPipeline {
                 self.above.push(Instance {
                     pos: [left, streak.top],
                     size: [right - left, streak.thickness + streak.glow],
-                    uv: [streak.brightness[0], streak.thickness, streak.brightness[1], streak.glow],
+                    params: pack_glow(streak.brightness[0], streak.brightness[1], streak.thickness),
                     color: pack_color([r, g, b, streak.alpha.min(1.0)]),
-                    kind: KIND_GLOW,
-                    born: 0,
+                    kind_slot_born: pack_kind_slot_born(KIND_GLOW, 0, 0),
                 });
             }
         }
@@ -1618,11 +1919,24 @@ impl CellPipeline {
             self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], pack_color([1.0, 1.0, 1.0, self.flash * 0.18])));
         }
 
-        let overscan = if self.overscan_shown { Some(&self.overscan) } else { None };
-        let longest = |region: fn(&RowInstances) -> &Vec<Instance>| {
-            self.rows.iter().chain(overscan).map(|r| region(r).len()).max().unwrap_or(0)
-        };
-        let (backgrounds, foregrounds) = (longest(|r| &r.background), longest(|r| &r.foreground));
+        if self.rows_stats_dirty {
+            let overscan = if self.overscan_shown { Some(&self.overscan) } else { None };
+            let (mut max_bg, mut max_fg, mut sum_bg, mut sum_fg) = (0usize, 0usize, 0usize, 0usize);
+            for r in self.rows.iter().chain(overscan) {
+                let b = r.background.len();
+                let f = r.foreground.len();
+                max_bg = max_bg.max(b);
+                max_fg = max_fg.max(f);
+                sum_bg += b;
+                sum_fg += f;
+            }
+            self.cached_max_bg = max_bg;
+            self.cached_max_fg = max_fg;
+            self.row_bg_quads = sum_bg;
+            self.cached_row_fg_quads = sum_fg;
+            self.rows_stats_dirty = false;
+        }
+        let (backgrounds, foregrounds) = (self.cached_max_bg, self.cached_max_fg);
         let oversized = self.layout.background > backgrounds.next_power_of_two().max(16) * 2
             || self.layout.foreground > foregrounds.next_power_of_two().max(16) * 2;
         if oversized {
@@ -1644,12 +1958,8 @@ impl CellPipeline {
             self.relayout = true;
             self.shrink_frames = 0;
         }
-        let sum = |region: fn(&RowInstances) -> &Vec<Instance>| {
-            self.rows.iter().chain(overscan).map(|r| region(r).len()).sum::<usize>()
-        };
-        self.row_bg_quads = sum(|r| &r.background);
         let behind = self.row_bg_quads + self.cursor_quads.len();
-        self.counts = (behind + sum(|r| &r.foreground) + self.above.len(), behind);
+        self.counts = (behind + self.cached_row_fg_quads + self.above.len(), behind);
 
         let cursor_text = theme.cursor_text.unwrap_or(colors.palette.background);
         self.uniforms = Uniforms {
@@ -1666,14 +1976,21 @@ impl CellPipeline {
     /// column that was empty. Glyphs replacing others, like a spinner or a counter,
     /// or text that moved, show at once.
     fn stamp_births(&mut self, foreground: &mut [Instance], y: usize) {
-        let is_glyph = |instance: &Instance| matches!(instance.kind, KIND_MASK | KIND_COLOR);
-        let key = |i: &Instance| [i.pos[0], i.pos[1], i.uv[0], i.uv[1], i.uv[2], i.uv[3]].map(f32::to_bits);
+        let is_glyph = |instance: &Instance| matches!(instance.kind(), KIND_MASK | KIND_COLOR);
+        let key =
+            |i: &Instance| [i.pos[0].to_bits(), i.pos[1].to_bits(), i.size[0].to_bits(), i.size[1].to_bits(), i.params];
         let cell_w = self.metrics.width.max(1) as f32;
         let column = |i: &Instance| ((i.pos[0] + i.size[0] * 0.5) / cell_w).max(0.0) as usize;
+        // 0 marks glyphs that do not fade; map `(clock & 0xffff) == 0` to `0xffff` so age is 1 ms.
+        let now16 = {
+            let c = (self.clock & 0xffff) as u16;
+            if c == 0 { u16::MAX } else { c }
+        };
+        let clock16 = (self.clock & 0xffff) as u16;
         self.births.clear();
         self.occupied.fill(false);
         for old in self.rows[y].foreground.iter().filter(|i| is_glyph(i)) {
-            self.births.insert(key(old), old.born);
+            self.births.insert(key(old), old.born());
             let col = column(old);
             if col >= self.occupied.len() {
                 self.occupied.resize(col + 1, false);
@@ -1681,14 +1998,19 @@ impl CellPipeline {
             self.occupied[col] = true;
         }
         for instance in foreground.iter_mut().filter(|i| is_glyph(i)) {
-            instance.born = match self.births.get(&key(instance)) {
-                Some(&born) => born,
+            let born = match self.births.get(&key(instance)) {
+                Some(&born) if born != 0 && u32::from(clock16.wrapping_sub(born)) < self.fade_in => born,
+                Some(_) => 0,
                 None if self.occupied.get(column(instance)).copied().unwrap_or(false) => 0,
                 None => {
                     self.last_birth = Some(self.clock);
-                    self.clock
+                    if self.oldest_birth.is_none() {
+                        self.oldest_birth = Some(self.clock);
+                    }
+                    now16
                 }
             };
+            instance.set_born(born);
         }
     }
 
@@ -1697,9 +2019,9 @@ impl CellPipeline {
         ring_slot(self.rows.len(), self.ring, y)
     }
 
-    /// Appends the quads of `slot` in `region`, packed with the slot number and
-    /// padded with empty quads. Smooth-scroll clipping is handled by the GPU scissor rect.
-    fn fill_slot(&self, region: Region, slot: usize, out: &mut Vec<Instance>) {
+    /// Writes the quads of `slot` in `region` directly into a mapped `StagingBelt`
+    /// write-only slice, packed with the encoded slot number and zero-padded.
+    fn fill_slot_write_only(&self, region: Region, slot: usize, dst: wgpu::WriteOnly<'_, [u8]>) {
         let rows = self.rows.len();
         let instances = match slot {
             0 => &self.overscan,
@@ -1708,18 +2030,31 @@ impl CellPipeline {
                 &self.rows[y]
             }
         };
-        let (instances, room) = match region {
-            Region::Background => (&instances.background, self.layout.background),
-            Region::Foreground => (&instances.foreground, self.layout.foreground),
+        let src = match region {
+            Region::Background => &instances.background,
+            Region::Foreground => &instances.foreground,
         };
-        let start = out.len();
-        let pack = |instance: Instance| Instance { kind: instance.kind | ((slot as u32 + 1) << 8), ..instance };
-        if slot != 0 || self.overscan_shown {
-            out.extend(instances.iter().copied().map(pack));
-        }
-        out.resize(start + room, Instance::zeroed());
+        const STRIDE: usize = size_of::<Instance>();
+        let room = dst.len() / STRIDE;
+        let encoded_slot = (slot as u32) + 1;
+        let rest = if slot != 0 || self.overscan_shown {
+            let n = src.len().min(room);
+            let (filled, rest) = dst.split_at(n * STRIDE);
+            let (chunks, _) = filled.into_chunks::<STRIDE>();
+            chunks.write_iter(src[..n].iter().map(|&inst| {
+                let packed = inst.with_slot(encoded_slot);
+                bytemuck::cast::<Instance, [u8; STRIDE]>(packed)
+            }));
+            rest
+        } else {
+            dst
+        };
+        let mut rest = rest;
+        rest.fill(0);
     }
 
+    /// Builds background and foreground instances for one row.
+    /// Returns `(has_blink, has_rtl)` for per-row caches.
     #[allow(clippy::too_many_arguments)]
     fn build_row(
         &mut self,
@@ -1731,32 +2066,208 @@ impl CellPipeline {
         colors: &ColorContext<'_>,
         fonts: &mut FontSystem,
         out: &mut RowInstances,
-    ) {
+    ) -> (bool, bool) {
         let m = self.metrics;
         let (cell_w, cell_h) = (m.width as f32, m.height as f32);
-        // Positions are relative to `(padding[0], row_top)`; the vertex shader adds `u.grid.w`.
         let top = 0.0;
-        let layout = RowLayout::new(row, 0.0, cell_w, cell_h, self.bidi);
-        let cols = layout.cols;
 
         let line_selected = colors.selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line));
         let line_linked =
             self.link_highlight.as_ref().is_some_and(|h| h.id.is_some() || (h.start.line..=h.end.line).contains(&line));
+
+        // Single-pass ASCII fast path: handles 99%+ of terminal rows in one linear
+        // scan with a 1-entry color cache and precomputed `AsciiGlyph` quads (zero
+        // `foreground` scratch Vec, zero `bidi_order` scan, zero `.round()` calls).
+        if row.line_size == LineSize::Single
+            && !row.has_combining()
+            && !colors.reverse
+            && !line_selected
+            && !line_linked
+        {
+            let active_cols = row.occupied().min(row.cells.len());
+            if active_cols == 0 {
+                return (false, false);
+            }
+            let baseline = m.baseline as f32;
+            let mut has_blink = false;
+            let mut bailed = false;
+            let mut cached_key = (Cell::BLANK.fg, Cell::BLANK.bg, Flags::empty());
+            let mut cached_colors = colors.cell(&Cell::BLANK, false);
+            let mut bg_end_col = usize::MAX;
+            let mut run_len = 0usize;
+            let mut run_style = Style::Regular;
+            let mut run_all_safe = true;
+            let mut prev_at_cursor = false;
+            let mut cell_x = 0.0f32;
+            if !self.ascii_mask_loaded[0] {
+                self.ascii_safe_masks[0] = fonts.ascii_table(Style::Regular).safe_mask;
+                self.ascii_mask_loaded[0] = true;
+            }
+            let mut cur_safe_mask = self.ascii_safe_masks[0];
+
+            for (x, cell) in row.cells[..active_cols].iter().enumerate() {
+                if *cell == Cell::BLANK {
+                    run_len = 0;
+                    run_all_safe = true;
+                    prev_at_cursor = false;
+                    cell_x += cell_w;
+                    continue;
+                }
+                if cell.flags.intersects(FAST_BAIL_FLAGS)
+                    || (cell.extended != 0 && colors.extended(cell.extended).size.is_some())
+                {
+                    bailed = true;
+                    break;
+                }
+                let ch = cell.ch;
+                let code = u32::from(ch);
+                let is_empty = ch == ' ' || ch == '\0';
+                let is_vis_ascii = (0x21..=0x7e).contains(&code);
+                if !is_empty && !is_vis_ascii {
+                    bailed = true;
+                    break;
+                }
+                has_blink |= cell.flags.contains(Flags::BLINK);
+
+                let color_key = (cell.fg, cell.bg, cell.flags & COLOR_FLAGS);
+                let (fg, bg) = if color_key == cached_key {
+                    cached_colors
+                } else {
+                    cached_key = color_key;
+                    cached_colors = colors.cell(cell, false);
+                    cached_colors
+                };
+
+                if let Some(bg) = bg {
+                    if bg_end_col == x
+                        && let Some(last) = out.background.last_mut()
+                        && last.color == bg
+                    {
+                        last.size[0] += cell_w;
+                    } else {
+                        out.background.push(solid(cell_x, top, cell_w, cell_h, bg));
+                    }
+                    bg_end_col = x + 1;
+                }
+
+                if is_empty || cell.flags.contains(Flags::HIDDEN) {
+                    run_len = 0;
+                    run_all_safe = true;
+                    prev_at_cursor = false;
+                    cell_x += cell_w;
+                    continue;
+                }
+
+                let style = Style::new(cell.flags.contains(Flags::BOLD), cell.flags.contains(Flags::ITALIC));
+                let style_idx = style as usize;
+                let at_cursor = cursor_col == Some(x);
+                if at_cursor || prev_at_cursor || run_len == 0 || style != run_style {
+                    if style != run_style {
+                        if !self.ascii_mask_loaded[style_idx] {
+                            self.ascii_safe_masks[style_idx] = fonts.ascii_table(style).safe_mask;
+                            self.ascii_mask_loaded[style_idx] = true;
+                        }
+                        cur_safe_mask = self.ascii_safe_masks[style_idx];
+                    }
+                    run_len = 1;
+                    run_style = style;
+                    run_all_safe = true;
+                } else {
+                    run_len += 1;
+                }
+                prev_at_cursor = at_cursor;
+
+                let b = code as u8;
+                let idx = (b - 0x20) as usize;
+                let safe = (cur_safe_mask & (1u128 << b)) != 0;
+                if run_all_safe && safe {
+                    if let Some(g) = self.ascii_entries[style_idx][idx] {
+                        out.foreground.push(Instance {
+                            pos: [cell_x + g.left, g.y],
+                            size: [g.width, g.height],
+                            params: g.params,
+                            color: fg,
+                            kind_slot_born: g.kind_slot_born,
+                        });
+                        cell_x += cell_w;
+                        continue;
+                    }
+                } else if run_len == 1 {
+                    if fonts.ascii_table(style).glyph(b).is_none() {
+                        bailed = true;
+                        break;
+                    }
+                    run_all_safe = false;
+                } else {
+                    bailed = true;
+                    break;
+                }
+
+                let glyph = match self.ascii_entries[style_idx][idx] {
+                    Some(g) => Some(g),
+                    None => {
+                        if let Some(key) = fonts.ascii_table(style).glyph(b) {
+                            let loaded = self.glyph(device, queue, GlyphSource::Font(key, GlyphScale::ONE), fonts);
+                            loaded.map(|entry| {
+                                let g = AsciiGlyph::from_entry(entry, baseline);
+                                self.ascii_entries[style_idx][idx] = Some(g);
+                                g
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(g) = glyph {
+                    out.foreground.push(Instance {
+                        pos: [cell_x + g.left, g.y],
+                        size: [g.width, g.height],
+                        params: g.params,
+                        color: fg,
+                        kind_slot_born: g.kind_slot_born,
+                    });
+                }
+                cell_x += cell_w;
+            }
+            if !bailed {
+                return (has_blink, false);
+            }
+            out.background.clear();
+            out.foreground.clear();
+        }
+
+        // General path: double-size lines, BiDi/RTL, Unicode, combining marks,
+        // ligatures, sprites, decorations, selections, link highlights, or reverse video.
+        let layout = RowLayout::new(row, 0.0, cell_w, cell_h, self.bidi);
+        let has_rtl = layout.bidi.is_some();
+        let cols = layout.cols;
+
         let active_cols = if colors.reverse || line_selected || line_linked { cols } else { row.occupied().min(cols) };
         if active_cols == 0 {
-            return;
+            return (false, has_rtl);
         }
 
         // Backgrounds, decorations and per-cell text colors.
         let mut foreground = std::mem::take(&mut self.foreground);
         foreground.clear();
         foreground.resize(active_cols, [0; 4]);
+        let mut has_blink = false;
+        let mut cached_key = (Cell::BLANK.fg, Cell::BLANK.bg, Flags::empty(), false);
+        let mut cached_colors = colors.cell(&Cell::BLANK, false);
         for (x, cell) in row.cells[..active_cols].iter().enumerate() {
             if !colors.reverse && !line_selected && !line_linked && *cell == Cell::BLANK {
                 continue;
             }
+            has_blink |= cell.flags.contains(Flags::BLINK);
             let selected = line_selected && colors.selection.is_some_and(|s| s.contains(line, x));
-            let (fg, bg) = colors.cell(cell, selected);
+            let color_key = (cell.fg, cell.bg, cell.flags & COLOR_FLAGS, selected);
+            let (fg, bg) = if color_key == cached_key {
+                cached_colors
+            } else {
+                cached_key = color_key;
+                cached_colors = colors.cell(cell, selected);
+                cached_colors
+            };
             foreground[x] = fg;
             let trailing_half =
                 cell.flags.contains(Flags::WIDE_SPACER) && x > 0 && row.cells[x - 1].flags.contains(Flags::WIDE);
@@ -1862,30 +2373,37 @@ impl CellPipeline {
                         }
                     };
                     if direct_ok {
+                        let mut cell_x = x as f32 * cell_w;
                         for (col, c) in row.cells[x..end].iter().enumerate().map(|(i, c)| (x + i, c)) {
                             let b = c.ch as u8;
                             let idx = (b - 0x20) as usize;
-                            let entry = match self.ascii_entries[style_idx][idx] {
-                                Some(entry) => Some(entry),
+                            let glyph = match self.ascii_entries[style_idx][idx] {
+                                Some(g) => Some(g),
                                 None => {
                                     let key = fonts.ascii_table(style).glyph(b);
                                     if let Some(key) = key {
                                         let loaded =
                                             self.glyph(device, queue, GlyphSource::Font(key, GlyphScale::ONE), fonts);
-                                        if let Some(entry) = loaded {
-                                            self.ascii_entries[style_idx][idx] = Some(entry);
-                                        }
-                                        loaded
+                                        loaded.map(|entry| {
+                                            let g = AsciiGlyph::from_entry(entry, baseline);
+                                            self.ascii_entries[style_idx][idx] = Some(g);
+                                            g
+                                        })
                                     } else {
                                         None
                                     }
                                 }
                             };
-                            if let Some(entry) = entry {
-                                let left = col as f32 * cell_w + entry.left as f32;
-                                let y = baseline - entry.top as f32;
-                                out.foreground.push(glyph_instance(&entry, left, y, foreground[col]));
+                            if let Some(g) = glyph {
+                                out.foreground.push(Instance {
+                                    pos: [cell_x + g.left, g.y],
+                                    size: [g.width, g.height],
+                                    params: g.params,
+                                    color: foreground[col],
+                                    kind_slot_born: g.kind_slot_born,
+                                });
                             }
+                            cell_x += cell_w;
                         }
                         x = end;
                         continue;
@@ -1947,6 +2465,7 @@ impl CellPipeline {
         }
         self.run = run;
         self.foreground = foreground;
+        (has_blink, has_rtl)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2139,10 +2658,9 @@ impl CellPipeline {
                     Instance {
                         pos: [left, y],
                         size: [width, thickness],
-                        uv: [dash, dash * 2.0, 0.0, 0.0],
+                        params: pack_dashed(dash, dash * 2.0),
                         color,
-                        kind: KIND_DASHED,
-                        born: 0,
+                        kind_slot_born: pack_kind_slot_born(KIND_DASHED, 0, 0),
                     },
                 );
             } else if flags.contains(Flags::CURLY_UNDERLINE) {
@@ -2153,10 +2671,9 @@ impl CellPipeline {
                     Instance {
                         pos: [left, y + thickness / 2.0 - band / 2.0],
                         size: [width, band],
-                        uv: [layout.cell_width, amplitude, thickness.max(1.0), band],
+                        params: pack_curly(layout.cell_width, amplitude, thickness.max(1.0)),
                         color,
-                        kind: KIND_CURLY,
-                        born: 0,
+                        kind_slot_born: pack_kind_slot_born(KIND_CURLY, 0, 0),
                     },
                 );
             } else {
@@ -2174,7 +2691,13 @@ impl CellPipeline {
     }
 
     /// Adds cursor quads to the frame. Returns the block cursor rectangle for the shader.
-    fn push_cursor(&mut self, snapshot: &Snapshot, colors: &ColorContext<'_>, focused: bool) -> [f32; 4] {
+    fn push_cursor(
+        &mut self,
+        snapshot: &Snapshot,
+        damaged_rows: usize,
+        colors: &ColorContext<'_>,
+        focused: bool,
+    ) -> [f32; 4] {
         const NONE: [f32; 4] = [-1.0, -1.0, -1.0, -1.0];
         self.cursor_rect = [0.0; 4];
         let cursor = snapshot.cursor();
@@ -2196,22 +2719,17 @@ impl CellPipeline {
         let row_cols = if row.line_size == LineSize::Single { row.cells.len() } else { (row.cells.len() / 2).max(1) };
         let col = cursor.col.min(row_cols - 1);
         let cell_width = cell_w * scale_x;
-        let visual_col = if self.bidi {
-            let scan_end = row.occupied().min(row_cols);
-            if row.cells[..scan_end].iter().any(|c| is_rtl_char(c.ch)) {
-                let key = row_key(row, None);
-                if self.cursor_bidi_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-                    let visual = bidi_order(row, row_cols).map(|(v, _)| v);
-                    self.cursor_bidi_cache = Some((key, visual));
-                }
-                self.cursor_bidi_cache
-                    .as_ref()
-                    .and_then(|(_, v)| v.as_ref())
-                    .and_then(|v| v.get(col).copied())
-                    .unwrap_or(col)
-            } else {
-                col
+        let visual_col = if self.bidi && self.row_has_rtl.get(cursor.row).copied().unwrap_or(false) {
+            let key = row_key(row, None);
+            if self.cursor_bidi_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                let visual = bidi_order(row, row_cols).map(|(v, _)| v);
+                self.cursor_bidi_cache = Some((key, visual));
             }
+            self.cursor_bidi_cache
+                .as_ref()
+                .and_then(|(_, v)| v.as_ref())
+                .and_then(|v| v.get(col).copied())
+                .unwrap_or(col)
         } else {
             col
         };
@@ -2223,7 +2741,6 @@ impl CellPipeline {
         self.cursor_rect = [tx, ty + self.scroll_offset, width, cell_h];
 
         let row_damaged = snapshot.damaged.get(cursor.row).copied().unwrap_or(false);
-        let damaged_rows = snapshot.damaged.iter().filter(|&&d| d).count();
         let snap = should_snap_cursor(
             self.cursor_snap,
             self.cursor_smooth_ms,
@@ -2404,6 +2921,21 @@ impl CellPipeline {
         Some(Some(GlyphEntry { format, x, y, width, height, left, top }))
     }
 
+    /// True when [`Self::upload`] has any atlas, instance, or uniform data to write.
+    /// Allows callers to skip creating a `CommandEncoder` and acquiring a surface
+    /// texture on completely idle frames.
+    pub fn has_pending_upload(&mut self) -> bool {
+        self.uniforms.ring[2] = self.fade_clock() & 0xffff;
+        self.relayout
+            || self.any_dirty_bg
+            || self.any_dirty_fg
+            || self.mask_atlas.is_dirty()
+            || self.color_atlas.is_dirty()
+            || self.cursor_quads != self.uploaded_cursor
+            || self.above != self.uploaded_above
+            || bytemuck::bytes_of(&self.uniforms) != bytemuck::bytes_of(&self.uploaded_uniforms)
+    }
+
     /// Writes what changed to the GPU. Returns whether anything did.
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let mut changed = self.mask_atlas.flush(queue) | self.color_atlas.flush(queue);
@@ -2415,36 +2947,51 @@ impl CellPipeline {
                 self.instance_buffer = create_instance_buffer(device, need);
                 self.instance_buffer_cap = need;
             }
-            self.dirty.fill(true);
+            self.dirty.fill(DIRTY_BOTH);
+            self.any_dirty_bg = true;
+            self.any_dirty_fg = true;
         }
-        let write = |queue: &wgpu::Queue, buffer: &wgpu::Buffer, at: usize, instances: &[Instance]| {
-            queue.write_buffer(buffer, (at * size_of::<Instance>()) as u64, bytemuck::cast_slice(instances));
-        };
         changed |= relayout;
-        let mut scratch = std::mem::take(&mut self.scratch);
-        for (region, start, room) in [
-            (Region::Background, layout.background_start(), layout.background),
-            (Region::Foreground, layout.foreground_start(), layout.foreground),
+        for (region, flag, any_dirty, start, room) in [
+            (Region::Background, DIRTY_BG, self.any_dirty_bg, layout.background_start(), layout.background),
+            (Region::Foreground, DIRTY_FG, self.any_dirty_fg, layout.foreground_start(), layout.foreground),
         ] {
-            // Neighboring changed slots, such as every row after a resize, go in one write.
+            if !any_dirty || room == 0 {
+                continue;
+            }
+            // Neighboring changed slots, such as every row after a resize, go in one write
+            // directly into wgpu's staging buffer (zero intermediate Vec copy).
             let mut slot = 0;
             while slot < self.dirty.len() {
-                if !self.dirty[slot] {
+                if self.dirty[slot] & flag == 0 {
                     slot += 1;
                     continue;
                 }
                 let first = slot;
-                scratch.clear();
-                while slot < self.dirty.len() && self.dirty[slot] {
-                    self.fill_slot(region, slot, &mut scratch);
+                while slot < self.dirty.len() && (self.dirty[slot] & flag != 0) {
                     slot += 1;
                 }
-                write(queue, &self.instance_buffer, start + first * room, &scratch);
+                let slot_bytes = room * size_of::<Instance>();
+                let count = (slot - first) * room;
+                let offset = ((start + first * room) * size_of::<Instance>()) as u64;
+                if let Some(size) = wgpu::BufferSize::new((count * size_of::<Instance>()) as u64)
+                    && let Some(mut view) = queue.write_buffer_with(&self.instance_buffer, offset, size)
+                {
+                    let mut tail = view.slice(..);
+                    for s in first..slot {
+                        let (slot_dst, rest) = tail.split_at(slot_bytes);
+                        self.fill_slot_write_only(region, s, slot_dst);
+                        tail = rest;
+                    }
+                }
                 changed = true;
             }
         }
-        self.scratch = scratch;
-        self.dirty.fill(false);
+        if self.any_dirty_bg || self.any_dirty_fg {
+            self.dirty.fill(0);
+            self.any_dirty_bg = false;
+            self.any_dirty_fg = false;
+        }
         for (quads, uploaded, start, room) in [
             (&self.cursor_quads, &mut self.uploaded_cursor, layout.cursor_start(), layout.cursor),
             (&self.above, &mut self.uploaded_above, layout.above_start(), layout.above),
@@ -2453,13 +3000,14 @@ impl CellPipeline {
                 // Only as many quads as there are now get drawn; no padding needed.
                 debug_assert!(quads.len() <= room);
                 if !quads.is_empty() {
-                    write(queue, &self.instance_buffer, start, quads);
+                    let offset = (start * size_of::<Instance>()) as u64;
+                    queue.write_buffer(&self.instance_buffer, offset, bytemuck::cast_slice(quads));
                 }
                 uploaded.clone_from(quads);
                 changed = true;
             }
         }
-        self.uniforms.ring[2] = self.fade_clock();
+        self.uniforms.ring[2] = self.fade_clock() & 0xffff;
         if bytemuck::bytes_of(&self.uniforms) != bytemuck::bytes_of(&self.uploaded_uniforms) {
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
             self.uploaded_uniforms = self.uniforms;
@@ -2552,16 +3100,19 @@ impl CellPipeline {
 fn row_key(row: &Row, cursor_col: Option<usize>) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
     let mut hasher = foldhash::fast::FixedState::with_seed(0x7472_6f6e).build_hasher();
-    // Hash the cells as one byte slice. Their derived `Hash` feeds every field
-    // separately, several hasher rounds per cell instead of one per 16 bytes.
+    let end = row.occupied().min(row.cells.len());
+    end.hash(&mut hasher);
+    // Hash only the occupied prefix as one byte slice (cells beyond `occupied` are `Cell::BLANK`).
     // SAFETY: `Cell` is `repr(C)`, 16 bytes without padding (`cell_is_compact`), so every byte is initialized.
-    let bytes = unsafe { std::slice::from_raw_parts(row.cells.as_ptr().cast::<u8>(), size_of_val(&row.cells[..])) };
+    let bytes = unsafe { std::slice::from_raw_parts(row.cells.as_ptr().cast::<u8>(), end * size_of::<Cell>()) };
     hasher.write(bytes);
     row.line_size.hash(&mut hasher);
-    for (col, cell) in row.cells.iter().enumerate() {
-        if cell.flags.contains(Flags::GRAPHEME) {
-            col.hash(&mut hasher);
-            row.combining(col).hash(&mut hasher);
+    if row.has_combining() {
+        for (col, cell) in row.cells[..end].iter().enumerate() {
+            if cell.flags.contains(Flags::GRAPHEME) {
+                col.hash(&mut hasher);
+                row.combining(col).hash(&mut hasher);
+            }
         }
     }
     cursor_col.hash(&mut hasher);
@@ -2601,11 +3152,11 @@ fn overlay_row(overlay: &Overlay, cols: usize) -> Row {
 fn push_merged_decoration(out: &mut Vec<Instance>, inst: Instance) {
     let check_from = out.len().saturating_sub(4);
     for prev in &mut out[check_from..] {
-        if prev.kind == inst.kind
+        if prev.kind_slot_born == inst.kind_slot_born
             && prev.color == inst.color
             && prev.pos[1] == inst.pos[1]
             && prev.size[1] == inst.size[1]
-            && prev.uv == inst.uv
+            && prev.params == inst.params
             && (prev.pos[0] + prev.size[0] - inst.pos[0]).abs() < 0.5
         {
             prev.size[0] += inst.size[0];
@@ -2616,16 +3167,16 @@ fn push_merged_decoration(out: &mut Vec<Instance>, inst: Instance) {
 }
 
 fn glyph_instance(entry: &GlyphEntry, left: f32, top: f32, color: [u16; 4]) -> Instance {
+    let kind = match entry.format {
+        GlyphFormat::Mask => KIND_MASK,
+        GlyphFormat::Color => KIND_COLOR,
+    };
     Instance {
         pos: [left.round(), top.round()],
         size: [entry.width as f32, entry.height as f32],
-        uv: [entry.x as f32, entry.y as f32, (entry.x + entry.width) as f32, (entry.y + entry.height) as f32],
+        params: pack_atlas_origin(entry.x, entry.y),
         color,
-        kind: match entry.format {
-            GlyphFormat::Mask => KIND_MASK,
-            GlyphFormat::Color => KIND_COLOR,
-        },
-        born: 0,
+        kind_slot_born: pack_kind_slot_born(kind, 0, 0),
     }
 }
 
@@ -2673,7 +3224,13 @@ fn should_draw_command_divider(prompt: i64, prev_prompt: Option<i64>, top_line: 
 }
 
 fn solid(x: f32, y: f32, width: f32, height: f32, color: [u16; 4]) -> Instance {
-    Instance { pos: [x, y], size: [width, height], uv: [0.0; 4], color, kind: KIND_SOLID, born: 0 }
+    Instance {
+        pos: [x, y],
+        size: [width, height],
+        params: 0,
+        color,
+        kind_slot_born: pack_kind_slot_born(KIND_SOLID, 0, 0),
+    }
 }
 
 fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: [u16; 4]) -> Instance {
@@ -2681,10 +3238,9 @@ fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: [u16; 4]
     Instance {
         pos: [x, y],
         size: [width, height],
-        uv: [radius, 0.0, width, height],
+        params: radius.to_bits(),
         color,
-        kind: KIND_ROUNDED,
-        born: 0,
+        kind_slot_born: pack_kind_slot_born(KIND_ROUNDED, 0, 0),
     }
 }
 
@@ -2785,6 +3341,29 @@ mod tests {
     }
 
     #[test]
+    fn instance_is_32_bytes() {
+        assert_eq!(size_of::<Instance>(), 32);
+        assert_eq!(align_of::<Instance>(), 4);
+    }
+
+    #[test]
+    fn linear_u16_matches_channel() {
+        assert_eq!(LINEAR_U16[0], 0);
+        assert_eq!(LINEAR_U16[255], u16::MAX);
+        for c in 0u8..=255 {
+            let expected = (channel(c, true) * 65535.0 + 0.5) as u16;
+            assert!(
+                LINEAR_U16[usize::from(c)].abs_diff(expected) <= 1,
+                "mismatch at byte {c}: table={} vs channel={expected}",
+                LINEAR_U16[usize::from(c)],
+            );
+            if c > 0 {
+                assert!(LINEAR_U16[usize::from(c)] >= LINEAR_U16[usize::from(c - 1)]);
+            }
+        }
+    }
+
+    #[test]
     fn double_size_lines_stretch_and_clip() {
         let mut double = row("abcdef");
         double.line_size = LineSize::DoubleHeightBottom;
@@ -2793,13 +3372,12 @@ mod tests {
         let glyph = Instance {
             pos: [0.0, -10.0],
             size: [4.0, 20.0],
-            uv: [0.0, 100.0, 4.0, 120.0],
+            params: pack_atlas_origin(0, 100),
             color: [u16::MAX; 4],
-            kind: KIND_MASK,
-            born: 0,
+            kind_slot_born: pack_kind_slot_born(KIND_MASK, 0, 0),
         };
         let clipped = clip_vertical(glyph, 0.0, 16.0).unwrap();
-        assert_eq!((clipped.pos[1], clipped.size[1], clipped.uv[1], clipped.uv[3]), (0.0, 10.0, 110.0, 120.0));
+        assert_eq!((clipped.pos[1], clipped.size[1], clipped.params >> 16), (0.0, 10.0, 110));
         assert!(clip_vertical(glyph, 20.0, 36.0).is_none());
     }
 
@@ -2816,8 +3394,9 @@ mod tests {
     #[test]
     fn rounded_clamps_radius_to_half_dimension() {
         let inst = rounded(4.0, 6.0, 12.0, 8.0, 10.0, [u16::MAX; 4]);
-        assert_eq!(inst.kind, KIND_ROUNDED);
-        assert_eq!(inst.uv, [4.0, 0.0, 12.0, 8.0]);
+        assert_eq!(inst.kind(), KIND_ROUNDED);
+        assert_eq!(f32::from_bits(inst.params), 4.0);
+        assert_eq!(inst.size, [12.0, 8.0]);
     }
 
     #[test]
@@ -2960,5 +3539,34 @@ mod kani_proofs {
         if r == 255 {
             assert_eq!(packed[0], u16::MAX);
         }
+    }
+
+    /// Proves 32-byte `Instance` bit-packing of `(kind, slot, born)` is lossless and non-overlapping.
+    #[kani::proof]
+    fn pack_kind_slot_born_roundtrip() {
+        let kind: u32 = kani::any();
+        let slot: u32 = kani::any();
+        let born: u16 = kani::any();
+        let new_slot: u32 = kani::any();
+        let new_born: u16 = kani::any();
+        kani::assume(kind <= 0xf && slot <= 0xfff && new_slot <= 0xfff);
+        let mut inst = Instance {
+            pos: [0.0; 2],
+            size: [0.0; 2],
+            params: 0,
+            color: [0; 4],
+            kind_slot_born: pack_kind_slot_born(kind, slot, born),
+        };
+        assert_eq!(inst.kind(), kind);
+        assert_eq!((inst.kind_slot_born >> 4) & 0xfff, slot);
+        assert_eq!(inst.born(), born);
+        inst.set_born(new_born);
+        assert_eq!(inst.kind(), kind);
+        assert_eq!((inst.kind_slot_born >> 4) & 0xfff, slot);
+        assert_eq!(inst.born(), new_born);
+        let slotted = inst.with_slot(new_slot);
+        assert_eq!(slotted.kind(), kind);
+        assert_eq!((slotted.kind_slot_born >> 4) & 0xfff, new_slot);
+        assert_eq!(slotted.born(), new_born);
     }
 }

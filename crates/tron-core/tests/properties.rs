@@ -144,7 +144,7 @@ fn assert_snapshot_matches_grid(term: &Terminal, snap: &Snapshot) {
         assert_eq!(actual.cells.len(), grid.cols());
         assert_eq!(
             &actual.cells[..expected.cells.len()],
-            &expected.cells[..],
+            expected.cells,
             "snapshot mismatch on row {y} (shift={}, rshift={:?})",
             snap.shift,
             snap.region_shift
