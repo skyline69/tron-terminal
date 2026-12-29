@@ -84,7 +84,7 @@ const TERMINAL_LINES: readonly (readonly StyledRun[])[] = [
     { text: "tron --version && kitty +kitten icat sun.png", color: TERM_FG },
   ],
   [
-    { text: "  tron 0.5.4  wgpu / harfrust / 42 wgsl shaders", color: TERM_YELLOW },
+    { text: "  tron 0.5.5  wgpu / harfrust / 42 wgsl shaders", color: TERM_YELLOW },
   ],
 ];
 

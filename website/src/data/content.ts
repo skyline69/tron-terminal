@@ -48,7 +48,7 @@ export interface VerificationLayer {
 
 export const SITE = {
   name: "tron",
-  version: "0.5.4",
+  version: "0.5.5",
   author: "Ö. Efe D.",
   authorUrl: "https://github.com/skyline69",
   repoUrl: "https://github.com/skyline69/tron-terminal",
