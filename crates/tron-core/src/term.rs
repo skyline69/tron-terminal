@@ -3863,7 +3863,7 @@ impl Perform for Terminal {
                 }
                 self.erase_images(0..rows, 0..self.cols());
             }
-            ([b'#'], size @ (b'3' | b'4' | b'5' | b'6')) => {
+            ([b'#'], size @ b'3'..=b'6') => {
                 let row = self.cursor.row;
                 self.grids[self.active].row_mut(row).line_size = match size {
                     b'3' => LineSize::DoubleHeightTop,
