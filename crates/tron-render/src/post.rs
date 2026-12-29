@@ -186,7 +186,7 @@ impl Layouts {
 }
 
 struct Target {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     /// Every mip level, for sampling.
     view: wgpu::TextureView,
     /// One view per mip level, for rendering into it. The first is the full size.
@@ -234,6 +234,8 @@ pub struct PostChain {
     downsample: Option<wgpu::RenderPipeline>,
     /// Bind groups that read a mip level, indexed by `[target][level - 1]`.
     downsample_bind_groups: Vec<Vec<wgpu::BindGroup>>,
+    /// Whether target 0's blur pyramid already matches the current terminal texture.
+    blur_valid: bool,
     /// Counts requests, so results of superseded ones are dropped.
     generation: u64,
     /// Counts replacements of the render targets. New targets start empty, so a
@@ -282,6 +284,7 @@ impl PostChain {
             blur_passes: Vec::new(),
             downsample: None,
             downsample_bind_groups: Vec::new(),
+            blur_valid: false,
             generation: 0,
             targets_revision: 0,
             animation: None,
@@ -409,10 +412,10 @@ impl PostChain {
         }
         self.size = size;
         self.targets_revision += 1;
+        self.blur_valid = false;
         let largest = size.0.max(size.1);
-        let blur_levels =
-            if self.blur_passes.contains(&true) { BLUR_LEVELS.min(u32::BITS - largest.leading_zeros()) } else { 1 };
-        let texture = |label, mip_level_count| {
+        let max_blur_levels = BLUR_LEVELS.min(u32::BITS - largest.leading_zeros());
+        let texture = |label, mip_level_count, extra_usage| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -420,7 +423,7 @@ impl PostChain {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | extra_usage,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -433,14 +436,23 @@ impl PostChain {
                     })
                 })
                 .collect();
-            Target { _texture: texture, view, levels }
+            Target { texture, view, levels }
         };
         let count = if self.passes.len() > 1 { 2 } else { 1 };
-        self.targets =
-            (0..count).map(|i| texture(if i == 0 { "post target a" } else { "post target b" }, blur_levels)).collect();
+        // Only allocate mip pyramids for targets that are actually read by a blur pass.
+        self.targets = (0..count)
+            .map(|i| {
+                let needs_blur = self.blur_passes.iter().enumerate().any(|(pass_idx, &b)| b && pass_idx % count == i);
+                let levels = if needs_blur { max_blur_levels } else { 1 };
+                texture(if i == 0 { "post target a" } else { "post target b" }, levels, wgpu::TextureUsages::empty())
+            })
+            .collect();
         // New history textures start zeroed: the previous frame reads as transparent.
         self.history = if self.uses_previous {
-            vec![texture("post history a", 1), texture("post history b", 1)]
+            vec![
+                texture("post history a", 1, wgpu::TextureUsages::COPY_SRC),
+                texture("post history b", 1, wgpu::TextureUsages::COPY_SRC),
+            ]
         } else {
             Vec::new()
         };
@@ -523,6 +535,7 @@ impl PostChain {
         if !self.targets.is_empty() || !self.history.is_empty() {
             self.targets_revision += 1;
         }
+        self.blur_valid = false;
         self.targets.clear();
         self.history.clear();
         self.bind_groups.clear();
@@ -541,10 +554,15 @@ impl PostChain {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
+        output_copy_dst: Option<&wgpu::Texture>,
         uniforms: &PostUniforms,
+        input_reused: bool,
     ) {
         if self.targets.is_empty() {
             return;
+        }
+        if !input_reused || !self.keeps_input() {
+            self.blur_valid = false;
         }
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
         let with_history = self.history.len() == 2;
@@ -556,15 +574,21 @@ impl PostChain {
             if self.blur_passes[i]
                 && let Some(downsample) = &self.downsample
             {
-                let target = &self.targets[input];
-                let mut levels = target.levels[1..].iter().zip(&self.downsample_bind_groups[input]);
-                if let Some(blur_source) = &self.blur_sources[i]
-                    && let Some((level, _)) = levels.next()
-                {
-                    draw(encoder, level, blur_source, &self.blur_source_bind_groups[input]);
-                }
-                for (level, bind_group) in levels {
-                    draw(encoder, level, downsample, bind_group);
+                let skip_blur = i == 0 && input_reused && self.blur_valid;
+                if !skip_blur {
+                    let target = &self.targets[input];
+                    let mut levels = target.levels[1..].iter().zip(&self.downsample_bind_groups[input]);
+                    if let Some(blur_source) = &self.blur_sources[i]
+                        && let Some((level, _)) = levels.next()
+                    {
+                        draw(encoder, level, blur_source, &self.blur_source_bind_groups[input]);
+                    }
+                    for (level, bind_group) in levels {
+                        draw(encoder, level, downsample, bind_group);
+                    }
+                    if i == 0 && self.keeps_input() {
+                        self.blur_valid = true;
+                    }
                 }
             }
             let view = match (i == last, with_history) {
@@ -575,8 +599,16 @@ impl PostChain {
             let bind_group = &self.bind_groups[input][if with_history { read } else { 0 }];
             draw(encoder, view, pipeline, bind_group);
         }
-        if with_history && let Some(blit) = &self.blit {
-            draw(encoder, output, blit, &self.blit_bind_groups[write]);
+        if with_history {
+            if let Some(dst_tex) = output_copy_dst {
+                encoder.copy_texture_to_texture(
+                    self.history[write].texture.as_image_copy(),
+                    dst_tex.as_image_copy(),
+                    wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 },
+                );
+            } else if let Some(blit) = &self.blit {
+                draw(encoder, output, blit, &self.blit_bind_groups[write]);
+            }
             self.history_current = write;
         }
     }
@@ -594,7 +626,11 @@ fn draw(
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            // Fullscreen opaque triangle (`blend: None`) overwrites every pixel.
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                store: wgpu::StoreOp::Store,
+            },
         })],
         ..Default::default()
     });

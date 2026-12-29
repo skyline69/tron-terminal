@@ -13,7 +13,7 @@ struct Uniforms {
     // Block cursor rectangle in pixels (min xy, max xy). Text inside uses cursor_text.
     cursor_rect: vec4<f32>,
     cursor_text: vec4<f32>,
-    // Top padding, cell height, smooth scroll offset.
+    // Top padding, cell height, smooth scroll offset, left padding.
     grid: vec4<f32>,
     // Ring position of row 0, number of rows, clock in milliseconds, and how
     // long glyphs fade in.
@@ -31,6 +31,7 @@ const KIND_CURLY: u32 = 3u;
 const KIND_ROUNDED: u32 = 4u;
 const KIND_GLOW: u32 = 5u;
 const KIND_FADE: u32 = 6u;
+const KIND_DASHED: u32 = 7u;
 
 struct Instance {
     @location(0) pos: vec2<f32>,
@@ -45,11 +46,11 @@ struct Instance {
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
     @location(2) @interpolate(flat) kind: u32,
     // Position inside the quad in pixels.
     @location(3) local: vec2<f32>,
-    // Raw instance uv, used as parameters by curly underlines.
+    // Raw instance uv, used as parameters by procedural decorations.
     @location(4) @interpolate(flat) params: vec4<f32>,
     // How far a glyph has faded in, 1 when it shows fully.
     @location(5) @interpolate(flat) fade: f32,
@@ -62,9 +63,12 @@ fn vs_main(@builtin(vertex_index) index: u32, inst: Instance) -> VertexOut {
     let slot = inst.kind >> 8u;
     var pos = inst.pos;
     if slot == 1u {
+        pos.x += u.grid.w;
         pos.y += (u.grid.x + u.grid.z) - u.grid.y;
     } else if slot >= 2u {
-        let row = f32((slot - 2u + u.ring.y - u.ring.x) % u.ring.y);
+        pos.x += u.grid.w;
+        let raw = (slot - 2u) + u.ring.y - u.ring.x;
+        let row = f32(select(raw, raw - u.ring.y, raw >= u.ring.y));
         pos.y += (u.grid.x + row * u.grid.y) + u.grid.z;
     }
     let pixel = pos + corner * inst.size;
@@ -138,6 +142,13 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
             // Eased, so the band has no visible start or end.
             let t = clamp(v.uv.y, 0.0, 1.0);
             let a = t * t * (3.0 - 2.0 * t) * v.color.a;
+            return vec4<f32>(v.color.rgb * a, a);
+        }
+        case KIND_DASHED: {
+            // params: dash length, period (2 * dash).
+            let period = max(v.params.y, 1.0);
+            let phase = v.local.x - floor(v.local.x / period) * period;
+            let a = select(0.0, v.color.a, phase < v.params.x);
             return vec4<f32>(v.color.rgb * a, a);
         }
         case KIND_COLOR: {

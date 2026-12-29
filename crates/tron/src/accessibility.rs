@@ -33,7 +33,7 @@ const TERMINAL: NodeId = NodeId(1);
 const FIRST_ROW: u64 = 2;
 
 /// Cell geometry needed for node bounds, in physical pixels.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 pub struct Layout {
     pub cell_width: f64,
     pub cell_height: f64,
@@ -81,6 +81,14 @@ pub struct Accessibility {
     flags: Arc<AdapterFlags>,
     last_sent: Option<Instant>,
     last_hash: u64,
+    rows: Vec<RowText>,
+    dirty_rows: Vec<bool>,
+    full_dirty: bool,
+    tree_sent: bool,
+    last_cols: usize,
+    last_top_line: i64,
+    last_cursor: (usize, usize, bool),
+    last_layout: Option<Layout>,
 }
 
 impl Accessibility {
@@ -88,11 +96,29 @@ impl Accessibility {
     pub fn new(proxy: EventLoopProxy, window: &dyn Window) -> Option<Self> {
         let flags = Arc::new(AdapterFlags::default());
         let adapter = Adapter::new(Activation { flags: flags.clone(), proxy }, Deactivation(flags.clone()), window)?;
-        Some(Self { adapter, flags, last_sent: None, last_hash: 0 })
+        Some(Self {
+            adapter,
+            flags,
+            last_sent: None,
+            last_hash: 0,
+            rows: Vec::new(),
+            dirty_rows: Vec::new(),
+            full_dirty: true,
+            tree_sent: false,
+            last_cols: 0,
+            last_top_line: i64::MIN,
+            last_cursor: (usize::MAX, usize::MAX, false),
+            last_layout: None,
+        })
     }
 
     pub fn set_focused(&mut self, focused: bool) {
         self.adapter.set_focused(focused);
+    }
+
+    /// True when an assistive technology just activated and requested an initial tree.
+    pub fn has_pending_initial(&self) -> bool {
+        self.flags.initial.load(Ordering::Acquire)
     }
 
     /// Sends the screen when it changed. Returns when to call again if an
@@ -102,70 +128,142 @@ impl Accessibility {
             return None;
         }
         let initial = self.flags.initial.swap(false, Ordering::AcqRel);
-        let rows: Vec<RowText> = snapshot.rows.iter().map(RowText::new).collect();
         let cursor = snapshot.cursor();
-        let mut hasher = DefaultHasher::new();
-        for row in &rows {
-            row.text.hash(&mut hasher);
+        let cursor_key = (cursor.row, cursor.col, cursor.visible);
+        let row_count = snapshot.rows.len();
+        let geometry_changed = initial
+            || !self.tree_sent
+            || self.rows.len() != row_count
+            || self.last_cols != snapshot.cols
+            || self.last_layout != Some(layout);
+        let scrolled = snapshot.top_line != self.last_top_line || snapshot.region_shift.is_some();
+
+        if geometry_changed || scrolled {
+            self.full_dirty = true;
+        } else {
+            if self.dirty_rows.len() != row_count {
+                self.dirty_rows.resize(row_count, true);
+            }
+            for (dirty, &damaged) in self.dirty_rows.iter_mut().zip(&snapshot.damaged) {
+                if damaged {
+                    *dirty = true;
+                }
+            }
         }
-        (cursor.row, cursor.col, cursor.visible).hash(&mut hasher);
-        let hash = hasher.finish();
-        if !initial && hash == self.last_hash {
+
+        let cursor_changed = cursor_key != self.last_cursor;
+        let any_row_dirty = self.full_dirty || self.dirty_rows.iter().any(|&d| d);
+        if !initial && !any_row_dirty && !cursor_changed {
             return None;
         }
+
         let now = Instant::now();
         if !initial && let Some(due) = self.last_sent.map(|at| at + UPDATE_INTERVAL).filter(|&due| due > now) {
             return Some(due);
         }
+
+        let send_full = geometry_changed || self.full_dirty;
+        let mut changed_indices = Vec::new();
+        if send_full {
+            self.rows.resize_with(row_count, RowText::default);
+            for (cached, row) in self.rows.iter_mut().zip(&snapshot.rows) {
+                cached.rebuild(row);
+            }
+            self.dirty_rows.clear();
+            self.dirty_rows.resize(row_count, false);
+            self.full_dirty = false;
+        } else {
+            for (i, dirty) in self.dirty_rows.iter_mut().enumerate() {
+                if *dirty {
+                    *dirty = false;
+                    let old_hash = self.rows[i].hash;
+                    self.rows[i].rebuild(&snapshot.rows[i]);
+                    if self.rows[i].hash != old_hash {
+                        changed_indices.push(i);
+                    }
+                }
+            }
+        }
+
+        let mut hasher = DefaultHasher::new();
+        for row in &self.rows {
+            row.hash.hash(&mut hasher);
+        }
+        cursor_key.hash(&mut hasher);
+        let hash = hasher.finish();
+
+        self.last_cols = snapshot.cols;
+        self.last_top_line = snapshot.top_line;
+        self.last_cursor = cursor_key;
+        self.last_layout = Some(layout);
+
+        if !initial && !geometry_changed && hash == self.last_hash {
+            return None;
+        }
         self.last_hash = hash;
         self.last_sent = Some(now);
-        self.adapter.update_if_active(|| tree(&rows, snapshot, layout));
+        self.tree_sent = true;
+
+        let rows = &self.rows;
+        if send_full || changed_indices.len() * 2 >= row_count {
+            self.adapter.update_if_active(|| tree(rows, snapshot, layout));
+        } else {
+            self.adapter
+                .update_if_active(|| incremental_tree(rows, &changed_indices, cursor_changed, snapshot, layout));
+        }
         None
     }
 }
 
 /// Text of one row, one entry per visible character cell.
+#[derive(Default)]
 struct RowText {
     text: String,
     lengths: Vec<u8>,
     word_starts: Vec<u8>,
     /// Column of each character.
     columns: Vec<usize>,
+    hash: u64,
 }
 
 impl RowText {
+    #[cfg(test)]
     fn new(row: &Row) -> Self {
-        let mut out = Self { text: String::new(), lengths: Vec::new(), word_starts: Vec::new(), columns: Vec::new() };
+        let mut out = Self::default();
+        out.rebuild(row);
+        out
+    }
+
+    fn rebuild(&mut self, row: &Row) {
+        self.text.clear();
+        self.lengths.clear();
+        self.word_starts.clear();
+        self.columns.clear();
         let mut previous_space = true;
         for (col, cell) in row.cells.iter().enumerate() {
             if cell.flags.contains(Flags::WIDE_SPACER) {
                 continue;
             }
-            let start = out.text.len();
-            row.push_cell_text(col, &mut out.text);
+            let start = self.text.len();
+            row.push_cell_text(col, &mut self.text);
             let space = cell.is_empty();
-            if previous_space && !space && out.lengths.len() <= usize::from(u8::MAX) {
-                out.word_starts.push(out.lengths.len() as u8);
+            if previous_space && !space && self.lengths.len() <= usize::from(u8::MAX) {
+                self.word_starts.push(self.lengths.len() as u8);
             }
             previous_space = space;
-            out.lengths.push((out.text.len() - start).min(usize::from(u8::MAX)) as u8);
-            out.columns.push(col);
+            self.lengths.push((self.text.len() - start).min(usize::from(u8::MAX)) as u8);
+            self.columns.push(col);
         }
-        out
+        let mut hasher = DefaultHasher::new();
+        self.text.hash(&mut hasher);
+        self.hash = hasher.finish();
     }
 }
 
-fn tree(rows: &[RowText], snapshot: &Snapshot, layout: Layout) -> TreeUpdate {
+fn terminal_node(rows: &[RowText], snapshot: &Snapshot, layout: Layout) -> Node {
     let cursor = snapshot.cursor();
     let [pad_x, pad_y] = layout.padding;
     let width = snapshot.cols as f64 * layout.cell_width;
-    let mut nodes = Vec::with_capacity(rows.len() + 2);
-
-    let mut window = Node::new(Role::Window);
-    window.set_label("tron");
-    window.set_children(vec![TERMINAL]);
-    nodes.push((WINDOW, window));
-
     let mut terminal = Node::new(Role::Terminal);
     terminal.set_children((0..rows.len() as u64).map(|i| NodeId(FIRST_ROW + i)).collect::<Vec<_>>());
     terminal.set_bounds(Rect {
@@ -180,16 +278,50 @@ fn tree(rows: &[RowText], snapshot: &Snapshot, layout: Layout) -> TreeUpdate {
         let caret = TextPosition { node: NodeId(FIRST_ROW + cursor.row as u64), character_index: index };
         terminal.set_text_selection(TextSelection { anchor: caret, focus: caret });
     }
-    nodes.push((TERMINAL, terminal));
+    terminal
+}
+
+fn row_node(i: usize, row: &RowText, width: f64, layout: Layout) -> (NodeId, Node) {
+    let [pad_x, pad_y] = layout.padding;
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(row.text.clone());
+    run.set_character_lengths(row.lengths.clone());
+    run.set_word_starts(row.word_starts.clone());
+    let top = pad_y + i as f64 * layout.cell_height;
+    run.set_bounds(Rect { x0: pad_x, y0: top, x1: pad_x + width, y1: top + layout.cell_height });
+    (NodeId(FIRST_ROW + i as u64), run)
+}
+
+fn incremental_tree(
+    rows: &[RowText],
+    changed_indices: &[usize],
+    cursor_changed: bool,
+    snapshot: &Snapshot,
+    layout: Layout,
+) -> TreeUpdate {
+    let width = snapshot.cols as f64 * layout.cell_width;
+    let mut nodes = Vec::with_capacity(changed_indices.len() + usize::from(cursor_changed));
+    if cursor_changed {
+        nodes.push((TERMINAL, terminal_node(rows, snapshot, layout)));
+    }
+    for &i in changed_indices {
+        nodes.push(row_node(i, &rows[i], width, layout));
+    }
+    TreeUpdate { nodes, tree: None, tree_id: TreeId::ROOT, focus: TERMINAL }
+}
+
+fn tree(rows: &[RowText], snapshot: &Snapshot, layout: Layout) -> TreeUpdate {
+    let width = snapshot.cols as f64 * layout.cell_width;
+    let mut nodes = Vec::with_capacity(rows.len() + 2);
+
+    let mut window = Node::new(Role::Window);
+    window.set_label("tron");
+    window.set_children(vec![TERMINAL]);
+    nodes.push((WINDOW, window));
+    nodes.push((TERMINAL, terminal_node(rows, snapshot, layout)));
 
     for (i, row) in rows.iter().enumerate() {
-        let mut run = Node::new(Role::TextRun);
-        run.set_value(row.text.clone());
-        run.set_character_lengths(row.lengths.clone());
-        run.set_word_starts(row.word_starts.clone());
-        let top = pad_y + i as f64 * layout.cell_height;
-        run.set_bounds(Rect { x0: pad_x, y0: top, x1: pad_x + width, y1: top + layout.cell_height });
-        nodes.push((NodeId(FIRST_ROW + i as u64), run));
+        nodes.push(row_node(i, row, width, layout));
     }
     TreeUpdate { nodes, tree: Some(TreeInfo::new(WINDOW)), tree_id: TreeId::ROOT, focus: TERMINAL }
 }

@@ -27,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use winit::application::ApplicationHandler;
 use winit::cursor::CursorIcon;
 use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
@@ -47,7 +47,7 @@ use tron_config::{
 };
 use tron_core::{
     CursorShape, FileLink, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchCase, SearchMatch,
-    SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, TermEvent, Terminal,
+    SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, TermEvent, Terminal,
 };
 use tron_font::FontSystem;
 use tron_inspect::Inspector;
@@ -156,6 +156,8 @@ fn main() -> anyhow::Result<()> {
             pollster::block_on(Gpu::new())
         })
         .ok();
+    #[cfg(not(target_os = "macos"))]
+    let _font_warm = thread::Builder::new().name("font-init".into()).spawn(tron_font::warm_system_fonts).ok();
     let paths = match (Paths::discover(), &cli.config_dir) {
         (Some(paths), Some(dir)) => Some(Paths::with_dirs(dir.clone(), paths.data_dir)),
         (None, Some(dir)) => Some(Paths::with_dirs(dir.clone(), dir.join("data"))),
@@ -302,6 +304,11 @@ struct Shared {
     /// Set by the reader when it woke the event loop and the wake is unhandled.
     wake_pending: AtomicBool,
     exited: AtomicBool,
+    /// Set on interactive typing keys so small keystroke echoes skip the coalesce sleep.
+    fast_wake: AtomicBool,
+    /// Set while the UI thread is waiting to lock `term` for a frame snapshot so
+    /// the parser hands off the mutex fairly instead of barging under output floods.
+    ui_waiting: AtomicBool,
     /// Bytes read from and written to the shell, for the inspector.
     read_bytes: AtomicU64,
     written_bytes: AtomicU64,
@@ -506,11 +513,31 @@ struct SearchState {
     case: SearchCase,
     invalid_regex: bool,
     match_count: usize,
+    matcher: Option<SearchMatcher>,
+    /// `(top_line, rows, cols)` of the last computed visible-match scan.
+    cached_view: Option<(i64, usize, usize)>,
+    /// Set whenever query, options, or current match changes.
+    dirty: bool,
 }
 
 impl SearchState {
     fn options(&self) -> SearchOptions {
         SearchOptions { regex: self.regex, case: self.case }
+    }
+
+    fn rebuild_matcher(&mut self) {
+        self.dirty = true;
+        self.cached_view = None;
+        match SearchMatcher::compile(&self.query, self.options()) {
+            Ok(matcher) => {
+                self.matcher = matcher;
+                self.invalid_regex = false;
+            }
+            Err(_) => {
+                self.matcher = None;
+                self.invalid_regex = true;
+            }
+        }
     }
 }
 
@@ -541,6 +568,35 @@ struct DropState {
 
 /// A requested shader chain: (name, source) per shader and the animation mode.
 type AppliedShaders = (Vec<(String, String)>, Option<bool>);
+
+/// Identity of a configured background image: `(raw_path, opacity_bits, fit)`.
+type BackgroundImageKey = (String, u32, tron_config::BackgroundImageFit);
+/// Decoded wallpaper delivered from the background decode thread.
+type BgImageResult = (BackgroundImageKey, PathBuf, Result<(u32, u32, Vec<u8>), String>);
+
+fn font_config_key(config: &Config) -> String {
+    format!("{:?} {} {}", config.font, config.window.padding_x, config.window.padding_y)
+}
+
+fn configure_fonts(fonts: &mut FontSystem, config: &Config) {
+    fonts.set_fallback(&config.font.fallback);
+    fonts.set_features(&config.font.shaping_features());
+    fonts.set_style_families(
+        config.font.bold_family.as_deref(),
+        config.font.italic_family.as_deref(),
+        config.font.bold_italic_family.as_deref(),
+    );
+    let variations: Vec<(String, f32)> =
+        config.font.variations.iter().map(|(tag, value)| (tag.clone(), *value)).collect();
+    fonts.set_variations(&variations);
+    fonts.set_thicken(config.font.thicken);
+    fonts.set_hinting(match config.font.hinting {
+        tron_config::Hinting::Auto => tron_font::Hinting::Auto,
+        tron_config::Hinting::On => tron_font::Hinting::On,
+        tron_config::Hinting::Off => tron_font::Hinting::Off,
+    });
+    fonts.set_cell_scale(config.font.adjust_cell_width, config.font.adjust_cell_height);
+}
 
 /// An overlay scrollbar in the macOS style: shown while scrolling, faded out after,
 /// wider while the pointer is over it, and draggable.
@@ -691,6 +747,7 @@ struct Session {
     accessibility: Option<accessibility::Accessibility>,
     drop: Option<DropState>,
     window: Arc<dyn Window>,
+    proxy: EventLoopProxy,
     renderer: Renderer,
     fonts: FontSystem,
     font_family: String,
@@ -750,6 +807,8 @@ struct Session {
     /// Uncommitted IME text.
     preedit: Option<String>,
     hovered_link: Option<LinkMatch>,
+    /// Last `(row, col, top_line)` checked by `update_hover`, to skip redundant `stat()`/`cwd()` calls.
+    hover_cell: Option<(usize, usize, i64)>,
     blink_epoch: Instant,
     flash_until: Option<Instant>,
     /// The shell exited but the window stays open.
@@ -787,7 +846,10 @@ struct Session {
     /// Active transition `(started_at, start_span, expanding)`.
     secure_line_anim: Option<(Instant, f32, bool)>,
     /// Background image last loaded: `(path, opacity_bits, fit)`.
-    applied_background_image: Option<(String, u32, tron_config::BackgroundImageFit)>,
+    applied_background_image: Option<BackgroundImageKey>,
+    /// Background image currently being decoded on a worker thread.
+    bg_image_pending: Option<BackgroundImageKey>,
+    bg_image_rx: Option<mpsc::Receiver<BgImageResult>>,
     /// The progress the program reports, and its bar.
     progress: Progress,
     progress_bar: ProgressBar,
@@ -865,12 +927,19 @@ struct Session {
     opened_at: Instant,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.harness_watch.stop();
+    }
+}
+
 impl App {
     fn create_session(&mut self, event_loop: &dyn ActiveEventLoop, launch: Launch) -> anyhow::Result<Session> {
         self.max_fps = max_refresh_rate(event_loop);
         let config = &self.config;
         let started = Instant::now();
         let mut fonts = FontSystem::new(&config.font.family, config.font.size, 1.0)?;
+        configure_fonts(&mut fonts, config);
         log::debug!("startup: fonts loaded after {:?}", started.elapsed());
         let metrics = fonts.metrics();
         let logical = LogicalSize::new(
@@ -882,7 +951,7 @@ impl App {
             .with_surface_size(logical)
             .with_transparent(config.window.opacity < 1.0)
             .with_decorations(config.window.decorations)
-            .with_window_icon(window_icon());
+            .with_window_icon(if cfg!(target_os = "macos") { None } else { window_icon() });
         #[cfg(target_os = "macos")]
         let attributes = macos::window_attributes(attributes, config.window.option_as_alt);
         #[cfg(not(target_os = "macos"))]
@@ -915,6 +984,8 @@ impl App {
             term: Mutex::new(term),
             wake_pending: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            fast_wake: AtomicBool::new(false),
+            ui_waiting: AtomicBool::new(false),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
             sync: SyncHandoff::default(),
@@ -927,7 +998,13 @@ impl App {
         if !tron_pty::in_flatpak()
             && let Some(tty) = pty.tty_path()
         {
-            harness::spawn(tty, pty.child_id(), &harness_watch, self.proxy.clone());
+            let io_shared = shared.clone();
+            harness::spawn(tty, pty.child_id(), &harness_watch, self.proxy.clone(), move || {
+                io_shared
+                    .read_bytes
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(io_shared.written_bytes.load(Ordering::Relaxed))
+            });
         }
         log::debug!("startup: shell spawned after {:?}", started.elapsed());
 
@@ -1010,6 +1087,7 @@ impl App {
             snapshot: Snapshot::default(),
             screenshot: None,
             window,
+            proxy: self.proxy.clone(),
             renderer,
             fonts,
             font_family: config.font.family.clone(),
@@ -1033,6 +1111,7 @@ impl App {
             notice_hover: None,
             preedit: None,
             hovered_link: None,
+            hover_cell: None,
             blink_epoch: Instant::now(),
             flash_until: None,
             exited: false,
@@ -1056,6 +1135,8 @@ impl App {
             secure_line_span: 0.0,
             secure_line_anim: None,
             applied_background_image: None,
+            bg_image_pending: None,
+            bg_image_rx: None,
             progress: Progress::Hidden,
             progress_bar: ProgressBar {
                 shown: 0.0,
@@ -1113,7 +1194,7 @@ impl App {
             ),
             startup_shader: None,
             preview_request: None,
-            applied_font: String::new(),
+            applied_font: font_config_key(config),
             applied_shaders: None,
             shader_errors: Vec::new(),
             config_problems: Vec::new(),
@@ -1250,8 +1331,12 @@ impl App {
             PreviewRequest::Show(overlay) => match Config::with_overlay(self.paths.as_ref(), &overlay) {
                 Ok(config) => {
                     let started = Instant::now();
+                    let warm = config.shader.files != self.config.shader.files
+                        || config.harness.shaders != self.config.harness.shaders;
                     for session in self.sessions.values_mut() {
-                        session.warm_shaders(self.paths.as_ref());
+                        if warm {
+                            session.warm_shaders(self.paths.as_ref());
+                        }
                         session.apply_config(&config, self.paths.as_ref());
                     }
                     log::debug!("preview applied in {:?}", started.elapsed());
@@ -1417,26 +1502,35 @@ impl ApplicationHandler for App {
         let mut previews = Vec::new();
         for (&id, session) in &mut self.sessions {
             // The program run in the shell's place ended: the shell comes back.
-            if session.suspended.is_some() && session.shared.exited.load(Ordering::Acquire) {
+            let restored = session.suspended.is_some() && session.shared.exited.load(Ordering::Acquire);
+            if restored {
                 session.restore_shell(&self.config, self.paths.as_ref());
             }
             let output = session.shared.wake_pending.swap(false, Ordering::AcqRel);
-            session.poll_shaders();
-            if session.update_harness() && self.preview.is_none() {
-                session.apply_appearance(&self.config, self.paths.as_ref());
-            }
-            let in_remote = session.harness_watch.in_remote();
-            if session.harness_remote && !in_remote {
-                session.app_pointer = None;
-                let mut term = session.shared.term.lock();
-                if !is_local_host(term.cwd_host(), tron_pty::hostname()) {
-                    term.clear_cwd();
+            let shader_ready = session.poll_shaders();
+            let bg_image_ready = session.poll_background_image();
+            let harness_changed = session.harness_watch.take_changed();
+            if harness_changed || restored {
+                if session.update_harness() && self.preview.is_none() {
+                    session.apply_appearance(&self.config, self.paths.as_ref());
                 }
+                let in_remote = session.harness_watch.in_remote();
+                if session.harness_remote && !in_remote {
+                    session.app_pointer = None;
+                    let mut term = session.shared.term.lock();
+                    if !is_local_host(term.cwd_host(), tron_pty::hostname()) {
+                        term.clear_cwd();
+                    }
+                }
+                session.harness_remote = in_remote;
             }
-            session.harness_remote = in_remote;
             let total_read = session.shared.read_bytes.load(Ordering::Relaxed);
             let read_delta = total_read.saturating_sub(session.harness_read_bytes);
             session.harness_read_bytes = total_read;
+            if output || read_delta > 0 {
+                session.harness_watch.poke();
+                session.hover_cell = None;
+            }
             #[cfg(target_os = "macos")]
             if output || read_delta > 0 {
                 session.represented_directory_dirty = true;
@@ -1444,26 +1538,40 @@ impl ApplicationHandler for App {
             if read_delta > 0 && session.harness_config.idle_notify {
                 session.harness_notify_at = session.harness_turn.on_output(Instant::now(), read_delta);
             }
-            session.update_password_prompt();
-            if session.shared.exited.load(Ordering::Acquire) && !session.exited {
+            let mut newly_exited = false;
+            if !session.exited && session.shared.exited.load(Ordering::Acquire) {
                 if session.settings.close_on_exit {
                     closed.push(id);
                     continue;
                 }
                 session.exited = true;
+                newly_exited = true;
                 let mut term = session.shared.term.lock();
                 Parser::new().advance(&mut *term, b"\r\n\x1b[0;2m[process exited, press any key to close]\x1b[0m");
             }
-            let (events, modes) = {
-                let mut term = session.shared.term.lock();
-                (term.take_events(), term.modes())
-            };
-            session.handle_events(events);
-            session.update_pointer_icon(modes);
-            if output {
-                session.note_activity();
+            let a11y_initial =
+                session.accessibility.as_ref().is_some_and(accessibility::Accessibility::has_pending_initial);
+            if output || read_delta > 0 || newly_exited || restored || harness_changed {
+                session.update_password_prompt();
+                let (events, modes) = {
+                    let mut term = session.shared.term.lock();
+                    (term.take_events(), term.modes())
+                };
+                let had_program_status = events.iter().any(|e| matches!(e, TermEvent::ProgramStatus(_)));
+                session.handle_events(events);
+                if had_program_status && session.update_harness() && self.preview.is_none() {
+                    session.apply_appearance(&self.config, self.paths.as_ref());
+                }
+                session.update_pointer_icon(modes);
+                if output {
+                    session.note_activity();
+                }
+                if output || read_delta > 0 || newly_exited || restored {
+                    session.schedule_redraw();
+                }
+            } else if shader_ready || bg_image_ready || a11y_initial {
+                session.schedule_redraw();
             }
-            session.schedule_redraw();
             previews.extend(session.preview_request.take());
         }
         for id in closed {
@@ -1564,7 +1672,7 @@ impl App {
         let attributes = WindowAttributes::default()
             .with_title("tron inspector")
             .with_surface_size(LogicalSize::new(INSPECTOR_SIZE.0, INSPECTOR_SIZE.1))
-            .with_window_icon(window_icon());
+            .with_window_icon(if cfg!(target_os = "macos") { None } else { window_icon() });
         #[cfg(not(target_os = "macos"))]
         let attributes = with_app_id(attributes, event_loop);
         let window = match event_loop.create_window(attributes) {
@@ -1687,10 +1795,12 @@ impl App {
                 {
                     session.option_keys = macos::option_keys(&modifiers);
                 }
+                session.hover_cell = None;
                 session.update_hover();
             }
             WindowEvent::Occluded(occluded) => {
                 session.occluded = occluded;
+                session.harness_watch.set_occluded(occluded);
                 session.renderer.set_occluded(occluded);
                 if occluded {
                     session.set_display_link(DisplayLinkMode::Paused);
@@ -1770,18 +1880,64 @@ impl App {
                 } else if session.search.is_some() || session.palette.is_some() {
                     return;
                 }
-                let key_modes = session.key_modes();
                 let mods = input::Mods::new(session.key_modifiers(&event), session.hyper, false);
-                if let Some(bytes) = input::encode(&event, mods, key_modes) {
-                    if pressed {
+                let encoded = if let Some(pane_term) = session.tmux_control.as_ref().and_then(|c| c.active_pane_term())
+                {
+                    let key_modes = input::KeyModes {
+                        app_cursor: pane_term.modes().contains(Modes::APP_CURSOR),
+                        app_keypad: pane_term.modes().contains(Modes::APP_KEYPAD),
+                        app_escape: pane_term.modes().contains(Modes::APP_ESCAPE),
+                        kitty_flags: pane_term.keyboard_flags(),
+                        modify_other_keys: pane_term.modify_other_keys(),
+                    };
+                    let bytes = input::encode(&event, mods, key_modes);
+                    if pressed && bytes.is_some() {
                         session.prepare_input();
+                    }
+                    bytes
+                } else {
+                    // Acquire `term` once for both mode inspection and input preparation.
+                    let mut cleared_selection = false;
+                    let bytes = {
+                        let mut term = session.shared.term.lock();
+                        let key_modes = input::KeyModes {
+                            app_cursor: term.modes().contains(Modes::APP_CURSOR),
+                            app_keypad: term.modes().contains(Modes::APP_KEYPAD),
+                            app_escape: term.modes().contains(Modes::APP_ESCAPE),
+                            kitty_flags: term.keyboard_flags(),
+                            modify_other_keys: term.modify_other_keys(),
+                        };
+                        let bytes = input::encode(&event, mods, key_modes);
+                        if pressed && bytes.is_some() {
+                            term.grid_mut().reset_display_offset();
+                            if term.selection().is_some() {
+                                term.set_selection(None);
+                                cleared_selection = true;
+                            }
+                        }
+                        bytes
+                    };
+                    if cleared_selection {
+                        session.window.request_redraw();
+                    }
+                    bytes
+                };
+                if let Some(bytes) = encoded {
+                    if pressed {
+                        session.harness_watch.poke();
                         session.note_key(&event, None, Some(&bytes));
                         let is_submit = matches!(event.logical_key, Key::Named(NamedKey::Enter))
                             && !mods.shift
                             && !mods.alt
                             && !session.harness_watch.in_copy_mode();
-                        if is_cursor_reset_key(&event.logical_key, &bytes) {
+                        let is_reset = is_cursor_reset_key(&event.logical_key, &bytes);
+                        if is_reset {
                             session.cursor_snap_until = Some(session.blink_epoch + CURSOR_SNAP_AFTER_SUBMIT);
+                        } else {
+                            session.shared.fast_wake.store(true, Ordering::Release);
+                        }
+                        if session.settings.secure_input_indicator {
+                            session.update_password_prompt();
                         }
                         session.harness_turn.on_key(session.blink_epoch, is_submit);
                         session.harness_notify_at = session.harness_turn.next_wake();
@@ -1983,7 +2139,7 @@ impl Session {
 
         // Font changes rebuild the glyph atlases, which is slow. Previews that only
         // change colors or shaders, like browsing themes, keep them.
-        let font_key = format!("{:?} {} {}", config.font, config.window.padding_x, config.window.padding_y);
+        let font_key = font_config_key(config);
         if font_key != self.applied_font {
             self.applied_font = font_key;
             self.apply_font_config(config, &mut problems);
@@ -2107,6 +2263,8 @@ impl Session {
 
     fn apply_background_image(&mut self, config: &Config, paths: Option<&Paths>, problems: &mut Vec<String>) {
         let Some(raw_path) = config.window.background_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            self.bg_image_pending = None;
+            self.bg_image_rx = None;
             if self.applied_background_image.take().is_some() {
                 self.renderer.set_background_image(None);
             }
@@ -2115,46 +2273,100 @@ impl Session {
         let opacity = config.window.background_image_opacity.clamp(0.0, 1.0);
         let fit = config.window.background_image_fit;
         let key = (raw_path.to_owned(), opacity.to_bits(), fit);
-        if self.applied_background_image.as_ref() == Some(&key) {
+        if self.applied_background_image.as_ref() == Some(&key) || self.bg_image_pending.as_ref() == Some(&key) {
             return;
         }
         let path = resolve_config_path(raw_path, paths);
-        match std::fs::read(&path) {
-            Ok(bytes) => match tron_core::graphics::decode_image_bytes(&bytes) {
+        // Synchronous decode for deterministic screenshot tests; background thread otherwise
+        // so cold startup does not block the first frame on decoding large PNG/JPEG files.
+        if std::env::var_os("TRON_SCREENSHOT").is_some() {
+            self.bg_image_pending = None;
+            self.bg_image_rx = None;
+            match std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| tron_core::graphics::decode_image_bytes(&bytes).map_err(|e| e.to_string()))
+            {
                 Ok((width, height, rgba)) => {
-                    let render_fit = match fit {
-                        tron_config::BackgroundImageFit::Cover => BackgroundImageFit::Cover,
-                        tron_config::BackgroundImageFit::Contain => BackgroundImageFit::Contain,
-                        tron_config::BackgroundImageFit::Stretch => BackgroundImageFit::Stretch,
-                    };
-                    self.renderer.set_background_image(Some(BackgroundImageData {
-                        width,
-                        height,
-                        rgba,
-                        opacity,
-                        fit: render_fit,
-                    }));
-                    self.applied_background_image = Some(key);
+                    self.install_background_image(key, width, height, rgba);
                 }
                 Err(error) => {
                     problems.push(format!("background_image {}: {error}", path.display()));
                     self.renderer.set_background_image(None);
                     self.applied_background_image = None;
                 }
-            },
-            Err(error) => {
-                problems.push(format!("background_image {}: {error}", path.display()));
-                self.renderer.set_background_image(None);
-                self.applied_background_image = None;
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.bg_image_pending = Some(key.clone());
+        self.bg_image_rx = Some(rx);
+        let proxy = self.proxy.clone();
+        let spawned = thread::Builder::new().name("bg-image".into()).spawn(move || {
+            let result = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| tron_core::graphics::decode_image_bytes(&bytes).map_err(|e| e.to_string()));
+            let _ = tx.send((key, path, result));
+            proxy.wake_up();
+        });
+        if let Err(error) = spawned {
+            log::warn!("cannot spawn background image decoder: {error}");
+            self.bg_image_pending = None;
+            self.bg_image_rx = None;
+        }
+    }
+
+    fn install_background_image(&mut self, key: BackgroundImageKey, width: u32, height: u32, rgba: Vec<u8>) {
+        let opacity = f32::from_bits(key.1);
+        let render_fit = match key.2 {
+            tron_config::BackgroundImageFit::Cover => BackgroundImageFit::Cover,
+            tron_config::BackgroundImageFit::Contain => BackgroundImageFit::Contain,
+            tron_config::BackgroundImageFit::Stretch => BackgroundImageFit::Stretch,
+        };
+        self.renderer.set_background_image(Some(BackgroundImageData { width, height, rgba, opacity, fit: render_fit }));
+        self.applied_background_image = Some(key);
+    }
+
+    /// Installs a background image decoded on the worker thread. Returns whether
+    /// anything changed and a redraw should be scheduled.
+    fn poll_background_image(&mut self) -> bool {
+        let Some(rx) = &self.bg_image_rx else { return false };
+        match rx.try_recv() {
+            Ok((key, path, result)) => {
+                self.bg_image_rx = None;
+                if self.bg_image_pending.as_ref() != Some(&key) {
+                    return false;
+                }
+                self.bg_image_pending = None;
+                match result {
+                    Ok((width, height, rgba)) => {
+                        self.install_background_image(key, width, height, rgba);
+                        true
+                    }
+                    Err(error) => {
+                        self.renderer.set_background_image(None);
+                        self.applied_background_image = None;
+                        let mut problems = self.config_problems.clone();
+                        problems.push(format!("background_image {}: {error}", path.display()));
+                        problems.extend(self.shader_errors.iter().cloned());
+                        self.show_config_errors(problems);
+                        true
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.bg_image_rx = None;
+                self.bg_image_pending = None;
+                false
             }
         }
     }
 
     /// Installs shaders compiled in the background and shows their errors.
-    fn poll_shaders(&mut self) {
+    fn poll_shaders(&mut self) -> bool {
         let installed = self.renderer.poll_shaders();
         if !installed.any {
-            return;
+            return false;
         }
         if let Some(errors) = installed.user_errors {
             self.shader_errors = errors;
@@ -2165,6 +2377,7 @@ impl Session {
             }
         }
         self.window.request_redraw();
+        true
     }
 
     /// Compiles every available shader in the background once, so switching
@@ -2195,23 +2408,7 @@ impl Session {
                 Err(error) => problems.push(error.to_string()),
             }
         }
-        self.fonts.set_fallback(&config.font.fallback);
-        self.fonts.set_features(&config.font.shaping_features());
-        self.fonts.set_style_families(
-            config.font.bold_family.as_deref(),
-            config.font.italic_family.as_deref(),
-            config.font.bold_italic_family.as_deref(),
-        );
-        let variations: Vec<(String, f32)> =
-            config.font.variations.iter().map(|(tag, value)| (tag.clone(), *value)).collect();
-        self.fonts.set_variations(&variations);
-        self.fonts.set_thicken(config.font.thicken);
-        self.fonts.set_hinting(match config.font.hinting {
-            tron_config::Hinting::Auto => tron_font::Hinting::Auto,
-            tron_config::Hinting::On => tron_font::Hinting::On,
-            tron_config::Hinting::Off => tron_font::Hinting::Off,
-        });
-        self.fonts.set_cell_scale(config.font.adjust_cell_width, config.font.adjust_cell_height);
+        configure_fonts(&mut self.fonts, config);
         self.set_font_size(config.font.size);
     }
 
@@ -2332,6 +2529,7 @@ impl Session {
     }
 
     fn handle_events(&mut self, events: Vec<TermEvent>) {
+        let mut tmux_dirty = false;
         for event in events {
             match event {
                 TermEvent::Bell => {
@@ -2426,18 +2624,15 @@ impl Session {
                         }
                         if action.exited {
                             self.tmux_control = None;
-                        } else if action.dirty
-                            && let Some(ctrl) = &self.tmux_control
-                        {
-                            let mut term = self.shared.term.lock();
-                            ctrl.composite_into(&mut term);
-                            drop(term);
-                            self.window.request_redraw();
+                            tmux_dirty = false;
+                        } else if action.dirty {
+                            tmux_dirty = true;
                         }
                     }
                 }
                 TermEvent::TmuxControlExit => {
                     self.tmux_control = None;
+                    tmux_dirty = false;
                     self.window.request_redraw();
                 }
                 TermEvent::StartupScreen { token, payload } => self.startup_command(&token, &payload),
@@ -2451,6 +2646,12 @@ impl Session {
                     let _ = self.window.request_surface_size(PhysicalSize::new(width.ceil() as u32, height).into());
                 }
             }
+        }
+        if tmux_dirty && let Some(ctrl) = &self.tmux_control {
+            let mut term = self.shared.term.lock();
+            ctrl.composite_into(&mut term);
+            drop(term);
+            self.window.request_redraw();
         }
     }
 
@@ -2533,28 +2734,39 @@ impl Session {
             }
             return;
         }
+        // Skip locking the terminal and rebuilding/staging cells when the GPU
+        // has not finished the previous frame yet.
+        if self.pending_size.is_none() && !self.capture_requested && self.renderer.is_gpu_busy() {
+            let retry = now + GPU_BUSY_POLL;
+            self.wake_at = Some(self.wake_at.map_or(retry, |at| at.min(retry)));
+            return;
+        }
         self.apply_pending_resize();
         #[cfg(target_os = "macos")]
         {
             self.update_represented_directory();
             self.update_look_up();
         }
-        // Moves the viewport before the snapshot is taken, so the frame shows where
-        // the animation arrived.
-        let scroll_wake = self.step_smooth_scroll(now);
+        let scroll_wake;
         let alt_screen;
         {
             let mut waited_sync = false;
+            self.shared.ui_waiting.store(true, Ordering::Release);
             let mut term = self.shared.term.lock();
+            self.shared.ui_waiting.store(false, Ordering::Release);
             if term.sync_blocked() {
                 drop(term);
                 waited_sync = true;
                 self.shared.sync.begin_wait();
+                self.shared.ui_waiting.store(true, Ordering::Release);
                 let mut retry = self.shared.term.lock();
+                self.shared.ui_waiting.store(false, Ordering::Release);
                 if retry.sync_blocked() {
                     drop(retry);
                     self.shared.sync.wait_for_boundary(SYNC_WAIT);
+                    self.shared.ui_waiting.store(true, Ordering::Release);
                     retry = self.shared.term.lock();
+                    self.shared.ui_waiting.store(false, Ordering::Release);
                     if retry.sync_blocked() {
                         drop(retry);
                         self.shared.sync.finish_wait();
@@ -2564,6 +2776,17 @@ impl Session {
                 }
                 term = retry;
             }
+            // Moves the viewport before the snapshot is taken, under the same lock
+            // so smooth scrolling and snapshot capture are atomic.
+            scroll_wake = Self::step_smooth_scroll_locked(
+                &mut self.smooth,
+                &self.settings,
+                &mut self.snapshot,
+                &mut self.renderer,
+                self.frame_interval,
+                &mut term,
+                now,
+            );
             if let Some(title) = term.take_title() {
                 self.program_title = (!title.is_empty()).then_some(title);
                 self.window.set_title(&window_title(
@@ -2623,11 +2846,13 @@ impl Session {
             };
         let interval = self.settings.blink_interval;
         if blinking && self.settings.fade_blink {
-            let alpha = fade_blink_alpha(now.duration_since(self.blink_epoch), interval);
+            let elapsed = now.duration_since(self.blink_epoch);
+            let alpha = fade_blink_alpha(elapsed, interval);
             self.renderer.set_cursor_hidden(false);
             self.renderer.set_cursor_alpha(alpha);
             if !self.occluded {
-                schedule(now + frame_interval, true);
+                let (delay, vsync) = fade_blink_next_wake(elapsed, interval, frame_interval);
+                schedule(now + delay, vsync);
             }
         } else {
             let phase = now.duration_since(self.blink_epoch).as_millis() / interval.as_millis().max(1);
@@ -2679,8 +2904,15 @@ impl Session {
         if let Some(due) = self.update_progress(now) {
             schedule(due, true);
         }
-        if self.search.is_some() {
-            self.update_search_highlights();
+        if let Some(search) = &self.search {
+            let view = (self.snapshot.top_line, self.snapshot.rows(), self.snapshot.cols);
+            if search.dirty
+                || search.cached_view != Some(view)
+                || self.snapshot.region_shift.is_some()
+                || self.snapshot.damaged.iter().any(|&damaged| damaged)
+            {
+                self.update_search_highlights();
+            }
         }
 
         let snap_cursor = self.cursor_snap_until.is_some_and(|until| now < until);
@@ -3209,24 +3441,16 @@ impl Session {
     /// Moves to the next match. `restart` searches again from the bottom after the query changed.
     fn search_step(&mut self, backwards: bool, restart: bool) {
         let Some(search) = &mut self.search else { return };
-        let options = search.options();
+        if restart || (search.matcher.is_none() && !search.query.is_empty() && !search.invalid_regex) {
+            search.rebuild_matcher();
+        } else {
+            search.dirty = true;
+        }
         {
             let mut term = self.shared.term.lock();
             let from = if restart { None } else { search.current.map(|m| m.start) };
-            match if search.query.is_empty() {
-                Ok(None)
-            } else {
-                term.search_with(&search.query, from, backwards, options)
-            } {
-                Ok(found) => {
-                    search.invalid_regex = false;
-                    search.current = found;
-                }
-                Err(_) => {
-                    search.invalid_regex = true;
-                    search.current = None;
-                }
-            }
+            search.current =
+                search.matcher.as_ref().and_then(|matcher| term.search_with_matcher(matcher, from, backwards));
             match search.current {
                 Some(found) => {
                     term.set_selection(Some(Selection {
@@ -3253,18 +3477,22 @@ impl Session {
             self.renderer.set_search_highlights(Vec::new(), None);
             return;
         };
-        if search.query.is_empty() || search.invalid_regex {
+        let Some(matcher) = search.matcher.as_ref() else {
             search.match_count = 0;
+            search.dirty = false;
+            search.cached_view = None;
             self.renderer.set_search_highlights(Vec::new(), None);
             return;
-        }
-        let options = search.options();
-        let highlights = {
+        };
+        let (highlights, view) = {
             let term = self.shared.term.lock();
-            term.search_visible(&search.query, options).unwrap_or_default()
+            let grid = term.grid();
+            (term.search_visible_matcher(matcher), (grid.viewport_line(0), term.rows(), term.cols()))
         };
         let current = search.current.map(|m| SelectionRange { start: m.start, end: m.end, block: false });
         let count = highlights.len();
+        search.cached_view = Some(view);
+        search.dirty = false;
         if count != search.match_count {
             search.match_count = count;
             self.update_overlays();
@@ -3436,6 +3664,8 @@ impl Session {
             term: Mutex::new(term),
             wake_pending: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            fast_wake: AtomicBool::new(false),
+            ui_waiting: AtomicBool::new(false),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
             sync: SyncHandoff::default(),
@@ -3455,6 +3685,7 @@ impl Session {
             app_pointer: self.app_pointer.take(),
         });
         self.hovered_link = None;
+        self.hover_cell = None;
         self.search = None;
         // Every row of the new terminal is drawn, not only the ones it changes.
         self.snapshot = Snapshot::default();
@@ -3475,6 +3706,7 @@ impl Session {
         self.input = shell.input;
         self.app_pointer = shell.app_pointer;
         self.hovered_link = None;
+        self.hover_cell = None;
         self.harness_read_bytes = self.shared.read_bytes.load(Ordering::Relaxed);
         self.harness_turn.set_harness(None);
         self.harness_notify_at = None;
@@ -3620,10 +3852,21 @@ impl Session {
     /// Underlines the link under the pointer while Ctrl is held.
     fn update_hover(&mut self) {
         let modes = self.shared.term.lock().modes();
+        self.update_hover_with_modes(modes);
+    }
+
+    fn update_hover_with_modes(&mut self, modes: Modes) {
         let link = if self.link_modifier() && !self.mouse_reporting(modes) {
             let (row, col) = self.renderer.cell_at(self.mouse.position.0, self.mouse.position.1);
             let candidate = {
                 let term = self.shared.term.lock();
+                let top_line = term.grid().viewport_line(0);
+                if self.hover_cell == Some((row, col, top_line)) {
+                    drop(term);
+                    self.update_pointer_icon(modes);
+                    return;
+                }
+                self.hover_cell = Some((row, col, top_line));
                 term.link_at(term.viewport_point(row, col))
             };
             if candidate == self.hovered_link {
@@ -3632,6 +3875,7 @@ impl Session {
                 candidate.filter(|link| link.file.as_ref().is_none_or(|file| self.resolve_file_link(file).is_some()))
             }
         } else {
+            self.hover_cell = None;
             None
         };
         if link != self.hovered_link {
@@ -4188,11 +4432,11 @@ impl Session {
             self.update_pointer_icon(modes);
             return;
         }
+        let modes = self.shared.term.lock().modes();
         if self.link_modifier() || self.hovered_link.is_some() {
-            self.update_hover();
+            self.update_hover_with_modes(modes);
         }
         let (row, col) = self.renderer.cell_at(x, y);
-        let modes = self.shared.term.lock().modes();
         if self.top_inset > 0.0 {
             // Arrow over the title bar, the usual pointer below it.
             self.update_pointer_icon(modes);
@@ -4969,52 +5213,58 @@ impl Session {
     /// Advances smooth scrolling and moves the grid under it, leaving the part of a
     /// line the viewport sits between to the renderer. Returns when the next frame
     /// is due while it runs.
-    fn step_smooth_scroll(&mut self, now: Instant) -> Option<Instant> {
-        let elapsed = self.smooth.stepped_at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
-        self.smooth.stepped_at = Some(now);
-        if !self.settings.smooth_scroll {
-            self.snapshot.want_overscan = false;
-            self.renderer.set_scroll_offset(0.0);
+    fn step_smooth_scroll_locked(
+        smooth: &mut SmoothScroll,
+        settings: &Settings,
+        snapshot: &mut Snapshot,
+        renderer: &mut Renderer,
+        frame_interval: Duration,
+        term: &mut Terminal,
+        now: Instant,
+    ) -> Option<Instant> {
+        let elapsed = smooth.stepped_at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+        smooth.stepped_at = Some(now);
+        if !settings.smooth_scroll {
+            snapshot.want_overscan = false;
+            renderer.set_scroll_offset(0.0);
             return None;
         }
-        let mut term = self.shared.term.lock();
         let offset = term.grid().display_offset();
         // The terminal scrolled on its own: output under a scrolled view, a search
         // jump, a prompt jump or the scrollbar. Follow it without easing.
-        if offset != self.smooth.applied {
-            let moved = offset as f32 - self.smooth.applied as f32;
-            self.smooth.position += moved;
-            self.smooth.target += moved;
-            self.smooth.applied = offset;
+        if offset != smooth.applied {
+            let moved = offset as f32 - smooth.applied as f32;
+            smooth.position += moved;
+            smooth.target += moved;
+            smooth.applied = offset;
             // Back at the prompt, which sits on whole lines: drop the part of a line
             // the view rested between, it would leave a sliver of history on top.
             if offset == 0 {
-                self.smooth.position = 0.0;
-                self.smooth.target = 0.0;
+                smooth.position = 0.0;
+                smooth.target = 0.0;
             }
         }
         let max = term.grid().scrollback_len() as f32;
-        self.smooth.target = self.smooth.target.clamp(0.0, max);
-        self.smooth.position = self.smooth.position.clamp(0.0, max);
+        smooth.target = smooth.target.clamp(0.0, max);
+        smooth.position = smooth.position.clamp(0.0, max);
 
-        let cell_height = self.renderer.cell_height().max(1.0);
-        let step = ease_step(elapsed, self.settings.scroll_settle.as_secs_f32());
-        self.smooth.position += (self.smooth.target - self.smooth.position) * step;
+        let cell_height = renderer.cell_height().max(1.0);
+        let step = ease_step(elapsed, settings.scroll_settle.as_secs_f32());
+        smooth.position += (smooth.target - smooth.position) * step;
         // Less than a tenth of a pixel left is not worth another frame.
-        if (self.smooth.target - self.smooth.position).abs() * cell_height < 0.1 {
-            self.smooth.position = self.smooth.target;
+        if (smooth.target - smooth.position).abs() * cell_height < 0.1 {
+            smooth.position = smooth.target;
         }
 
-        let whole = self.smooth.position.floor();
-        if whole as usize != self.smooth.applied {
-            term.scroll_display(whole as isize - self.smooth.applied as isize);
-            self.smooth.applied = term.grid().display_offset();
+        let whole = smooth.position.floor();
+        if whole as usize != smooth.applied {
+            term.scroll_display(whole as isize - smooth.applied as isize);
+            smooth.applied = term.grid().display_offset();
         }
-        drop(term);
-        let fraction = self.smooth.position - whole;
-        self.snapshot.want_overscan = fraction > 0.0;
-        self.renderer.set_scroll_offset(fraction * cell_height);
-        self.smooth.animating().then(|| now + self.frame_interval)
+        let fraction = smooth.position - whole;
+        snapshot.want_overscan = fraction > 0.0;
+        renderer.set_scroll_offset(fraction * cell_height);
+        smooth.animating().then(|| now + frame_interval)
     }
 }
 
@@ -5083,7 +5333,11 @@ fn spawn_reader(
                 std::mem::swap(&mut batch, &mut inbox.bytes);
             }
             pipe.drained.notify_one();
-            let should_coalesce = should_coalesce_pty(&batch);
+            // Interactive typing echoes (e.g. fish/zsh syntax highlighting or vim
+            // cursor updates) wake immediately without waiting through PTY_COALESCE.
+            let interactive_echo =
+                shared.fast_wake.swap(false, Ordering::AcqRel) && batch.len() <= 256 && !batch.contains(&b'\n');
+            let should_coalesce = !interactive_echo && should_coalesce_pty(&batch);
             let deadline = Instant::now() + PTY_COALESCE_CAP;
             loop {
                 let mut saw_sync_end = false;
@@ -5130,20 +5384,26 @@ fn spawn_reader(
                             if term.take_sync_ended() || (was_sync && !in_sync) {
                                 saw_sync_end = true;
                             }
-                            term.take_responses()
+                            let reply = term.take_responses();
+                            if shared.ui_waiting.load(Ordering::Acquire) {
+                                MutexGuard::unlock_fair(term);
+                            }
+                            reply
                         };
                         if let Some(reply) = reply {
                             let _ = responses.send(reply);
                         }
                         if pause_for_ui && !shared.sync.yield_at_boundary(SYNC_HANDOFF_CAP) {
                             yielded_before_parse = true;
+                        } else if shared.ui_waiting.load(Ordering::Acquire) {
+                            thread::yield_now();
                         }
                     }
                 }
                 batch.clear();
                 // Wake the UI immediately after a synchronized frame finishes instead of
                 // sleeping and potentially swallowing the start of the next `?2026h`.
-                if !should_coalesce || (saw_sync_end && !in_sync) {
+                if (!should_coalesce && !in_sync) || (saw_sync_end && !in_sync) {
                     break;
                 }
                 let now = Instant::now();

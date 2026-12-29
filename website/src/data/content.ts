@@ -59,7 +59,7 @@ export const SITE = {
   troubleshootingUrl: "https://github.com/skyline69/tron-terminal/wiki/Troubleshooting",
   title: "tron | GPU terminal emulator in Rust",
   description:
-    "tron is a GPU-accelerated Rust terminal emulator for Linux and macOS. Starts in 57 ms with wgpu shaders, harfrust shaping, Kitty graphics, and formal proofs.",
+    "tron is a GPU-accelerated Rust terminal emulator for Linux and macOS. Starts in 36 ms with wgpu shaders, harfrust shaping, Kitty graphics, and formal proofs.",
   ogImagePath: "/og-card.png",
   ogImageWidth: 1200,
   ogImageHeight: 630,
@@ -72,7 +72,7 @@ export const SITE = {
 export const HERO = {
   headline: "Run your shell on the GPU",
   subline:
-    "tron is a Rust terminal emulator for Linux and macOS. It opens in 57 ms and stays out of your way.",
+    "tron is a Rust terminal emulator for Linux and macOS. It opens in 36 ms and stays out of your way.",
   ctaLabel: "Install tron",
   ctaHref: "#install",
 } as const;
@@ -109,29 +109,29 @@ export const BENCHMARKS: readonly BenchmarkRow[] = [
   {
     workload: "Launch until a command runs",
     note: "Cold start to first shell command",
-    tronMs: 57,
-    alacrittyMs: 139,
+    tronMs: 36,
+    alacrittyMs: 119,
     ghosttyMs: 385,
   },
   {
     workload: "Unicode and CJK, 31 MiB",
     note: "Wide glyphs and UTF-8 parsing",
-    tronMs: 334,
-    alacrittyMs: 455,
+    tronMs: 340,
+    alacrittyMs: 403,
     ghosttyMs: 379,
   },
   {
     workload: "True color SGR, 44 MiB",
     note: "24-bit color escape sequences",
-    tronMs: 572,
-    alacrittyMs: 673,
+    tronMs: 562,
+    alacrittyMs: 589,
     ghosttyMs: 1157,
   },
   {
     workload: "Plain ASCII, 54 MiB",
     note: "Bulk throughput at 100x30",
-    tronMs: 692,
-    alacrittyMs: 858,
+    tronMs: 690,
+    alacrittyMs: 752,
     ghosttyMs: 730,
   },
 ];
@@ -164,8 +164,8 @@ export const CAPABILITIES: readonly CapabilityItem[] = [
   },
   {
     title: "Screen readers and formal verification",
-    body: "AccessKit exposes the live terminal buffer to Orca over AT-SPI on Linux and to VoiceOver on macOS. On the safety side, lock-free frame handoff, redraw scheduling, and tmux control mode are model checked in TLA+, while pure grid and paste kernels carry machine-checked Lean 4 proofs.",
-    detail: "Zero sorry in Lean 4, 11 Kani harnesses, Loom thread interleaving tests, Miri checks, and 3 libFuzzer targets.",
+    body: "AccessKit exposes the live terminal buffer to Orca over AT-SPI on Linux and to VoiceOver on macOS. On the safety side, lock-free frame handoff, redraw scheduling, and tmux control mode are model checked in TLA+, while pure grid, ring-buffer, and paste kernels carry machine-checked Lean 4 proofs.",
+    detail: "20 Lean 4 theorems (0 sorry), 15 Kani harnesses, Loom thread interleaving tests, Miri checks, and 3 libFuzzer targets.",
   },
 ];
 
@@ -393,16 +393,16 @@ export const VERIFICATION_LAYERS: readonly VerificationLayer[] = [
   {
     tool: "TLA+",
     target: "3 models",
-    scope: "Lock-ordering, tear-free snapshot handoff, redraw liveness, and tmux -CC invariants.",
+    scope: "Lock-ordering, fair-unlock snapshot handoff, per-session redraw liveness, and tmux -CC invariants.",
   },
   {
     tool: "Lean 4",
-    target: "0 sorry",
-    scope: "Pointwise scroll reconstruction, ring-buffer slot bounds, bracketed-paste sanitization, wheel accumulation.",
+    target: "20 theorems, 0 sorry",
+    scope: "Scroll and scrollback snapshots, forward/reverse GPU ring rotation, Row::occupied, paste sanitization, and blink holds.",
   },
   {
     tool: "Kani",
-    target: "11 harnesses",
+    target: "15 harnesses",
     scope: "Bounded model checking across tron-core, tron-render, and tron.",
   },
   {

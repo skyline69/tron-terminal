@@ -1044,9 +1044,11 @@ impl App {
         if self.choices == self.saved { Command::StartTerminal } else { Command::OpenLeave }
     }
 
-    /// Takes the font list once the background thread has it.
-    fn poll_fonts(&mut self) {
-        let Some(mut families) = self.fonts.as_ref().and_then(|receiver| receiver.try_recv().ok()) else { return };
+    /// Takes the font list once the background thread has it. Returns whether it arrived.
+    fn poll_fonts(&mut self) -> bool {
+        let Some(mut families) = self.fonts.as_ref().and_then(|receiver| receiver.try_recv().ok()) else {
+            return false;
+        };
         for choices in [&self.saved, &self.choices] {
             if let Some(toml::Value::String(family)) = choices.settings.get("font.family")
                 && !families.contains(family)
@@ -1056,6 +1058,46 @@ impl App {
         }
         self.settings = settings::list_with_images(&families, crate::max_fps(), &self.background_images);
         self.fonts = None;
+        true
+    }
+
+    /// Whether the startup screen is actively animating and needs 60 FPS frames.
+    fn is_animating(&self, now: Instant) -> bool {
+        if self.exit.is_some() || !self.effects.is_empty() {
+            return true;
+        }
+        if !self.animations {
+            return false;
+        }
+        if now.saturating_duration_since(self.started) < INTRO {
+            return true;
+        }
+        if self.switched.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(220)) {
+            return true;
+        }
+        false
+    }
+
+    /// How long `event::poll` may sleep before the next timer, animation frame, or keepalive.
+    fn next_poll_timeout(&self, now: Instant, shader_running: bool) -> Duration {
+        if self.is_animating(now) || self.tour_erase.is_some() || self.tour_clear || self.tour_link_dirty {
+            return FRAME;
+        }
+        // Keepalive is 1 s while the startup shader runs, so 500 ms never drops it.
+        let mut wait = if shader_running { Duration::from_millis(500) } else { Duration::from_secs(1) };
+        if self.fonts.is_some() {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        if let Some((due, _)) = &self.preview_due {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        if let Some(at) = self.tour_paint_at {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
+        if let Some((at, _)) = &self.toast {
+            wait = wait.min((*at + TOAST).saturating_duration_since(now));
+        }
+        wait.max(Duration::from_millis(1))
     }
 
     fn schedule_preview(&mut self) {
@@ -1922,7 +1964,7 @@ impl App {
         frame.render_widget(Paragraph::new(meta), meta_area);
 
         if let Some(theme) = self.catalog.themes.iter().find(|t| t.name == preview_theme_name) {
-            let colors = &theme.colors;
+            let colors = theme.colors();
             let rgb = |c: tron_config::Rgb| Color::Rgb(c.r, c.g, c.b);
             let [fg, bg] = [rgb(colors.foreground), rgb(colors.background)];
             let ansi = |i: usize| Style::new().fg(rgb(colors.normal[i]));
@@ -2137,21 +2179,39 @@ pub fn run<W: Write>(
     let mut pointer_hand = false;
     let mut pointer_used = false;
     let mut shader_running = true;
+    let mut needs_draw = true;
     let result = loop {
         let now = Instant::now();
         let elapsed = now - last;
         last = now;
+        if app.poll_fonts() {
+            needs_draw = true;
+        }
+        if let Some((at, _)) = &app.toast
+            && now.saturating_duration_since(*at) >= TOAST
+        {
+            app.toast = None;
+            needs_draw = true;
+        }
+        if app.is_animating(now) || app.tour_erase.is_some() || app.tour_clear || app.tour_link_dirty {
+            needs_draw = true;
+        }
         if let Some(area) = app.tour_erase.take() {
             tour::erase(&mut io::stdout(), area);
+            needs_draw = true;
         }
         if std::mem::take(&mut app.tour_clear) {
             tour::clear(&mut io::stdout());
             if let Err(error) = terminal.clear() {
                 break Err(error);
             }
+            needs_draw = true;
         }
-        if let Err(error) = terminal.draw(|frame| app.draw(frame, elapsed)) {
-            break Err(error);
+        if needs_draw {
+            if let Err(error) = terminal.draw(|frame| app.draw(frame, elapsed)) {
+                break Err(error);
+            }
+            needs_draw = false;
         }
         if let Some((page, area)) = app.tour_paint(now) {
             tour::paint(page, area, &mut io::stdout(), &mut app.tour_image_sent);
@@ -2167,8 +2227,10 @@ pub fn run<W: Write>(
             break Ok(());
         }
         let content = Areas::new(terminal.get_frame().area()).content;
-        match event::poll(FRAME) {
+        let poll_timeout = app.next_poll_timeout(Instant::now(), shader_running);
+        match event::poll(poll_timeout) {
             Ok(true) if app.exit.is_none() => {
+                needs_draw = true;
                 let command = match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
                     Event::Mouse(mouse) => match mouse.kind {

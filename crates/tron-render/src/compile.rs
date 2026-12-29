@@ -248,10 +248,15 @@ impl Worker {
         let mut errors = Vec::new();
         for shader in shaders {
             let reads = Reads::of(&shader.source);
-            let pass = self.pipeline(shader).and_then(|pipeline| {
-                let blur_source = if reads.blur && reads.blur_source { Some(self.blur_source(shader)?) } else { None };
-                Ok(Pass { pipeline, reads, blur_source })
-            });
+            let pass = if reads.blur && reads.blur_source {
+                self.pipeline_with_blur_source(shader).map(|(pipeline, blur_source)| Pass {
+                    pipeline,
+                    reads,
+                    blur_source: Some(blur_source),
+                })
+            } else {
+                self.pipeline(shader).map(|pipeline| Pass { pipeline, reads, blur_source: None })
+            };
             match pass {
                 Ok(pass) => passes.push(pass),
                 Err(error) => errors.push(format!(
@@ -278,12 +283,74 @@ impl Worker {
         })
     }
 
-    /// The pipeline that draws a shader's `blur_source` into the first blurred level.
-    fn blur_source(&mut self, shader: &PostShader) -> Result<wgpu::RenderPipeline, String> {
-        self.cached(format!("\0blur source\0{}", shader.source), |worker| {
-            let source = format!("{PRELUDE}{}{BLUR_SOURCE}", shader.source);
-            worker.build(&shader.name, &source, "tron_vs", "tron_blur_source_fs", &worker.layouts.pipeline)
-        })
+    /// Compiles both `tron_fs` and `tron_blur_source_fs` from a single WGSL shader
+    /// module so bloom shaders avoid parsing and validating `PRELUDE + source` twice.
+    fn pipeline_with_blur_source(
+        &mut self,
+        shader: &PostShader,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String> {
+        let blur_key = format!("\0blur source\0{}", shader.source);
+        if let (Some(main), Some(blur)) = (self.pipelines.get(&shader.source), self.pipelines.get(&blur_key)) {
+            return Ok((main.clone()?, blur.clone()?));
+        }
+        let source = format!("{PRELUDE}{}{BLUR_SOURCE}", shader.source);
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&shader.name),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let make = |fragment: &str| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&shader.name),
+                layout: Some(&self.layouts.pipeline),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("tron_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.layouts.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: self.layouts.cache.as_ref(),
+            })
+        };
+        let main = make("tron_fs");
+        let blur = make("tron_blur_source_fs");
+        let res = match pollster::block_on(scope.pop()) {
+            Some(error) => Err(error.to_string()),
+            None => Ok((main, blur)),
+        };
+        self.evict_if_full();
+        match &res {
+            Ok((main, blur)) => {
+                self.pipelines.insert(shader.source.clone(), Ok(main.clone()));
+                self.pipelines.insert(blur_key, Ok(blur.clone()));
+            }
+            Err(error) => {
+                self.pipelines.insert(shader.source.clone(), Err(error.clone()));
+                self.pipelines.insert(blur_key, Err(error.clone()));
+            }
+        }
+        res
+    }
+
+    fn evict_if_full(&mut self) {
+        if self.pipelines.len() >= MAX_CACHED {
+            // Keep shared internal pipelines when evicting user shaders.
+            self.pipelines.retain(|k, _| k == BLIT_KEY || k == DOWNSAMPLE_KEY);
+        }
     }
 
     fn cached(
@@ -294,9 +361,7 @@ impl Worker {
         if let Some(cached) = self.pipelines.get(&key) {
             return cached.clone();
         }
-        if self.pipelines.len() >= MAX_CACHED {
-            self.pipelines.clear();
-        }
+        self.evict_if_full();
         let result = build(self);
         self.pipelines.insert(key, result.clone());
         result

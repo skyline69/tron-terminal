@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tron_config::HarnessConfig;
 use winit::event_loop::EventLoopProxy;
 
@@ -27,8 +27,12 @@ const BELL_COOLDOWN: Duration = Duration::from_secs(5);
 /// Programs that run commands on another host or container.
 const REMOTE_COMMANDS: &[&str] = &["ssh", "mosh", "mosh-client", "et", "docker", "podman"];
 
-/// How often the watcher looks at what runs in the window.
-const POLL: Duration = Duration::from_millis(500);
+/// How often the watcher looks at what runs in the window while active.
+const POLL_ACTIVE: Duration = Duration::from_millis(500);
+/// Maximum idle polling interval when the PTY has had no recent I/O.
+const POLL_IDLE_MAX: Duration = Duration::from_secs(4);
+/// Polling interval while the window is hidden or minimized.
+const POLL_OCCLUDED: Duration = Duration::from_secs(10);
 
 /// How long ago a harness may have started to count as starting when the watcher
 /// finds it. Older ones were already running: brought back to the foreground,
@@ -300,20 +304,59 @@ impl TurnState {
 /// and whether the active tmux pane is in copy-mode.
 #[derive(Default)]
 pub struct Watch {
-    names: Mutex<Vec<String>>,
+    names: Mutex<Arc<Vec<String>>>,
     found: Mutex<Option<Harness>>,
     remote: AtomicBool,
     copy_mode: AtomicBool,
+    /// Set whenever `found` or `remote` changes so idle windows skip locking `found`.
+    changed: AtomicBool,
+    /// Set while the window is occluded so background polling backs off.
+    occluded: AtomicBool,
+    /// True while the watcher is sleeping on an idle/occluded backoff interval.
+    idle: AtomicBool,
+    /// Set when the session shuts down so the watcher exits promptly.
+    stopped: AtomicBool,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
 }
 
 impl Watch {
     pub fn set_names(&self, names: Vec<String>) {
-        *self.names.lock() = names;
+        *self.names.lock() = Arc::new(names);
+        self.poke();
     }
 
     /// The harness running now.
     pub fn found(&self) -> Option<Harness> {
         self.found.lock().clone()
+    }
+
+    /// Returns `true` once after the detected harness or remote status changes.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Updates window occlusion so background polling can slow down while hidden.
+    pub fn set_occluded(&self, occluded: bool) {
+        let was = self.occluded.swap(occluded, Ordering::AcqRel);
+        if was && !occluded {
+            self.poke();
+        }
+    }
+
+    /// Wakes the watcher early if it backed off while idle.
+    pub fn poke(&self) {
+        if self.idle.swap(false, Ordering::AcqRel) {
+            let _guard = self.wake_lock.lock();
+            self.wake_cv.notify_one();
+        }
+    }
+
+    /// Stops the watcher thread cleanly when the session closes.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _guard = self.wake_lock.lock();
+        self.wake_cv.notify_one();
     }
 
     /// Whether the foreground command is a remote session such as `ssh`.
@@ -330,14 +373,47 @@ impl Watch {
 /// Watches the terminal of `shell`, whose device is `tty`, for harnesses on a
 /// thread, which wakes the event loop when the one running changes and ends once
 /// `watch` is dropped.
-pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy) {
+pub fn spawn(
+    tty: PathBuf,
+    shell: u32,
+    watch: &Arc<Watch>,
+    proxy: EventLoopProxy,
+    io_counter: impl Fn() -> u64 + Send + 'static,
+) {
     let watch: Weak<Watch> = Arc::downgrade(watch);
     let spawned = thread::Builder::new().name("harness-watch".into()).spawn(move || {
         #[cfg(target_os = "macos")]
         crate::macos::set_thread_qos(crate::macos::ThreadQos::Utility);
+        let mut delay = POLL_ACTIVE;
+        let mut last_io = io_counter();
+        let mut idle_polls: u32 = 0;
         loop {
-            thread::sleep(POLL);
+            {
+                let Some(watch) = watch.upgrade() else { break };
+                if watch.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let sleep_for = if watch.occluded.load(Ordering::Acquire) { POLL_OCCLUDED } else { delay };
+                if sleep_for > POLL_ACTIVE {
+                    watch.idle.store(true, Ordering::Release);
+                    let mut guard = watch.wake_lock.lock();
+                    if !watch.stopped.load(Ordering::Acquire) && watch.idle.load(Ordering::Acquire) {
+                        let _ = watch.wake_cv.wait_for(&mut guard, sleep_for);
+                    }
+                    watch.idle.store(false, Ordering::Release);
+                } else {
+                    drop(watch);
+                    thread::sleep(sleep_for);
+                }
+            }
             let Some(watch) = watch.upgrade() else { break };
+            if watch.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let io_now = io_counter();
+            let io_changed = io_now != last_io;
+            last_io = io_now;
+
             let names = watch.names.lock().clone();
             let (found, remote, copy_mode) = find(&tty, shell, &names);
             let remote_changed = watch.remote.swap(remote, Ordering::AcqRel) != remote;
@@ -354,7 +430,17 @@ pub fn spawn(tty: PathBuf, shell: u32, watch: &Arc<Watch>, proxy: EventLoopProxy
             }
             drop(current);
             if harness_changed || remote_changed {
+                watch.changed.store(true, Ordering::Release);
                 proxy.wake_up();
+            }
+            if io_changed || harness_changed || remote_changed {
+                idle_polls = 0;
+                delay = POLL_ACTIVE;
+            } else {
+                idle_polls = idle_polls.saturating_add(1);
+                if idle_polls >= 4 {
+                    delay = (delay * 2).min(POLL_IDLE_MAX);
+                }
             }
         }
     });

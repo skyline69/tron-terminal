@@ -89,6 +89,17 @@ impl SixelDecoder {
         self.last_was_newline
     }
 
+    pub fn put_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.command.is_none() && (0x3f..=0x7e).contains(&byte) {
+                self.last_was_newline = false;
+                self.paint(byte - 0x3f);
+            } else {
+                self.put(byte);
+            }
+        }
+    }
+
     pub fn put(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' if self.command.is_some() => {
@@ -163,15 +174,16 @@ impl SixelDecoder {
             if bits != 0 {
                 self.reserve(end_x, end_y);
                 let [r, g, b] = self.palette[self.color];
+                let pixel = [r, g, b, 255];
                 let width = self.buffer_size.0;
                 for band in 0..6 {
                     if bits & (1 << band) == 0 || self.y + band >= MAX_SIZE {
                         continue;
                     }
-                    let row = (self.y + band) * width;
-                    for x in self.x..end_x {
-                        let i = (row + x) * 4;
-                        self.buffer[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                    let row_start = ((self.y + band) * width + self.x) * 4;
+                    let row_end = ((self.y + band) * width + end_x) * 4;
+                    for chunk in self.buffer[row_start..row_end].as_chunks_mut::<4>().0 {
+                        *chunk = pixel;
                     }
                     self.painted.1 = self.painted.1.max(self.y + band + 1);
                 }
@@ -191,8 +203,13 @@ impl SixelDecoder {
         if width <= old_w && height <= old_h {
             return;
         }
-        let new_w = width.max(old_w).max(old_w.saturating_mul(2).min(MAX_SIZE)).max(64);
-        let new_h = height.max(old_h).max(old_h.saturating_mul(2).min(MAX_SIZE)).max(64);
+        let new_w = if width > old_w { width.max(old_w.saturating_mul(2).min(MAX_SIZE)).max(64) } else { old_w };
+        let new_h = if height > old_h { height.max(old_h.saturating_mul(2).min(MAX_SIZE)).max(64) } else { old_h };
+        if new_w == old_w {
+            self.buffer.resize(new_w * new_h * 4, 0);
+            self.buffer_size = (new_w, new_h);
+            return;
+        }
         let mut buffer = vec![0u8; new_w * new_h * 4];
         for y in 0..old_h {
             let src = y * old_w * 4;
@@ -214,15 +231,28 @@ impl SixelDecoder {
         }
         self.reserve(width, height);
         let stride = self.buffer_size.0;
-        let mut out = Vec::with_capacity(width * height * 4);
+        let bg = [background[0], background[1], background[2], 255];
+        if stride == width {
+            self.buffer.truncate(width * height * 4);
+            if !self.transparent {
+                for pixel in self.buffer.as_chunks_mut::<4>().0 {
+                    if pixel[3] == 0 {
+                        *pixel = bg;
+                    }
+                }
+            }
+            return Some((width as u32, height as u32, self.buffer));
+        }
+        let mut out = vec![0u8; width * height * 4];
         for y in 0..height {
-            for x in 0..width {
-                let i = (y * stride + x) * 4;
-                let pixel = &self.buffer[i..i + 4];
-                if pixel[3] == 0 && !self.transparent {
-                    out.extend_from_slice(&[background[0], background[1], background[2], 255]);
-                } else {
-                    out.extend_from_slice(pixel);
+            let src = &self.buffer[y * stride * 4..(y * stride + width) * 4];
+            let dst = &mut out[y * width * 4..(y + 1) * width * 4];
+            dst.copy_from_slice(src);
+            if !self.transparent {
+                for pixel in dst.as_chunks_mut::<4>().0 {
+                    if pixel[3] == 0 {
+                        *pixel = bg;
+                    }
                 }
             }
         }

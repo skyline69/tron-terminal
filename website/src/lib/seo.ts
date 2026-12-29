@@ -113,7 +113,7 @@ export function buildDiscordComponentEmbedJson(site: URL | undefined): string {
           components: [
             {
               type: 10,
-              content: `# **[${SITE.name}](${homeUrl})**\nGPU-accelerated terminal emulator in Rust for Linux and macOS. Opens in 57 ms with wgpu rendering, harfrust shaping, and 42 built-in WGSL shaders.`,
+              content: `# **[${SITE.name}](${homeUrl})**\nGPU-accelerated terminal emulator in Rust for Linux and macOS. Opens in 36 ms with wgpu rendering, harfrust shaping, and 42 built-in WGSL shaders.`,
             },
           ],
           accessory: {
@@ -142,7 +142,7 @@ export function buildDiscordComponentEmbedJson(site: URL | undefined): string {
         {
           type: 10,
           content:
-            "**Medians at 100x30 (9 runs)**\nLaunch **57 ms** · Unicode 31 MiB **334 ms** · True color 44 MiB **572 ms** · ASCII 54 MiB **692 ms**",
+            "**Medians at 100x30 (9 runs)**\nLaunch **36 ms** · Unicode 31 MiB **340 ms** · True color 44 MiB **562 ms** · ASCII 54 MiB **690 ms**",
         },
         {
           type: 1,
@@ -226,7 +226,7 @@ export function buildStructuredDataJson(site: URL | undefined): string {
         },
         featureList: [
           "wgpu GPU-accelerated rendering on Linux (Wayland/X11) and macOS (Metal)",
-          "57 ms cold startup and 500 MiB/s headless parser throughput",
+          "36 ms cold startup and 520 MiB/s headless parser throughput",
           "HarfBuzz-grade text shaping via harfrust with ligatures and bidi support",
           "42 built-in WGSL post-processing shaders and 460+ color themes",
           "Kitty graphics protocol, iTerm2 inline images, and Sixel",

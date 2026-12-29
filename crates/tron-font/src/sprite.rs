@@ -153,32 +153,36 @@ impl Canvas {
         let vertical = size(up).max(size(down));
         let horizontal = size(left).max(size(right));
         // Offsets of the strokes that make up one line, relative to the center.
-        let bands = |weight: u8| -> Vec<(i32, i32)> {
+        let bands = |weight: u8| -> ([(i32, i32); 2], usize) {
             let s = size(weight);
             let start = -(s / 2);
             if weight == 3 {
-                vec![(start, start + light), (start + 2 * light, start + s)]
+                ([(start, start + light), (start + 2 * light, start + s)], 2)
             } else {
-                vec![(start, start + s)]
+                ([(start, start + s), (0, 0)], 1)
             }
         };
         if up > 0 {
-            for (a, b) in bands(up) {
+            let (bs, n) = bands(up);
+            for &(a, b) in &bs[..n] {
                 self.rect(cx + a, 0, cx + b, cy - horizontal / 2 + horizontal, 255);
             }
         }
         if down > 0 {
-            for (a, b) in bands(down) {
+            let (bs, n) = bands(down);
+            for &(a, b) in &bs[..n] {
                 self.rect(cx + a, cy - horizontal / 2, cx + b, h, 255);
             }
         }
         if left > 0 {
-            for (a, b) in bands(left) {
+            let (bs, n) = bands(left);
+            for &(a, b) in &bs[..n] {
                 self.rect(0, cy + a, cx - vertical / 2 + vertical, cy + b, 255);
             }
         }
         if right > 0 {
-            for (a, b) in bands(right) {
+            let (bs, n) = bands(right);
+            for &(a, b) in &bs[..n] {
                 self.rect(cx - vertical / 2, cy + a, w, cy + b, 255);
             }
         }
@@ -215,9 +219,18 @@ impl Canvas {
         };
         let radius = (w.min(h) / 2.0).max(t);
         let (ox, oy) = (lx + sx * radius, ly + sy * radius);
+        let r_inner = (radius - t / 2.0).max(0.0);
+        let r_outer = radius + t / 2.0;
+        let r_inner_sq = r_inner * r_inner;
+        let r_outer_sq = r_outer * r_outer;
         self.sample(|x, y| {
-            let on_arc_side = (x - ox) * sx <= 0.0 && (y - oy) * sy <= 0.0;
-            on_arc_side && ((x - ox).hypot(y - oy) - radius).abs() <= t / 2.0
+            let dx = x - ox;
+            let dy = y - oy;
+            if dx * sx > 0.0 || dy * sy > 0.0 {
+                return false;
+            }
+            let d2 = dx * dx + dy * dy;
+            d2 >= r_inner_sq && d2 <= r_outer_sq
         });
         let half = light / 2;
         let (lxi, lyi) = (self.width as i32 / 2 - half, self.height as i32 / 2 - half);
@@ -339,21 +352,24 @@ impl Canvas {
         let (w, h) = (self.width as f32, self.height as f32);
         let half = light as f32 / 2.0;
         let mid = h / 2.0;
-        // Distance from a point to the segment a-b.
-        let segment = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| {
+        let half_sq = half * half;
+        // Squared distance from a point to the segment a-b.
+        let segment_sq = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| {
             let (dx, dy) = (bx - ax, by - ay);
             let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-            (px - (ax + t * dx)).hypot(py - (ay + t * dy))
+            let ex = px - (ax + t * dx);
+            let ey = py - (ay + t * dy);
+            ex * ex + ey * ey
         };
         match cp {
             0xE0B0 => self.sample(|x, y| x <= w * (1.0 - (2.0 * y / h - 1.0).abs())),
             0xE0B2 => self.sample(|x, y| x >= w * (2.0 * y / h - 1.0).abs()),
-            0xE0B1 => {
-                self.sample(|x, y| segment(x, y, 0.0, 0.0, w, mid) <= half || segment(x, y, w, mid, 0.0, h) <= half)
-            }
-            0xE0B3 => {
-                self.sample(|x, y| segment(x, y, w, 0.0, 0.0, mid) <= half || segment(x, y, 0.0, mid, w, h) <= half)
-            }
+            0xE0B1 => self.sample(|x, y| {
+                segment_sq(x, y, 0.0, 0.0, w, mid) <= half_sq || segment_sq(x, y, w, mid, 0.0, h) <= half_sq
+            }),
+            0xE0B3 => self.sample(|x, y| {
+                segment_sq(x, y, w, 0.0, 0.0, mid) <= half_sq || segment_sq(x, y, 0.0, mid, w, h) <= half_sq
+            }),
             0xE0B4 => self.sample(|x, y| (x / w).powi(2) + ((y - mid) / mid).powi(2) <= 1.0),
             _ => self.sample(|x, y| ((w - x) / w).powi(2) + ((y - mid) / mid).powi(2) <= 1.0),
         }

@@ -49,10 +49,21 @@ impl PaletteState {
         self.entries().get(self.selected).copied()
     }
 
+    /// Number of commands matching the query without allocating or sorting.
+    pub fn entry_count(&self) -> usize {
+        if self.query.bytes().all(|b| b.is_ascii_whitespace()) {
+            return Item::ALL.into_iter().filter(|&item| item != Item::CommandPalette).count();
+        }
+        Item::ALL
+            .into_iter()
+            .filter(|&item| item != Item::CommandPalette && score(item.title(), &self.query).is_some())
+            .count()
+    }
+
     /// Moves the highlight by `delta` entries, wrapping around the ends, and scrolls
     /// the list of a window `rows` tall to keep it in view.
     pub fn move_selection(&mut self, delta: isize, rows: usize) {
-        let count = self.entries().len();
+        let count = self.entry_count();
         if count == 0 {
             return;
         }
@@ -67,7 +78,7 @@ impl PaletteState {
 
     /// Scrolls the list of a window `rows` tall by `delta` entries, keeping the highlight.
     pub fn scroll(&mut self, delta: isize, rows: usize) {
-        let count = self.entries().len();
+        let count = self.entry_count();
         let last = count.saturating_sub(shown_rows(count, rows));
         self.first = self.first.saturating_add_signed(delta).min(last);
     }
@@ -112,8 +123,7 @@ struct PaletteLayout {
     count: usize,
 }
 
-fn palette_layout(state: &PaletteState, cols: usize, rows: usize) -> Option<PaletteLayout> {
-    let count = state.entries().len();
+fn palette_layout_for(state: &PaletteState, count: usize, cols: usize, rows: usize) -> Option<PaletteLayout> {
     let width = PALETTE_WIDTH.min(cols.saturating_sub(2));
     let shown = shown_rows(count, rows);
     // Borders, the query and the rule under it.
@@ -121,6 +131,10 @@ fn palette_layout(state: &PaletteState, cols: usize, rows: usize) -> Option<Pale
     let (top, left) = place(cols, rows, width, height).filter(|_| width >= 24)?;
     let first = state.first.min(count.saturating_sub(shown));
     Some(PaletteLayout { top, left, width, height, shown, first, count })
+}
+
+fn palette_layout(state: &PaletteState, cols: usize, rows: usize) -> Option<PaletteLayout> {
+    palette_layout_for(state, state.entry_count(), cols, rows)
 }
 
 /// What the viewport cell at `row` and `col` is on the command palette.
@@ -144,6 +158,55 @@ pub fn palette_hit(state: &PaletteState, cols: usize, rows: usize, row: usize, c
 /// initials start with it ("cco" for Copy Command Output), and last titles that
 /// have its letters in order, the closer together the better.
 fn score(title: &str, query: &str) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    // Fast zero-allocation ASCII path (covers all command titles and typical queries).
+    if title.is_ascii() && query.is_ascii() && title.len() <= 96 && query.len() <= 64 {
+        let mut qbuf = [0u8; 64];
+        let mut qlen = 0usize;
+        for b in query.bytes() {
+            if !b.is_ascii_whitespace() {
+                qbuf[qlen] = b.to_ascii_lowercase();
+                qlen += 1;
+            }
+        }
+        if qlen == 0 {
+            return Some(0);
+        }
+        let q = &qbuf[..qlen];
+        let mut tbuf = [0u8; 96];
+        for (dst, b) in tbuf.iter_mut().zip(title.bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let t = &tbuf[..title.len()];
+        if q.len() <= t.len()
+            && let Some(at) = t.windows(q.len()).position(|w| w == q)
+        {
+            return Some(at);
+        }
+        let mut ibuf = [0u8; 32];
+        let mut ilen = 0usize;
+        let mut prev_ws = true;
+        for &b in t {
+            let ws = b.is_ascii_whitespace();
+            if prev_ws && !ws && ilen < ibuf.len() {
+                ibuf[ilen] = b;
+                ilen += 1;
+            }
+            prev_ws = ws;
+        }
+        if ibuf[..ilen].starts_with(q) {
+            return Some(500);
+        }
+        let (mut first, mut next) = (None, 0usize);
+        for &wanted in q {
+            let found = next + t[next..].iter().position(|&c| c == wanted)?;
+            first.get_or_insert(found);
+            next = found + 1;
+        }
+        return Some(1000 + first.unwrap_or(0) + next);
+    }
     let query: String = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
     if query.is_empty() {
         return Some(0);
@@ -280,7 +343,7 @@ pub fn palette_overlays(
 ) -> Vec<Overlay> {
     let colors = Colors::new(palette);
     let entries = state.entries();
-    let Some(layout) = palette_layout(state, cols, rows) else { return Vec::new() };
+    let Some(layout) = palette_layout_for(state, entries.len(), cols, rows) else { return Vec::new() };
     let PaletteLayout { top, left, width, height, shown, first, count } = layout;
     let mut buffer = Buffer::empty(Rect::new(0, 0, width as u16, height as u16));
     let hints = Line::styled(" ↑↓ select  ⏎ run  esc close ", Style::new().fg(color(colors.dim)));
@@ -381,8 +444,10 @@ fn notice_message(version: &str) -> String {
 
 fn notice_layout(version: &str, cols: usize, rows: usize) -> Option<NoticeLayout> {
     let buttons: usize = NoticeButton::ALL.iter().map(|button| button.width() + 1).sum::<usize>() - 1;
-    // Borders and a space inside each.
-    let width = Span::raw(notice_message(version)).width().max(buttons) + 4;
+    // Borders and a space inside each; matches `notice_message(version)` without allocating.
+    let message_width =
+        "tron ".len() + Span::raw(version).width() + " is out. You have .".len() + Span::raw(update::CURRENT).width();
+    let width = message_width.max(buttons) + 4;
     if cols < width || rows < NOTICE_HEIGHT {
         return None;
     }

@@ -58,6 +58,13 @@ pub trait Perform {
     /// One byte of DCS payload.
     fn put(&mut self, _byte: u8) {}
 
+    /// A contiguous slice of DCS payload bytes (excluding `0x18`, `0x1a`, `0x1b`, `0x7f`).
+    fn put_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.put(b);
+        }
+    }
+
     /// End of a DCS string.
     fn unhook(&mut self) {}
 
@@ -106,6 +113,12 @@ impl Params {
         true
     }
 
+    /// Returns the raw parameter slice when there are no colon sub-parameters.
+    #[inline]
+    pub fn plain_values(&self) -> Option<&[u16]> {
+        (self.sub == 0).then_some(&self.values[..self.len])
+    }
+
     /// Iterates over parameter groups. Each group is a parameter followed by
     /// its colon separated sub-parameters.
     pub fn groups(&self) -> Groups<'_> {
@@ -114,7 +127,14 @@ impl Params {
 
     /// Returns the first value of group `index`, or `default` when the group is
     /// missing or zero. Zero means "default" for almost every CSI command.
+    #[inline]
     pub fn get_or(&self, index: usize, default: u16) -> u16 {
+        if self.sub == 0 {
+            return match self.values[..self.len].get(index).copied() {
+                Some(v) if v != 0 => v,
+                _ => default,
+            };
+        }
         match self.groups().nth(index) {
             Some(g) if g[0] != 0 => g[0],
             _ => default,
@@ -122,7 +142,11 @@ impl Params {
     }
 
     /// Returns the raw first value of group `index`, zero included.
+    #[inline]
     pub fn raw(&self, index: usize) -> Option<u16> {
+        if self.sub == 0 {
+            return self.values[..self.len].get(index).copied();
+        }
         self.groups().nth(index).map(|g| g[0])
     }
 }
@@ -224,13 +248,25 @@ impl Parser {
         while i < bytes.len() {
             if self.state == State::Ground && self.utf8_need == 0 {
                 let rest = &bytes[i..];
-                let run = printable_ascii_len(rest);
-                if run > 0 {
+                let first = rest[0];
+                if (0x20..=0x7e).contains(&first) {
+                    let run = printable_ascii_len(rest);
                     performer.print_ascii(&rest[..run]);
                     i += run;
                     continue;
                 }
-                if rest[0] >= 0x80 {
+                if first == 0x1b {
+                    if rest.get(1) == Some(&b'[')
+                        && let Some(used) = self.fast_csi(performer, &rest[2..])
+                    {
+                        i += 2 + used;
+                        continue;
+                    }
+                } else if first < 0x20 {
+                    performer.execute(first);
+                    i += 1;
+                    continue;
+                } else if first >= 0x80 {
                     // Printable UTF-8, up to the next control character.
                     let run = control_position(rest);
                     let valid = match std::str::from_utf8(&rest[..run]) {
@@ -254,15 +290,16 @@ impl Parser {
                     }
                     // Invalid or truncated sequence: fall through to the state machine.
                 }
-                if rest[0] == 0x1b
-                    && rest.get(1) == Some(&b'[')
-                    && let Some(used) = self.fast_csi(performer, &rest[2..])
-                {
-                    i += 2 + used;
+            } else if self.state == State::DcsPassthrough {
+                let rest = &bytes[i..];
+                let stop = memchr::memchr3(0x18, 0x1a, 0x1b, rest).unwrap_or(rest.len());
+                let end = memchr::memchr(0x7f, &rest[..stop]).unwrap_or(stop);
+                if end > 0 {
+                    performer.put_slice(&rest[..end]);
+                    i += end;
                     continue;
                 }
-            }
-            if matches!(self.state, State::OscString | State::ApcString) {
+            } else if matches!(self.state, State::OscString | State::ApcString) {
                 // Collect string payloads (images can be megabytes) up to their terminator in one step.
                 let rest = &bytes[i..];
                 let end = if self.state == State::OscString {
@@ -459,8 +496,7 @@ impl Parser {
                     if !self.apc_overflow {
                         p.apc_dispatch(&self.apc);
                     }
-                    self.apc.clear();
-                    self.apc_overflow = false;
+                    self.clear_apc();
                     self.state = State::Ground;
                 }
                 _ => {
@@ -617,18 +653,28 @@ impl Parser {
         self.state = State::DcsPassthrough;
     }
 
+    fn clear_apc(&mut self) {
+        self.apc_overflow = false;
+        if self.apc.capacity() > MAX_OSC_LEN {
+            self.apc = Vec::new();
+        } else {
+            self.apc.clear();
+        }
+    }
+
     /// Aborts a string state on CAN or SUB without dispatching incomplete payloads.
     fn abort_string<P: Perform>(&mut self, p: &mut P) {
         match self.state {
             State::OscString => {
-                self.osc.clear();
                 self.osc_overflow = false;
+                if self.osc.capacity() > MAX_OSC_LEN {
+                    self.osc = Vec::new();
+                } else {
+                    self.osc.clear();
+                }
             }
             State::DcsPassthrough => p.unhook_abort(),
-            State::ApcString => {
-                self.apc.clear();
-                self.apc_overflow = false;
-            }
+            State::ApcString => self.clear_apc(),
             _ => {}
         }
     }
@@ -642,8 +688,7 @@ impl Parser {
                 if !self.apc_overflow {
                     p.apc_dispatch(&self.apc);
                 }
-                self.apc.clear();
-                self.apc_overflow = false;
+                self.clear_apc();
             }
             _ => {}
         }
@@ -656,7 +701,7 @@ impl Parser {
             let mut count = 0;
             let mut rest: &[u8] = &self.osc;
             loop {
-                let (part, next) = match memchr::memchr(b';', rest) {
+                let (part, next) = match find_byte(b';', rest) {
                     Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
                     None => (rest, None),
                 };
@@ -688,6 +733,18 @@ impl Parser {
         } else {
             self.osc.clear();
         }
+    }
+}
+
+#[inline]
+fn find_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
+    #[cfg(kani)]
+    {
+        haystack.iter().position(|&b| b == needle)
+    }
+    #[cfg(not(kani))]
+    {
+        memchr::memchr(needle, haystack)
     }
 }
 

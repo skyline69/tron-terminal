@@ -49,7 +49,7 @@ impl Atlas {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -87,6 +87,55 @@ impl Atlas {
     /// Replaces the texture with an empty one of `size`.
     pub fn reset(&mut self, device: &wgpu::Device, size: u32) {
         *self = Self::new(device, self.label, self.format, size);
+    }
+
+    /// Grows the atlas texture to `new_size` via a GPU copy, preserving all
+    /// packed glyph coordinates and shelves with zero re-rasterization.
+    pub fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_size: u32) {
+        debug_assert!(new_size > self.size);
+        self.flush(queue);
+        let old_size = self.size;
+        let used_rows = self.next_y.min(old_size);
+        let new_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(self.label),
+            size: wgpu::Extent3d { width: new_size, height: new_size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        if used_rows > 0 {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("atlas grow") });
+            encoder.copy_texture_to_texture(
+                self.texture.as_image_copy(),
+                new_texture.as_image_copy(),
+                wgpu::Extent3d { width: old_size, height: used_rows, depth_or_array_layers: 1 },
+            );
+            queue.submit([encoder.finish()]);
+        }
+        let new_view = new_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.texture = new_texture;
+        self.view = new_view;
+        self.size = new_size;
+        if self.uses_shadow() {
+            if !self.pixels.is_empty() {
+                let bpp = self.bytes_per_pixel as usize;
+                let old_stride = old_size as usize * bpp;
+                let new_stride = new_size as usize * bpp;
+                let rows = (self.pixels.len() / old_stride).min(used_rows as usize);
+                let mut resized = vec![0u8; rows * new_stride];
+                for y in 0..rows {
+                    resized[y * new_stride..y * new_stride + old_stride]
+                        .copy_from_slice(&self.pixels[y * old_stride..(y + 1) * old_stride]);
+                }
+                self.pixels = resized;
+            }
+        } else {
+            self.pixels = Vec::new();
+        }
     }
 
     /// Finds space for a `width` x `height` bitmap.

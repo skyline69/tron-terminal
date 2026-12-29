@@ -26,4 +26,4 @@ pub use term::{
     CommandMark, CursorShape, CursorState, Hyperlink, LinkMatch, Modes, NotifyWhen, ProgramState, ProgramStatus,
     Progress, Stats, TermEvent, Terminal,
 };
-pub use text::{FileLink, SearchCase, SearchMatch, SearchOptions};
+pub use text::{FileLink, SearchCase, SearchMatch, SearchMatcher, SearchOptions};

@@ -420,80 +420,90 @@ impl TmuxControl {
         self.panes.retain(|id, _| self.windows.values().any(|w| w.layout.iter().any(|r| r.pane_id == *id)));
     }
 
-    /// Composites the active tmux window's panes (and split borders) into `target`.
+    /// Composites the active tmux window's panes (and split borders) into `target`,
+    /// touching only rows whose visible cells actually changed.
     pub fn composite_into(&self, target: &mut Terminal) {
         let (rows, cols) = (target.rows(), target.cols());
         let Some(win_id) = self.active_window else { return };
         let Some(win) = self.windows.get(&win_id) else { return };
+
+        let border = Cell { ch: '│', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
+        let hborder = Cell { ch: '─', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
+        let multi = win.layout.len() > 1;
+        let mut row_buf = vec![Cell::BLANK; cols];
+
         let grid = target.grid_mut();
         for r in 0..rows {
-            grid.erase_row(r, Cell::BLANK);
-        }
-        // Draw thin split dividers between panes where layout leaves 1-cell gaps.
-        if win.layout.len() > 1 {
-            let border =
-                Cell { ch: '│', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
-            let hborder =
-                Cell { ch: '─', fg: Color::indexed(8), bg: Color::DEFAULT, flags: Flags::empty(), extended: 0 };
-            for rect in &win.layout {
-                let right_div = rect.x.saturating_add(rect.width);
-                if right_div < cols {
-                    for r in rect.y..rect.y.saturating_add(rect.height).min(rows) {
-                        let row = grid.row_mut(r);
-                        row.cells[right_div] = border;
-                        row.touch(right_div, right_div + 1);
+            row_buf.fill(Cell::BLANK);
+            if multi {
+                for rect in &win.layout {
+                    let right_div = rect.x.saturating_add(rect.width);
+                    if right_div < cols && r >= rect.y && r < rect.y.saturating_add(rect.height) {
+                        row_buf[right_div] = border;
                     }
-                }
-                let bot_div = rect.y.saturating_add(rect.height);
-                if bot_div < rows {
-                    let row = grid.row_mut(bot_div);
-                    let end = rect.x.saturating_add(rect.width).min(cols);
-                    if rect.x < end {
-                        row.cells[rect.x..end].fill(hborder);
-                        row.touch(rect.x, end);
+                    let bot_div = rect.y.saturating_add(rect.height);
+                    if bot_div == r {
+                        let end = rect.x.saturating_add(rect.width).min(cols);
+                        if rect.x < end {
+                            row_buf[rect.x..end].fill(hborder);
+                        }
                     }
                 }
             }
-        }
-        // Copy each pane's visible cells into its rectangle.
-        let mut cursor_pos: Option<(usize, usize, bool, CursorShape)> = None;
-        let active_pane = win.active_pane.or_else(|| win.layout.first().map(|r| r.pane_id));
-        for rect in &win.layout {
-            let Some(pane) = self.panes.get(&rect.pane_id) else { continue };
-            let src_grid = pane.term.grid();
-            let copy_rows = rect.height.min(src_grid.rows()).min(rows.saturating_sub(rect.y));
-            let copy_cols = rect.width.min(src_grid.cols()).min(cols.saturating_sub(rect.x));
-            for ry in 0..copy_rows {
+            for rect in &win.layout {
+                if r < rect.y || r >= rect.y.saturating_add(rect.height) {
+                    continue;
+                }
+                let Some(pane) = self.panes.get(&rect.pane_id) else { continue };
+                let src_grid = pane.term.grid();
+                let ry = r - rect.y;
+                if ry >= src_grid.rows() {
+                    continue;
+                }
+                let copy_cols = rect.width.min(src_grid.cols()).min(cols.saturating_sub(rect.x));
                 let src_row = src_grid.visible_row(ry);
-                let dst_row = grid.row_mut(rect.y + ry);
                 for rx in 0..copy_cols {
                     let mut cell = src_row.cells[rx];
                     // Strip pane-local extended table indices to avoid cross-table mismatches.
                     cell.extended = 0;
-                    dst_row.cells[rect.x + rx] = cell;
+                    row_buf[rect.x + rx] = cell;
                 }
-                dst_row.touch(rect.x, rect.x + copy_cols);
             }
-            if Some(rect.pane_id) == active_pane {
-                let c = pane.term.cursor();
-                cursor_pos = Some((
-                    (rect.y + c.row).min(rows.saturating_sub(1)),
-                    (rect.x + c.col).min(cols.saturating_sub(1)),
-                    c.visible,
-                    c.shape,
-                ));
+            let existing = &grid.visible_row(r).cells[..cols];
+            if existing != row_buf.as_slice() {
+                let occ = row_buf.iter().rposition(|&c| c != Cell::BLANK).map_or(0, |i| i + 1);
+                let dst_row = grid.row_mut(r);
+                dst_row.reset(cols, Cell::BLANK);
+                if occ > 0 {
+                    dst_row.cells[..occ].copy_from_slice(&row_buf[..occ]);
+                    dst_row.touch(0, occ);
+                }
             }
         }
-        grid.damage_all();
+
+        let active_pane = win.active_pane.or_else(|| win.layout.first().map(|r| r.pane_id));
+        let cursor_pos = win.layout.iter().find(|rect| Some(rect.pane_id) == active_pane).and_then(|rect| {
+            let pane = self.panes.get(&rect.pane_id)?;
+            let c = pane.term.cursor();
+            Some((
+                (rect.y + c.row).min(rows.saturating_sub(1)),
+                (rect.x + c.col).min(cols.saturating_sub(1)),
+                c.visible,
+                c.shape,
+            ))
+        });
         if let Some((crow, ccol, visible, shape)) = cursor_pos {
-            let vis = if visible { "h" } else { "l" };
-            let style = match shape {
-                CursorShape::Block => 2,
-                CursorShape::Underline => 4,
-                CursorShape::Beam => 6,
-            };
-            let seq = format!("\x1b[{};{}H\x1b[?25{vis}\x1b[{style} q", crow + 1, ccol + 1);
-            Parser::new().advance(target, seq.as_bytes());
+            let cur = target.cursor();
+            if cur.row != crow || cur.col != ccol || cur.visible != visible || cur.shape != shape {
+                let vis = if visible { "h" } else { "l" };
+                let style = match shape {
+                    CursorShape::Block => 2,
+                    CursorShape::Underline => 4,
+                    CursorShape::Beam => 6,
+                };
+                let seq = format!("\x1b[{};{}H\x1b[?25{vis}\x1b[{style} q", crow + 1, ccol + 1);
+                Parser::new().advance(target, seq.as_bytes());
+            }
         }
     }
 }

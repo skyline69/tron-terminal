@@ -25,10 +25,11 @@ VARIABLES
     syncActive,      \* BOOLEAN: Modes::SYNC_OUTPUT currently set
     syncTimedOut,    \* BOOLEAN: SYNC_TIMEOUT expired
     wantBoundary,    \* BOOLEAN: AtomicBool shared.sync.want_boundary
+    uiWaitingTerm,   \* BOOLEAN: AtomicBool shared.ui_waiting (fair unlock handoff)
     uiWaiting,       \* BOOLEAN: state.ui_waiting
     paused,          \* BOOLEAN: state.paused (parser yielded at ?2026l)
     parserPc,        \* "Idle" | "GotTerm" | "CheckYield" | "Yielding"
-    uiPc,            \* "Idle" | "CheckTerm" | "BeginWait" | "RetryTerm"
+    uiPc,            \* "Idle" | "WantTerm" | "CheckTerm" | "BeginWait" | "RetryTerm"
                      \* | "WaitBoundary" | "AfterWaitTerm" | "Snapshotting" | "FinishWait"
     waitedSync,      \* BOOLEAN: UI entered SyncHandoff path on this redraw
     tornSnapshots,   \* Nat: count of snapshots taken mid-sync (must stay 0)
@@ -36,7 +37,7 @@ VARIABLES
     framesLeft       \* Nat: remaining ?2026h..?2026l frames to stream
 
 vars == <<termLock, handoffLock, syncActive, syncTimedOut, wantBoundary,
-          uiWaiting, paused, parserPc, uiPc, waitedSync,
+          uiWaitingTerm, uiWaiting, paused, parserPc, uiPc, waitedSync,
           tornSnapshots, cleanSnapshots, framesLeft>>
 
 SyncBlocked == syncActive /\ ~syncTimedOut
@@ -47,10 +48,11 @@ TypeOK ==
     /\ syncActive \in BOOLEAN
     /\ syncTimedOut \in BOOLEAN
     /\ wantBoundary \in BOOLEAN
+    /\ uiWaitingTerm \in BOOLEAN
     /\ uiWaiting \in BOOLEAN
     /\ paused \in BOOLEAN
     /\ parserPc \in {"Idle", "GotTerm", "CheckYield", "Yielding"}
-    /\ uiPc \in {"Idle", "CheckTerm", "BeginWait", "RetryTerm",
+    /\ uiPc \in {"Idle", "WantTerm", "CheckTerm", "BeginWait", "RetryTerm",
                  "WaitBoundary", "AfterWaitTerm", "Snapshotting", "FinishWait"}
     /\ waitedSync \in BOOLEAN
     /\ tornSnapshots \in Nat
@@ -64,7 +66,7 @@ NoNestedLocks ==
 NoTornSnapshot == tornSnapshots = 0
 
 CleanWhenUiIdle ==
-    (uiPc = "Idle") => (~wantBoundary /\ ~uiWaiting)
+    (uiPc = "Idle") => (~wantBoundary /\ ~uiWaiting /\ ~uiWaitingTerm)
 
 Init ==
     /\ termLock = "none"
@@ -72,6 +74,7 @@ Init ==
     /\ syncActive = FALSE
     /\ syncTimedOut = FALSE
     /\ wantBoundary = FALSE
+    /\ uiWaitingTerm = FALSE
     /\ uiWaiting = FALSE
     /\ paused = FALSE
     /\ parserPc = "Idle"
@@ -83,14 +86,16 @@ Init ==
 
 (* ---- Parser thread transitions (spawn_reader) ---- *)
 
+(* When uiWaitingTerm is set, unlock_fair + yield_now prevents parser from barging ahead of UI *)
 ParserAcquireTerm ==
     /\ parserPc = "Idle"
     /\ termLock = "none"
+    /\ ~uiWaitingTerm
     /\ (syncActive \/ framesLeft > 0)
     /\ termLock' = "parser"
     /\ parserPc' = "GotTerm"
     /\ UNCHANGED <<handoffLock, syncActive, syncTimedOut, wantBoundary,
-                   uiWaiting, paused, uiPc, waitedSync,
+                   uiWaitingTerm, uiWaiting, paused, uiPc, waitedSync,
                    tornSnapshots, cleanSnapshots, framesLeft>>
 
 (* Parser checks wantBoundary while holding termLock:
@@ -117,7 +122,7 @@ ParserStepTerm ==
            /\ syncTimedOut' = FALSE
            /\ framesLeft' = framesLeft - 1
            /\ parserPc' = "Idle"
-    /\ UNCHANGED <<handoffLock, wantBoundary, uiWaiting, paused, uiPc,
+    /\ UNCHANGED <<handoffLock, wantBoundary, uiWaitingTerm, uiWaiting, paused, uiPc,
                    waitedSync, tornSnapshots, cleanSnapshots>>
 
 (* Parser enters yield_at_boundary: acquires handoffLock, checks uiWaiting *)
@@ -132,7 +137,7 @@ ParserEnterYield ==
            /\ paused' = paused
            /\ parserPc' = "Idle"
     /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, wantBoundary,
-                   uiWaiting, uiPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
+                   uiWaitingTerm, uiWaiting, uiPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
 
 (* Parser wakes from snapshot_done condvar or SYNC_HANDOFF_CAP timeout *)
 ParserResumeFromYield ==
@@ -142,18 +147,27 @@ ParserResumeFromYield ==
     /\ paused' = FALSE
     /\ parserPc' = "Idle"
     /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, wantBoundary,
-                   uiWaiting, uiPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
+                   uiWaitingTerm, uiWaiting, uiPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
 
 (* ---- UI main thread transitions (redraw) ---- *)
 
-UiStartRedraw ==
+(* UI signals ui_waiting = true before calling shared.term.lock() *)
+UiAnnounceRedraw ==
     /\ uiPc = "Idle"
+    /\ uiWaitingTerm' = TRUE
+    /\ waitedSync' = FALSE
+    /\ uiPc' = "WantTerm"
+    /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, wantBoundary,
+                   uiWaiting, paused, parserPc, tornSnapshots, cleanSnapshots, framesLeft>>
+
+UiStartRedraw ==
+    /\ uiPc = "WantTerm"
     /\ termLock = "none"
     /\ termLock' = "ui"
-    /\ waitedSync' = FALSE
+    /\ uiWaitingTerm' = FALSE
     /\ uiPc' = "CheckTerm"
     /\ UNCHANGED <<handoffLock, syncActive, syncTimedOut, wantBoundary,
-                   uiWaiting, paused, parserPc, tornSnapshots, cleanSnapshots, framesLeft>>
+                   uiWaiting, paused, parserPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
 
 UiCheckTerm ==
     /\ uiPc = "CheckTerm"
@@ -166,13 +180,14 @@ UiCheckTerm ==
            /\ waitedSync' = TRUE
            /\ uiPc' = "BeginWait"
     /\ UNCHANGED <<handoffLock, syncActive, syncTimedOut, wantBoundary,
-                   uiWaiting, paused, parserPc, tornSnapshots, cleanSnapshots, framesLeft>>
+                   uiWaitingTerm, uiWaiting, paused, parserPc, tornSnapshots, cleanSnapshots, framesLeft>>
 
 UiBeginWait ==
     /\ uiPc = "BeginWait"
     /\ handoffLock = "none"
     /\ uiWaiting' = TRUE
     /\ wantBoundary' = TRUE
+    /\ uiWaitingTerm' = TRUE
     /\ uiPc' = "RetryTerm"
     /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, paused,
                    parserPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
@@ -180,6 +195,7 @@ UiBeginWait ==
 UiRetryTerm ==
     /\ uiPc = "RetryTerm"
     /\ termLock = "none"
+    /\ uiWaitingTerm' = FALSE
     /\ IF ~SyncBlocked THEN
            /\ termLock' = "ui"
            /\ uiPc' = "Snapshotting"
@@ -194,6 +210,7 @@ UiWaitBoundary ==
     /\ uiPc = "WaitBoundary"
     /\ handoffLock = "none"
     /\ (paused \/ TRUE) \* wakes when parser sets paused=TRUE or SYNC_WAIT expires
+    /\ uiWaitingTerm' = TRUE
     /\ uiPc' = "AfterWaitTerm"
     /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, wantBoundary,
                    uiWaiting, paused, parserPc, waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
@@ -201,6 +218,7 @@ UiWaitBoundary ==
 UiAfterWaitTerm ==
     /\ uiPc = "AfterWaitTerm"
     /\ termLock = "none"
+    /\ uiWaitingTerm' = FALSE
     /\ IF ~SyncBlocked THEN
            /\ termLock' = "ui"
            /\ uiPc' = "Snapshotting"
@@ -220,7 +238,7 @@ UiTakeSnapshot ==
     /\ termLock' = "none"
     /\ uiPc' = IF waitedSync THEN "FinishWait" ELSE "Idle"
     /\ UNCHANGED <<handoffLock, syncActive, syncTimedOut, wantBoundary,
-                   uiWaiting, paused, parserPc, waitedSync, framesLeft>>
+                   uiWaitingTerm, uiWaiting, paused, parserPc, waitedSync, framesLeft>>
 
 UiFinishWait ==
     /\ uiPc = "FinishWait"
@@ -229,7 +247,7 @@ UiFinishWait ==
     /\ paused' = FALSE
     /\ wantBoundary' = FALSE
     /\ uiPc' = "Idle"
-    /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, parserPc,
+    /\ UNCHANGED <<termLock, handoffLock, syncActive, syncTimedOut, uiWaitingTerm, parserPc,
                    waitedSync, tornSnapshots, cleanSnapshots, framesLeft>>
 
 (* SYNC_TIMEOUT expiring on a genuinely stalled app *)
@@ -238,7 +256,7 @@ SyncTimeoutExpires ==
     /\ ~syncTimedOut
     /\ syncTimedOut' = TRUE
     /\ UNCHANGED <<termLock, handoffLock, syncActive, wantBoundary,
-                   uiWaiting, paused, parserPc, uiPc, waitedSync,
+                   uiWaitingTerm, uiWaiting, paused, parserPc, uiPc, waitedSync,
                    tornSnapshots, cleanSnapshots, framesLeft>>
 
 Next ==
@@ -246,6 +264,7 @@ Next ==
     \/ ParserStepTerm
     \/ ParserEnterYield
     \/ ParserResumeFromYield
+    \/ UiAnnounceRedraw
     \/ UiStartRedraw
     \/ UiCheckTerm
     \/ UiBeginWait
@@ -261,6 +280,7 @@ Fairness ==
     /\ WF_vars(ParserStepTerm)
     /\ WF_vars(ParserEnterYield)
     /\ WF_vars(ParserResumeFromYield)
+    /\ WF_vars(UiAnnounceRedraw)
     /\ SF_vars(UiStartRedraw)
     /\ WF_vars(UiCheckTerm)
     /\ WF_vars(UiBeginWait)

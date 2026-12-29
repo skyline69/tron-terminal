@@ -63,15 +63,18 @@ impl LogicalLine {
 
     /// All URLs in this logical line, as `(first, last)` inclusive character indices.
     pub fn all_urls(&self) -> Vec<(usize, usize)> {
-        let lower: Vec<char> = self.chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+        if !self.chars.contains(&':') {
+            return Vec::new();
+        }
         let mut urls = Vec::new();
         let mut start = 0;
-        while start < lower.len() {
-            let Some(scheme) = URL_SCHEMES.iter().find(|s| starts_with(&lower[start..], s)) else {
+        while start < self.chars.len() {
+            let Some(scheme) = URL_SCHEMES.iter().find(|s| starts_with_ignore_ascii_case(&self.chars[start..], s))
+            else {
                 start += 1;
                 continue;
             };
-            let boundary = start == 0 || !lower[start - 1].is_alphanumeric();
+            let boundary = start == 0 || !self.chars[start - 1].is_alphanumeric();
             let mut end = start + scheme.len();
             while end < self.chars.len() && is_url_char(self.chars[end]) {
                 end += 1;
@@ -178,9 +181,9 @@ impl LogicalLine {
     }
 }
 
-fn starts_with(chars: &[char], prefix: &str) -> bool {
+fn starts_with_ignore_ascii_case(chars: &[char], prefix: &str) -> bool {
     let mut it = chars.iter();
-    prefix.chars().all(|p| it.next() == Some(&p))
+    prefix.bytes().all(|p| it.next().is_some_and(|c| c.to_ascii_lowercase() == p as char))
 }
 
 fn is_url_char(c: char) -> bool {
@@ -296,38 +299,100 @@ pub fn search(grid: &Grid, query: &str, from: Point, backwards: bool) -> Option<
     search_with(grid, query, from, backwards, SearchOptions::default()).ok().flatten()
 }
 
-/// Compiles `query` under `options` into a matcher that returns `(start_char, end_char_inclusive)` ranges.
-fn compile_matcher(query: &str, options: SearchOptions) -> Result<Option<regex::Regex>, String> {
-    if query.is_empty() {
-        return Ok(None);
-    }
-    let ignore_case = options.ignore_case(query);
-    let pattern = if options.regex { query.to_owned() } else { regex::escape(query) };
-    let re =
-        regex::RegexBuilder::new(&pattern).case_insensitive(ignore_case).build().map_err(|error| error.to_string())?;
-    Ok(Some(re))
+/// Pre-compiled terminal search query, reusable across viewport highlight refreshes.
+#[derive(Clone, Debug)]
+pub struct SearchMatcher {
+    re: regex::Regex,
 }
 
-fn line_matches(logical: &LogicalLine, re: &regex::Regex) -> Vec<SearchMatch> {
-    if logical.chars.is_empty() {
-        return Vec::new();
-    }
-    let mut text = String::with_capacity(logical.chars.len());
-    let mut byte_to_char = Vec::with_capacity(logical.chars.len() + 1);
-    for (idx, &ch) in logical.chars.iter().enumerate() {
-        byte_to_char.resize(text.len() + ch.len_utf8(), idx);
-        text.push(ch);
-    }
-    let mut hits = Vec::new();
-    for m in re.find_iter(&text) {
-        if m.start() == m.end() {
-            continue;
+impl SearchMatcher {
+    /// Compiles `query` under `options`. Returns `Ok(None)` when `query` is empty.
+    pub fn compile(query: &str, options: SearchOptions) -> Result<Option<Self>, String> {
+        if query.is_empty() {
+            return Ok(None);
         }
-        let start_idx = byte_to_char[m.start()];
-        let end_idx = byte_to_char[m.end() - 1];
-        hits.push(SearchMatch { start: logical.points[start_idx], end: logical.points[end_idx] });
+        let ignore_case = options.ignore_case(query);
+        let pattern = if options.regex { query.to_owned() } else { regex::escape(query) };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(ignore_case)
+            .build()
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Self { re }))
     }
-    hits
+}
+
+/// Reusable scratch buffers for scanning logical lines without per-line allocations.
+#[derive(Default)]
+struct SearchScratch {
+    text: String,
+    points: Vec<Point>,
+    byte_to_char: Vec<usize>,
+    hits: Vec<SearchMatch>,
+}
+
+impl SearchScratch {
+    /// Finds the logical line span `(first, last)` containing `line` and fills `self.text`.
+    /// Returns `None` if `line` is not retained. Skips blank single rows in O(1).
+    fn load_text(&mut self, grid: &Grid, line: i64) -> Option<(i64, i64, bool)> {
+        let row = grid.line(line)?;
+        let mut first = line;
+        while line - first < MAX_WRAPPED_ROWS && grid.line(first - 1).is_some_and(|r| r.wrapped) {
+            first -= 1;
+        }
+        let mut last = line;
+        while last - line < MAX_WRAPPED_ROWS && last < grid.last_line() && grid.line(last).is_some_and(|r| r.wrapped) {
+            last += 1;
+        }
+        self.text.clear();
+        if first == last && row.occupied() == 0 && !row.wrapped {
+            return Some((first, last, true));
+        }
+        for number in first..=last {
+            let Some(r) = grid.line(number) else { break };
+            let end = if r.wrapped { r.cells.len() } else { r.occupied() };
+            for cell in &r.cells[..end] {
+                if cell.flags.contains(Flags::WIDE_SPACER) {
+                    continue;
+                }
+                self.text.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+            }
+        }
+        Some((first, last, false))
+    }
+
+    /// Populates `self.hits` for the logical line currently loaded in `self.text`.
+    /// Only builds `points` and `byte_to_char` when `re` actually matches.
+    fn match_loaded(&mut self, grid: &Grid, first: i64, last: i64, re: &regex::Regex) {
+        self.hits.clear();
+        if self.text.is_empty() || !re.is_match(&self.text) {
+            return;
+        }
+        self.points.clear();
+        self.byte_to_char.clear();
+        let mut byte_len = 0usize;
+        for number in first..=last {
+            let Some(r) = grid.line(number) else { break };
+            let end = if r.wrapped { r.cells.len() } else { r.occupied() };
+            for (col, cell) in r.cells[..end].iter().enumerate() {
+                if cell.flags.contains(Flags::WIDE_SPACER) {
+                    continue;
+                }
+                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                let idx = self.points.len();
+                self.points.push(Point::new(number, col));
+                byte_len += ch.len_utf8();
+                self.byte_to_char.resize(byte_len, idx);
+            }
+        }
+        for m in re.find_iter(&self.text) {
+            if m.start() == m.end() {
+                continue;
+            }
+            let start_idx = self.byte_to_char[m.start()];
+            let end_idx = self.byte_to_char[m.end() - 1];
+            self.hits.push(SearchMatch { start: self.points[start_idx], end: self.points[end_idx] });
+        }
+    }
 }
 
 /// Finds `query` with `options`, starting after (or before, when `backwards`) `from`.
@@ -339,36 +404,43 @@ pub fn search_with(
     backwards: bool,
     options: SearchOptions,
 ) -> Result<Option<SearchMatch>, String> {
-    let Some(re) = compile_matcher(query, options)? else { return Ok(None) };
+    let Some(matcher) = SearchMatcher::compile(query, options)? else { return Ok(None) };
+    Ok(search_with_matcher(grid, &matcher, from, backwards))
+}
+
+/// Searches `grid` using a pre-compiled [`SearchMatcher`].
+pub fn search_with_matcher(grid: &Grid, matcher: &SearchMatcher, from: Point, backwards: bool) -> Option<SearchMatch> {
     let (oldest, newest) = (grid.oldest_line(), grid.last_line());
     let total = (newest - oldest + 1).max(1);
+    let mut scratch = SearchScratch::default();
 
     let mut line = from.line.clamp(oldest, newest);
     let mut scanned = 0;
     let mut wrapped = false;
     while scanned <= total + MAX_WRAPPED_ROWS {
-        let Some(logical) = LogicalLine::at(grid, line) else { return Ok(None) };
-        let mut hits = line_matches(&logical, &re);
-        if backwards {
-            hits.reverse();
-        }
-        for hit in hits {
-            let after = if backwards { hit.start < from } else { hit.start > from };
-            if after || wrapped {
-                return Ok(Some(hit));
+        let (first, last, blank) = scratch.load_text(grid, line)?;
+        if !blank {
+            scratch.match_loaded(grid, first, last, &matcher.re);
+            let iter: Box<dyn Iterator<Item = &SearchMatch>> =
+                if backwards { Box::new(scratch.hits.iter().rev()) } else { Box::new(scratch.hits.iter()) };
+            for &hit in iter {
+                let after = if backwards { hit.start < from } else { hit.start > from };
+                if after || wrapped {
+                    return Some(hit);
+                }
             }
         }
-        scanned += logical.last - logical.first + 1;
-        line = if backwards { logical.first - 1 } else { logical.last + 1 };
+        scanned += last - first + 1;
+        line = if backwards { first - 1 } else { last + 1 };
         if line < oldest || line > newest {
             if wrapped {
-                return Ok(None);
+                return None;
             }
             wrapped = true;
             line = if backwards { newest } else { oldest };
         }
     }
-    Ok(None)
+    None
 }
 
 /// Finds every match of `query` in logical lines overlapping `first_line..=last_line`.
@@ -379,17 +451,31 @@ pub fn search_in_range(
     last_line: i64,
     options: SearchOptions,
 ) -> Result<Vec<SearchMatch>, String> {
-    let Some(re) = compile_matcher(query, options)? else { return Ok(Vec::new()) };
+    let Some(matcher) = SearchMatcher::compile(query, options)? else { return Ok(Vec::new()) };
+    Ok(search_in_range_matcher(grid, &matcher, first_line, last_line))
+}
+
+/// Finds every match of a pre-compiled [`SearchMatcher`] in logical lines overlapping `first_line..=last_line`.
+pub fn search_in_range_matcher(
+    grid: &Grid,
+    matcher: &SearchMatcher,
+    first_line: i64,
+    last_line: i64,
+) -> Vec<SearchMatch> {
     let (oldest, newest) = (grid.oldest_line(), grid.last_line());
     let end = last_line.min(newest);
     let mut line = first_line.max(oldest);
     let mut matches = Vec::new();
+    let mut scratch = SearchScratch::default();
     while line <= end {
-        let Some(logical) = LogicalLine::at(grid, line) else { break };
-        matches.extend(line_matches(&logical, &re));
-        line = logical.last + 1;
+        let Some((first, last, blank)) = scratch.load_text(grid, line) else { break };
+        if !blank {
+            scratch.match_loaded(grid, first, last, &matcher.re);
+            matches.extend_from_slice(&scratch.hits);
+        }
+        line = last + 1;
     }
-    Ok(matches)
+    matches
 }
 
 #[cfg(test)]

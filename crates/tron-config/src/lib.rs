@@ -144,6 +144,27 @@ pub struct Config {
     pub keybindings: BTreeMap<String, String>,
 }
 
+/// Looks up a built-in theme TOML by name in O(1).
+fn builtin_theme(name: &str) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| BUILTIN_THEMES.iter().copied().collect()).get(name).copied()
+}
+
+/// Looks up a built-in shader WGSL by name in O(1).
+fn builtin_shader(name: &str) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| BUILTIN_SHADERS.iter().copied().collect()).get(name).copied()
+}
+
+/// Parses a theme TOML snippet directly into [`Colors`], avoiding full [`Config`] allocation.
+pub fn parse_theme(text: &str) -> Result<Colors, toml::de::Error> {
+    let mut colors = Colors::default();
+    let theme: ColorOverrides = toml::from_str(text)?;
+    theme.apply(&mut colors);
+    colors.minimum_contrast = normalize_minimum_contrast(colors.minimum_contrast);
+    Ok(colors)
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
@@ -223,13 +244,13 @@ impl Config {
         let mut colors = Colors::default();
         if let Some(name) = theme_name {
             let file = paths.map(|p| p.themes_dir.join(format!("{name}.toml"))).filter(|p| p.exists());
-            let (path, text) = match (file, BUILTIN_THEMES.iter().find(|(builtin, _)| *builtin == name)) {
+            let (path, text) = match (file, builtin_theme(name)) {
                 (Some(path), _) => {
                     let text = std::fs::read_to_string(&path)
                         .map_err(|source| ConfigError::Read { path: path.clone(), source })?;
                     (path, text)
                 }
-                (None, Some((_, text))) => (PathBuf::from(format!("<built-in theme {name}>")), (*text).to_owned()),
+                (None, Some(text)) => (PathBuf::from(format!("<built-in theme {name}>")), text.to_owned()),
                 (None, None) => return Err(ConfigError::ThemeNotFound(name.to_owned())),
             };
             let theme: ColorOverrides =
@@ -262,8 +283,8 @@ impl Config {
                 };
                 let source = match std::fs::read_to_string(&path) {
                     Ok(source) => source,
-                    Err(error) => match BUILTIN_SHADERS.iter().find(|(name, _)| name == file) {
-                        Some((_, source)) if error.kind() == std::io::ErrorKind::NotFound => (*source).to_owned(),
+                    Err(error) => match builtin_shader(file) {
+                        Some(source) if error.kind() == std::io::ErrorKind::NotFound => source.to_owned(),
                         _ => return Err(ConfigError::Read { path, source: error }),
                     },
                 };

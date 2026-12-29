@@ -18,7 +18,7 @@ use crate::atlas::Atlas;
 use crate::{GlowLine, LinkHighlight, Overlay, Scrollbar, Streak, Theme};
 
 const INITIAL_MASK_ATLAS_SIZE: u32 = 512;
-const INITIAL_COLOR_ATLAS_SIZE: u32 = 128;
+const INITIAL_COLOR_ATLAS_SIZE: u32 = 256;
 const SHAPE_CACHE_LIMIT: usize = 2_048;
 const JUMP_PULSE_MS: u32 = 260;
 
@@ -29,6 +29,7 @@ const KIND_CURLY: u32 = 3;
 const KIND_ROUNDED: u32 = 4;
 const KIND_GLOW: u32 = 5;
 const KIND_FADE: u32 = 6;
+const KIND_DASHED: u32 = 7;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, PartialEq)]
@@ -36,7 +37,8 @@ struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
     uv: [f32; 4],
-    color: [f32; 4],
+    /// Unorm16x4 color (65535 = 1.0), bit-exact for both 8-bit non-sRGB and linear sRGB.
+    color: [u16; 4],
     kind: u32,
     /// Glyphs: the clock in milliseconds when the glyph appeared, to fade it in.
     /// 0 for glyphs shown at once.
@@ -47,10 +49,26 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array!
     0 => Float32x2,
     1 => Float32x2,
     2 => Float32x4,
-    3 => Float32x4,
+    3 => Unorm16x4,
     4 => Uint32,
     5 => Uint32,
 ];
+
+#[inline]
+fn pack_color(color: [f32; 4]) -> [u16; 4] {
+    color.map(|c| (c.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16)
+}
+
+#[inline]
+fn pack_rgb(color: [u8; 3], alpha: u16, srgb: bool) -> [u16; 4] {
+    static LINEAR_U16: std::sync::LazyLock<[u16; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|c| (channel(c as u8, true) * 65535.0 + 0.5) as u16));
+    if srgb {
+        [LINEAR_U16[usize::from(color[0])], LINEAR_U16[usize::from(color[1])], LINEAR_U16[usize::from(color[2])], alpha]
+    } else {
+        [u16::from(color[0]) * 257, u16::from(color[1]) * 257, u16::from(color[2]) * 257, alpha]
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -93,12 +111,25 @@ struct Slots {
 
 impl Slots {
     /// A layout for `count` slots holding at least the given numbers of quads.
-    /// Room only grows while the number of rows stays the same, so rows that
-    /// vary in length do not move everything back and forth.
-    fn fit(self, count: usize, background: usize, foreground: usize, cursor: usize, above: usize) -> Self {
+    /// Room grows immediately when needed, and shrinks when `allow_shrink` is true
+    /// (after sustained low usage or row count changes) so temporary spikes do not
+    /// permanently inflate GPU vertex fetch.
+    fn fit(
+        self,
+        count: usize,
+        background: usize,
+        foreground: usize,
+        cursor: usize,
+        above: usize,
+        allow_shrink: bool,
+    ) -> Self {
         let room = |need: usize, min: usize, current: usize| {
             let wanted = need.next_power_of_two().max(min);
-            if self.count == count && current >= need { current } else { wanted }
+            if self.count == count && current >= need && (!allow_shrink || current <= wanted * 2) {
+                current
+            } else {
+                wanted
+            }
         };
         Self {
             count,
@@ -389,8 +420,14 @@ impl ColorContext<'_> {
         to_rgba(color, self.srgb)
     }
 
+    #[inline]
+    fn rgba_u16(&self, color: [u8; 3]) -> [u16; 4] {
+        pack_rgb(color, u16::MAX, self.srgb)
+    }
+
     /// Foreground color and, when it differs from the window background, background color.
-    fn cell(&self, cell: &Cell, selected: bool) -> ([f32; 4], Option<[f32; 4]>) {
+    #[inline]
+    fn cell(&self, cell: &Cell, selected: bool) -> ([u16; 4], Option<[u16; 4]>) {
         let palette = self.palette;
         let fg_color = match cell.fg.kind() {
             ColorKind::Indexed(i) if i < 8 && self.theme.bold_is_bright && cell.flags.contains(Flags::BOLD) => {
@@ -418,11 +455,9 @@ impl ColorContext<'_> {
         if self.theme.minimum_contrast > 1.0 && !cell.flags.contains(Flags::HIDDEN) {
             fg = ensure_contrast(fg, bg, self.theme.minimum_contrast);
         }
-        let mut fg_rgba = self.rgba(fg);
-        if cell.flags.contains(Flags::BLINK) && self.blink_off {
-            fg_rgba[3] *= 0.2;
-        }
-        (fg_rgba, show_background.then(|| self.rgba(bg)))
+        let alpha = if cell.flags.contains(Flags::BLINK) && self.blink_off { 13107 } else { u16::MAX };
+        let fg_rgba = pack_rgb(fg, alpha, self.srgb);
+        (fg_rgba, show_background.then(|| self.rgba_u16(bg)))
     }
 }
 
@@ -503,23 +538,35 @@ pub struct CellPipeline {
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     instance_buffer: wgpu::Buffer,
+    instance_buffer_cap: usize,
     mask_atlas: Atlas,
     color_atlas: Atlas,
     max_atlas_size: u32,
     atlas_full: Option<GlyphFormat>,
     glyphs: HashMap<GlyphSource, Option<GlyphEntry>>,
+    /// Direct ASCII atlas lookup tables per primary style, synced with `FontSystem::ascii_generation`.
+    ascii_generation: u64,
+    ascii_entries: [[Option<GlyphEntry>; 96]; 4],
+    /// Two-generation shaping cache to avoid cliff-evicting hot runs on streaming output.
     shape_cache: HashMap<u32, HashMap<String, Vec<ShapedGlyph>>>,
+    shape_cache_prev: HashMap<u32, HashMap<String, Vec<ShapedGlyph>>>,
     shape_cache_len: usize,
     rows: Vec<RowInstances>,
     /// Instances of the row above the viewport, drawn while the grid is scrolled
     /// by part of a line.
     overscan: RowInstances,
+    /// Content hash of the currently cached `overscan` row.
+    overscan_key: Option<u64>,
     /// How far down the grid is drawn, in pixels, between none and one cell:
     /// smooth scrolling sits the viewport between two lines.
     scroll_offset: f32,
     /// Where the instances live in the GPU buffer.
     layout: Slots,
-    /// The layout changed: the buffer is new and every slot must be written.
+    /// Consecutive frames where row slot capacity far exceeded actual usage.
+    shrink_frames: u32,
+    /// Total background quads across all rows in the current frame (0 skips bg row draws).
+    row_bg_quads: usize,
+    /// The layout changed: every slot must be written to its new offset.
     relayout: bool,
     /// Ring position of row 0: row `y` is drawn from slot `1 + (y + ring) % rows`.
     ring: usize,
@@ -527,8 +574,6 @@ pub struct CellPipeline {
     dirty: Vec<bool>,
     /// The overscan slot holds the row above the viewport.
     overscan_shown: bool,
-    /// The slot whose row is cut at the bottom of the grid while smooth scrolling.
-    clipped: Option<usize>,
     /// Smooth scroll offset of the frame: zero unless the overscan row shows.
     scroll: f32,
     /// A row built this frame, swapped with the one it replaces when they differ.
@@ -607,9 +652,11 @@ pub struct CellPipeline {
     /// Columns of a row that showed a glyph before it changed.
     occupied: Vec<bool>,
     // Scratch buffers reused across rows.
-    foreground: Vec<[f32; 4]>,
+    foreground: Vec<[u16; 4]>,
     run: Run,
     shaped: Vec<ShapedGlyph>,
+    /// Cached cursor row BiDi visual column to avoid re-running BiDi on idle/blink frames.
+    cursor_bidi_cache: Option<(u64, Option<Vec<usize>>)>,
 }
 
 impl CellPipeline {
@@ -697,22 +744,28 @@ impl CellPipeline {
             bind_group,
             uniform_buffer,
             instance_buffer: create_instance_buffer(device, 0),
+            instance_buffer_cap: 1,
             mask_atlas,
             color_atlas,
             max_atlas_size: device.limits().max_texture_dimension_2d.min(8192),
             atlas_full: None,
             glyphs: HashMap::default(),
+            ascii_generation: 0,
+            ascii_entries: [[None; 96]; 4],
             shape_cache: HashMap::default(),
+            shape_cache_prev: HashMap::default(),
             shape_cache_len: 0,
             rows: Vec::new(),
             overscan: RowInstances::default(),
+            overscan_key: None,
             scroll_offset: 0.0,
             layout: Slots::default(),
+            shrink_frames: 0,
+            row_bg_quads: 0,
             relayout: false,
             ring: 0,
             dirty: Vec::new(),
             overscan_shown: false,
-            clipped: None,
             scroll: 0.0,
             spare: RowInstances::default(),
             cursor_quads: Vec::new(),
@@ -777,6 +830,7 @@ impl CellPipeline {
             foreground: Vec::new(),
             run: Run::default(),
             shaped: Vec::new(),
+            cursor_bidi_cache: None,
         }
     }
 
@@ -788,12 +842,10 @@ impl CellPipeline {
         self.padding
     }
 
-    /// Moves the grid without touching the glyph caches.
+    /// Moves the grid without touching the glyph or row caches: both `padding[0]`
+    /// and `padding[1]` are applied in the vertex shader via `u.grid`.
     pub fn set_padding(&mut self, padding: [f32; 2]) {
-        if padding != self.padding {
-            self.padding = padding;
-            self.full_rebuild = true;
-        }
+        self.padding = padding;
     }
 
     /// Cursor rectangle of the last frame in pixels: x, y, width, height.
@@ -815,8 +867,12 @@ impl CellPipeline {
         self.metrics = metrics;
         self.padding = padding;
         self.glyphs.clear();
+        self.ascii_entries = [[None; 96]; 4];
         self.shape_cache.clear();
+        self.shape_cache_prev.clear();
         self.shape_cache_len = 0;
+        self.overscan_key = None;
+        self.cursor_bidi_cache = None;
         let (mask, color) = (self.mask_atlas.size(), self.color_atlas.size());
         self.mask_atlas.reset(device, mask);
         self.color_atlas.reset(device, color);
@@ -831,12 +887,18 @@ impl CellPipeline {
         self.row_cache.shrink_to_fit();
         self.shape_cache.clear();
         self.shape_cache.shrink_to_fit();
+        self.shape_cache_prev.clear();
+        self.shape_cache_prev.shrink_to_fit();
         self.shape_cache_len = 0;
+        self.overscan_key = None;
+        self.cursor_bidi_cache = None;
     }
 
     pub fn invalidate(&mut self) {
         self.full_rebuild = true;
         self.clear_row_cache = true;
+        self.overscan_key = None;
+        self.cursor_bidi_cache = None;
     }
 
     pub fn set_cursor_hidden(&mut self, hidden: bool) {
@@ -982,6 +1044,7 @@ impl CellPipeline {
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         snapshot: &Snapshot,
         fonts: &mut FontSystem,
         theme: &Theme,
@@ -992,26 +1055,28 @@ impl CellPipeline {
         self.follow_shift(snapshot);
         for _ in 0..4 {
             self.atlas_full = None;
-            self.build(snapshot, fonts, theme, focused, srgb, viewport);
+            self.build(device, queue, snapshot, fonts, theme, focused, srgb, viewport);
             let Some(format) = self.atlas_full else { break };
-            self.grow_atlas(device, format);
+            self.reset_full_atlas(device, format);
         }
     }
 
-    /// Moves row instances up with rows the snapshot says scrolled, so only the
-    /// rows that changed are built again. Handles both full-screen scrolls and
-    /// partial vertical `DECSTBM` scroll regions (such as tmux above its status bar).
+    /// Moves row instances with rows the snapshot says scrolled, so only the
+    /// rows that changed are built again. Handles full-screen scrolls (both up
+    /// and down in history) in O(1) via ring rotation, and partial vertical
+    /// `DECSTBM` scroll regions (such as tmux above its status bar).
     fn follow_shift(&mut self, snapshot: &Snapshot) {
         if self.rows.len() != snapshot.rows() || self.full_rebuild {
             return;
         }
+        let rows = self.rows.len();
         let shift = snapshot.shift;
         if shift > 0 {
             self.rows.rotate_left(shift);
-            if self.row_blinks.len() == self.rows.len() {
+            if self.row_blinks.len() == rows {
                 self.row_blinks.rotate_left(shift);
             }
-            self.ring = (self.ring + shift) % self.rows.len();
+            self.ring = (self.ring + shift) % rows;
             // The row the cursor was drawn in moved too, or left the screen.
             self.last_cursor = self.last_cursor.and_then(|(row, col)| Some((row.checked_sub(shift)?, col)));
             self.cursor_snap_scroll = true;
@@ -1020,20 +1085,32 @@ impl CellPipeline {
         if let Some((top, bottom, delta)) = snapshot.region_shift
             && delta != 0
             && top < bottom
-            && bottom < self.rows.len()
+            && bottom < rows
         {
             let rshift = delta.unsigned_abs();
             if rshift >= bottom + 1 - top {
                 return;
             }
+            // Full-screen downward shift (e.g. scrolling up into history): rotate the GPU
+            // ring backwards so unchanged rows need zero GPU re-uploads.
+            if top == 0 && bottom + 1 == rows && delta < 0 {
+                self.rows.rotate_right(rshift);
+                if self.row_blinks.len() == rows {
+                    self.row_blinks.rotate_right(rshift);
+                }
+                self.ring = (self.ring + rows - rshift) % rows;
+                self.last_cursor = shift_cursor_in_region(self.last_cursor, top, bottom, delta);
+                self.cursor_snap_scroll = true;
+                return;
+            }
             if delta > 0 {
                 self.rows[top..=bottom].rotate_left(rshift);
-                if self.row_blinks.len() == self.rows.len() {
+                if self.row_blinks.len() == rows {
                     self.row_blinks[top..=bottom].rotate_left(rshift);
                 }
             } else {
                 self.rows[top..=bottom].rotate_right(rshift);
-                if self.row_blinks.len() == self.rows.len() {
+                if self.row_blinks.len() == rows {
                     self.row_blinks[top..=bottom].rotate_right(rshift);
                 }
             }
@@ -1051,16 +1128,21 @@ impl CellPipeline {
         }
     }
 
-    fn grow_atlas(&mut self, device: &wgpu::Device, format: GlyphFormat) {
+    /// Fallback only when an atlas already reached `max_atlas_size` and cannot grow further.
+    fn reset_full_atlas(&mut self, device: &wgpu::Device, format: GlyphFormat) {
         let max = self.max_atlas_size;
         let atlas = match format {
             GlyphFormat::Mask => &mut self.mask_atlas,
             GlyphFormat::Color => &mut self.color_atlas,
         };
         let size = (atlas.size() * 2).min(max);
-        log::debug!("{format:?} atlas full, resetting at {size}px");
+        log::debug!("{format:?} atlas full at max size, resetting at {size}px");
         atlas.reset(device, size);
         self.glyphs.retain(|_, entry| entry.is_none_or(|e| e.format != format));
+        if format == GlyphFormat::Mask {
+            self.ascii_entries = [[None; 96]; 4];
+        }
+        self.overscan_key = None;
         self.rebind(device);
         self.full_rebuild = true;
         self.clear_row_cache = true;
@@ -1069,6 +1151,8 @@ impl CellPipeline {
     #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         snapshot: &Snapshot,
         fonts: &mut FontSystem,
         theme: &Theme,
@@ -1076,6 +1160,11 @@ impl CellPipeline {
         srgb: bool,
         viewport: [f32; 2],
     ) {
+        let ascii_gen = fonts.ascii_generation();
+        if ascii_gen != self.ascii_generation {
+            self.ascii_generation = ascii_gen;
+            self.ascii_entries = [[None; 96]; 4];
+        }
         let rows = snapshot.rows();
         if self.rows.len() != rows {
             self.rows.resize_with(rows, RowInstances::default);
@@ -1091,6 +1180,7 @@ impl CellPipeline {
             self.palette_generation = snapshot.palette_generation;
             self.full_rebuild = true;
             self.clear_row_cache = true;
+            self.overscan_key = None;
         }
         if snapshot.selection != self.selection {
             self.selection = snapshot.selection;
@@ -1101,6 +1191,7 @@ impl CellPipeline {
             self.reverse = reverse;
             self.full_rebuild = true;
             self.clear_row_cache = true;
+            self.overscan_key = None;
         }
         let cursor = snapshot.cursor();
         let cursor_cell = (cursor.visible && snapshot.display_offset == 0).then_some((cursor.row, cursor.col));
@@ -1136,11 +1227,15 @@ impl CellPipeline {
             && damaged * 2 <= rows
             && snapshot.shift * 2 < rows
             && snapshot.region_shift.is_none_or(|(_, _, d)| d.unsigned_abs() * 2 < rows);
+        // On forward live scrolling, newly printed lines rarely repeat; skipping `row_cache`
+        // insertion avoids cloning two Vecs per scrolled line only to wipe the cache moments later.
+        let streaming = snapshot.shift > 0 && !scrolled_back;
         self.was_scrolled_back = scrolled_back;
         for y in 0..rows {
             let row = &snapshot.rows[y];
             let row_blinks = if self.full_rebuild || snapshot.damaged[y] {
-                let blinks = row.cells.iter().any(|c| c.flags.contains(Flags::BLINK));
+                let end = row.occupied().min(row.cells.len());
+                let blinks = row.cells[..end].iter().any(|c| c.flags.contains(Flags::BLINK));
                 self.row_blinks[y] = blinks;
                 blinks
             } else {
@@ -1160,7 +1255,7 @@ impl CellPipeline {
                     .link_highlight
                     .as_ref()
                     .is_some_and(|h| h.id.is_some() || (h.start.line..=h.end.line).contains(&line));
-            let key = (!highlighted).then(|| row_key(row, cursor_col));
+            let key = (!highlighted && !streaming).then(|| row_key(row, cursor_col));
             let mut instances = std::mem::take(&mut self.spare);
             if let Some(cached) = key.and_then(|k| self.row_cache.get(&k)) {
                 // Scrolled content: same cells as a row built earlier, reuse its instances.
@@ -1169,7 +1264,7 @@ impl CellPipeline {
             } else {
                 instances.background.clear();
                 instances.foreground.clear();
-                self.build_row(row, line, cursor_col, &colors, fonts, &mut instances);
+                self.build_row(device, queue, row, line, cursor_col, &colors, fonts, &mut instances);
                 if let Some(key) = key {
                     let copy = RowInstances {
                         background: instances.background.clone(),
@@ -1194,44 +1289,50 @@ impl CellPipeline {
         self.last_cursor = cursor_cell;
 
         // The row above the viewport shows through while the grid sits between two lines.
+        // GPU scissor clipping handles smooth-scroll edges, so the overscan slot only rebuilds
+        // and uploads when its row content actually changes.
         let scroll = if snapshot.overscan.is_some() { self.scroll_offset } else { 0.0 };
         if let Some(row) = &snapshot.overscan {
-            let mut instances = std::mem::take(&mut self.overscan);
             let key = row_key(row, None);
-            if let Some(cached) = self.row_cache.get(&key) {
-                instances.background.clone_from(&cached.background);
-                instances.foreground.clone_from(&cached.foreground);
-            } else {
-                instances.background.clear();
-                instances.foreground.clear();
-                self.build_row(row, snapshot.overscan_line(), None, &colors, fonts, &mut instances);
+            if self.overscan_key != Some(key) {
+                let mut instances = std::mem::take(&mut self.overscan);
+                if let Some(cached) = self.row_cache.get(&key) {
+                    instances.background.clone_from(&cached.background);
+                    instances.foreground.clone_from(&cached.foreground);
+                } else {
+                    instances.background.clear();
+                    instances.foreground.clear();
+                    self.build_row(device, queue, row, snapshot.overscan_line(), None, &colors, fonts, &mut instances);
+                    self.row_cache.insert(
+                        key,
+                        RowInstances {
+                            background: instances.background.clone(),
+                            foreground: instances.foreground.clone(),
+                        },
+                    );
+                }
+                self.overscan = instances;
+                self.overscan_key = Some(key);
+                self.dirty[0] = true;
             }
-            self.overscan = instances;
-        } else {
-            // Nothing above the viewport: drop what the last smooth scroll built, it
-            // would otherwise hang unclipped into the padding above the first row.
+        } else if self.overscan_key.is_some() {
             self.overscan.background.clear();
             self.overscan.foreground.clear();
+            self.overscan_key = None;
+            self.dirty[0] = true;
         }
 
-        // Rows are placed by the shader from their slot; only the rows hanging over
-        // the top or the bottom of the grid while smooth scrolling are cut here.
         let cell_h = self.metrics.height as f32;
         let padding_top = self.padding[1];
         let (top, bottom) = (padding_top, padding_top + rows as f32 * cell_h);
         let row_offset = |y: usize| padding_top + (y as f32 * cell_h) + scroll;
         self.scroll = scroll;
-        // The overscan slot is cut to the grid, so it changes with every offset.
-        if scroll > 0.0 || self.overscan_shown {
-            self.dirty[0] = true;
+        if (scroll > 0.0) != self.overscan_shown {
+            self.overscan_shown = scroll > 0.0;
+            if self.overscan_shown {
+                self.dirty[0] = true;
+            }
         }
-        self.overscan_shown = scroll > 0.0;
-        // Only the last row can hang over the bottom edge.
-        let clipped = (scroll > 0.0).then(|| self.slot(rows - 1));
-        for slot in [self.clipped, clipped].into_iter().flatten() {
-            self.dirty[slot] = true;
-        }
-        self.clipped = clipped;
 
         self.cursor_quads.clear();
         let top_line = snapshot.top_line;
@@ -1257,7 +1358,7 @@ impl CellPipeline {
                     let height = (last - first + 1) as f32 * cell_h;
                     let mut tint = colors.rgba(colors.palette.foreground);
                     tint[3] = 0.045;
-                    self.cursor_quads.push(rounded(left, y, grid_width, height, 4.0, tint));
+                    self.cursor_quads.push(rounded(left, y, grid_width, height, 4.0, pack_color(tint)));
                 }
             }
             if self.command_dividers {
@@ -1273,7 +1374,7 @@ impl CellPipeline {
                         continue;
                     }
                     let y = (top + (mark.prompt - top_line) as f32 * cell_h + scroll).round() - 1.0;
-                    self.cursor_quads.push(solid(left, y, grid_width, 1.0, divider));
+                    self.cursor_quads.push(solid(left, y, grid_width, 1.0, pack_color(divider)));
                 }
             }
         }
@@ -1288,6 +1389,7 @@ impl CellPipeline {
                 let is_current = self.search_current == Some(*range);
                 let mut color = colors.rgba(colors.palette.colors[11]);
                 color[3] = if is_current { 0.52 } else { 0.26 };
+                let packed = pack_color(color);
                 let first = range.start.line.max(top_line);
                 let last = range.end.line.min(last_line);
                 for line in first..=last {
@@ -1297,7 +1399,7 @@ impl CellPipeline {
                     if c1 >= c0 {
                         let x = left + c0 as f32 * cell_w - pad_x;
                         let width = (c1 - c0 + 1) as f32 * cell_w + 2.0 * pad_x;
-                        self.cursor_quads.push(rounded(x, y, width, pill_h, radius, color));
+                        self.cursor_quads.push(rounded(x, y, width, pill_h, radius, packed));
                     }
                 }
             }
@@ -1320,7 +1422,7 @@ impl CellPipeline {
                     }
                     None => (left, grid_width),
                 };
-                self.cursor_quads.push(rounded(x, y, width, cell_h, (cell_h * 0.25).min(6.0), color));
+                self.cursor_quads.push(rounded(x, y, width, cell_h, (cell_h * 0.25).min(6.0), pack_color(color)));
             }
         }
         let cursor_rect = self.push_cursor(snapshot, &colors, focused);
@@ -1344,14 +1446,15 @@ impl CellPipeline {
                 let y = top + row as f32 * cell_h + scroll + mark_inset;
                 let mut color = colors.rgba(colors.palette.colors[if code == 0 { 2 } else { 1 }]);
                 color[3] = if code == 0 { 0.8 } else { 0.95 };
-                self.above.push(solid(x, y, width, mark_height, color));
+                self.above.push(solid(x, y, width, mark_height, pack_color(color)));
             }
             if scroll > 0.0 {
                 clip_range(&mut self.above, start_idx, top, bottom);
             }
         }
+        let pad_x = self.padding[0];
         let shifted = |instance: &Instance, offset: f32| Instance {
-            pos: [instance.pos[0], instance.pos[1] + offset],
+            pos: [instance.pos[0] + pad_x, instance.pos[1] + offset],
             ..*instance
         };
         // Text cut off at an edge fades into the background there. Drawn before the
@@ -1359,7 +1462,7 @@ impl CellPipeline {
         let [fade_top, fade_bottom] = self.edge_fade;
         let fade_color = colors.rgba(colors.palette.background);
         let active_opacity = if focused { theme.opacity } else { theme.unfocused_opacity };
-        let fade_color = [fade_color[0], fade_color[1], fade_color[2], active_opacity.clamp(0.0, 1.0)];
+        let fade_color = pack_color([fade_color[0], fade_color[1], fade_color[2], active_opacity.clamp(0.0, 1.0)]);
         let fade_height = cell_h.min(bottom - top);
         let fade = |y: f32, from: f32, to: f32| Instance {
             pos: [0.0, y],
@@ -1378,7 +1481,7 @@ impl CellPipeline {
         if !focused && theme.unfocused_dim > 0.0 {
             let mut dim = colors.rgba(colors.palette.background);
             dim[3] = theme.unfocused_dim.clamp(0.0, 0.8);
-            self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], dim));
+            self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], pack_color(dim)));
         }
         if let Some((card_row, card_col, card_w, card_h)) = self.secure_card
             && card_row + card_h <= rows
@@ -1391,7 +1494,7 @@ impl CellPipeline {
             let h = (card_h as f32 - 0.9) * cell_h;
             let mut tint = colors.rgba(colors.palette.background);
             tint[3] = 0.82;
-            self.above.push(solid(x, y, w.max(0.0), h.max(0.0), tint));
+            self.above.push(solid(x, y, w.max(0.0), h.max(0.0), pack_color(tint)));
         }
         // Overlays (search bar, IME preedit) are drawn above the terminal text.
         if !self.overlays.is_empty() {
@@ -1404,7 +1507,7 @@ impl CellPipeline {
                 instances.background.clear();
                 instances.foreground.clear();
                 let row = overlay_row(overlay, snapshot.cols);
-                self.build_row(&row, i64::MIN, None, &colors, fonts, &mut instances);
+                self.build_row(device, queue, &row, i64::MIN, None, &colors, fonts, &mut instances);
                 let offset = row_offset(overlay.row);
                 self.above.extend(instances.background.iter().chain(&instances.foreground).map(|i| shifted(i, offset)));
             }
@@ -1418,13 +1521,14 @@ impl CellPipeline {
                 size: [bar.width, bar.height],
                 // Corner radius, then the size the shader measures the rounded box in.
                 uv: [bar.width / 2.0, 0.0, bar.width, bar.height],
-                color: [r, g, b, bar.alpha],
+                color: pack_color([r, g, b, bar.alpha]),
                 kind: KIND_ROUNDED,
                 born: 0,
             });
         }
         if let Some(line) = self.glow_line {
             let [r, g, b, _] = colors.rgba(line.color);
+            let color = pack_color([r, g, b, 1.0]);
             let tail = line.tail.max(1.0);
             // Brightness at a distance from the center: 0 where the tail ends, 1 at the head.
             let brightness = |distance: f32| (distance - (line.head - tail)) / tail;
@@ -1434,7 +1538,7 @@ impl CellPipeline {
                 size: [right - left, height],
                 // The shader runs from one brightness to the other across the streak.
                 uv: [left_brightness, line.thickness, right_brightness, line.glow],
-                color: [r, g, b, 1.0],
+                color,
                 kind: KIND_GLOW,
                 born: 0,
             };
@@ -1466,7 +1570,7 @@ impl CellPipeline {
                     pos: [left, streak.top],
                     size: [right - left, streak.thickness + streak.glow],
                     uv: [streak.brightness[0], streak.thickness, streak.brightness[1], streak.glow],
-                    color: [r, g, b, streak.alpha.min(1.0)],
+                    color: pack_color([r, g, b, streak.alpha.min(1.0)]),
                     kind: KIND_GLOW,
                     born: 0,
                 });
@@ -1482,7 +1586,7 @@ impl CellPipeline {
                 self.padding[0] + (card_col as f32 + 1.85) * cell_w
             };
             let y = top + (card_row + 1) as f32 * cell_h;
-            let lock_color = colors.rgba([0x2e, 0xcc, 0x71]);
+            let lock_color = colors.rgba_u16([0x2e, 0xcc, 0x71]);
             let s = (cell_h * 0.68).max(8.0);
             let cy = y + cell_h * 0.5;
             let bw = (s * 0.78).round().max(6.0);
@@ -1511,7 +1615,7 @@ impl CellPipeline {
             self.above.push(solid(hole_x + kw, hole_y, side_w, kh, lock_color));
         }
         if self.flash > 0.0 {
-            self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], [1.0, 1.0, 1.0, self.flash * 0.18]));
+            self.above.push(solid(0.0, 0.0, viewport[0], viewport[1], pack_color([1.0, 1.0, 1.0, self.flash * 0.18])));
         }
 
         let overscan = if self.overscan_shown { Some(&self.overscan) } else { None };
@@ -1519,15 +1623,32 @@ impl CellPipeline {
             self.rows.iter().chain(overscan).map(|r| region(r).len()).max().unwrap_or(0)
         };
         let (backgrounds, foregrounds) = (longest(|r| &r.background), longest(|r| &r.foreground));
-        let layout = self.layout.fit(rows + 1, backgrounds, foregrounds, self.cursor_quads.len(), self.above.len());
+        let oversized = self.layout.background > backgrounds.next_power_of_two().max(16) * 2
+            || self.layout.foreground > foregrounds.next_power_of_two().max(16) * 2;
+        if oversized {
+            self.shrink_frames = self.shrink_frames.saturating_add(1);
+        } else {
+            self.shrink_frames = 0;
+        }
+        let allow_shrink = self.shrink_frames >= 60;
+        let layout = self.layout.fit(
+            rows + 1,
+            backgrounds,
+            foregrounds,
+            self.cursor_quads.len(),
+            self.above.len(),
+            allow_shrink,
+        );
         if layout != self.layout {
             self.layout = layout;
             self.relayout = true;
+            self.shrink_frames = 0;
         }
         let sum = |region: fn(&RowInstances) -> &Vec<Instance>| {
             self.rows.iter().chain(overscan).map(|r| region(r).len()).sum::<usize>()
         };
-        let behind = sum(|r| &r.background) + self.cursor_quads.len();
+        self.row_bg_quads = sum(|r| &r.background);
+        let behind = self.row_bg_quads + self.cursor_quads.len();
         self.counts = (behind + sum(|r| &r.foreground) + self.above.len(), behind);
 
         let cursor_text = theme.cursor_text.unwrap_or(colors.palette.background);
@@ -1535,7 +1656,7 @@ impl CellPipeline {
             viewport: [viewport[0], viewport[1], 0.0, 0.0],
             cursor_rect,
             cursor_text: colors.rgba(cursor_text),
-            grid: [padding_top, cell_h, scroll, 0.0],
+            grid: [padding_top, cell_h, scroll, self.padding[0]],
             ring: [self.ring as u32, rows as u32, 0, self.fade_in],
         };
     }
@@ -1547,8 +1668,8 @@ impl CellPipeline {
     fn stamp_births(&mut self, foreground: &mut [Instance], y: usize) {
         let is_glyph = |instance: &Instance| matches!(instance.kind, KIND_MASK | KIND_COLOR);
         let key = |i: &Instance| [i.pos[0], i.pos[1], i.uv[0], i.uv[1], i.uv[2], i.uv[3]].map(f32::to_bits);
-        let (cell_w, left) = (self.metrics.width.max(1) as f32, self.padding[0]);
-        let column = |i: &Instance| ((i.pos[0] + i.size[0] * 0.5 - left) / cell_w).max(0.0) as usize;
+        let cell_w = self.metrics.width.max(1) as f32;
+        let column = |i: &Instance| ((i.pos[0] + i.size[0] * 0.5) / cell_w).max(0.0) as usize;
         self.births.clear();
         self.occupied.fill(false);
         for old in self.rows[y].foreground.iter().filter(|i| is_glyph(i)) {
@@ -1576,15 +1697,15 @@ impl CellPipeline {
         ring_slot(self.rows.len(), self.ring, y)
     }
 
-    /// Appends the quads of `slot` in `region`, cut where the slot's row hangs over
-    /// the grid, packed with the slot number and padded with empty quads.
+    /// Appends the quads of `slot` in `region`, packed with the slot number and
+    /// padded with empty quads. Smooth-scroll clipping is handled by the GPU scissor rect.
     fn fill_slot(&self, region: Region, slot: usize, out: &mut Vec<Instance>) {
         let rows = self.rows.len();
-        let (instances, row) = match slot {
-            0 => (&self.overscan, -1.0),
+        let instances = match slot {
+            0 => &self.overscan,
             _ => {
                 let y = (slot - 1 + rows - self.ring) % rows;
-                (&self.rows[y], y as f32)
+                &self.rows[y]
             }
         };
         let (instances, room) = match region {
@@ -1593,21 +1714,7 @@ impl CellPipeline {
         };
         let start = out.len();
         let pack = |instance: Instance| Instance { kind: instance.kind | ((slot as u32 + 1) << 8), ..instance };
-        let cut = slot == 0 || self.clipped == Some(slot);
-        if slot == 0 && !self.overscan_shown {
-            // Nothing above the viewport to show.
-        } else if cut {
-            // Cut against the grid in the row's own coordinates; the offset is the
-            // one the shader adds.
-            let cell_h = self.metrics.height as f32;
-            let padding_top = self.padding[1];
-            let offset = match slot {
-                0 => (padding_top + self.scroll) - cell_h,
-                _ => padding_top + (row * cell_h) + self.scroll,
-            };
-            let (top, bottom) = (padding_top - offset, padding_top + rows as f32 * cell_h - offset);
-            out.extend(instances.iter().filter_map(|&i| clip_vertical(i, top, bottom)).map(pack));
-        } else {
+        if slot != 0 || self.overscan_shown {
             out.extend(instances.iter().copied().map(pack));
         }
         out.resize(start + room, Instance::zeroed());
@@ -1616,6 +1723,8 @@ impl CellPipeline {
     #[allow(clippy::too_many_arguments)]
     fn build_row(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         row: &Row,
         line: i64,
         cursor_col: Option<usize>,
@@ -1625,17 +1734,28 @@ impl CellPipeline {
     ) {
         let m = self.metrics;
         let (cell_w, cell_h) = (m.width as f32, m.height as f32);
-        // Positions are relative to the row top.
+        // Positions are relative to `(padding[0], row_top)`; the vertex shader adds `u.grid.w`.
         let top = 0.0;
-        let layout = RowLayout::new(row, self.padding[0], cell_w, cell_h, self.bidi);
+        let layout = RowLayout::new(row, 0.0, cell_w, cell_h, self.bidi);
         let cols = layout.cols;
+
+        let line_selected = colors.selection.is_some_and(|s| (s.start.line..=s.end.line).contains(&line));
+        let line_linked =
+            self.link_highlight.as_ref().is_some_and(|h| h.id.is_some() || (h.start.line..=h.end.line).contains(&line));
+        let active_cols = if colors.reverse || line_selected || line_linked { cols } else { row.occupied().min(cols) };
+        if active_cols == 0 {
+            return;
+        }
 
         // Backgrounds, decorations and per-cell text colors.
         let mut foreground = std::mem::take(&mut self.foreground);
         foreground.clear();
-        foreground.resize(row.cells.len(), [0.0; 4]);
-        for (x, cell) in row.cells[..cols].iter().enumerate() {
-            let selected = colors.selection.is_some_and(|s| s.contains(line, x));
+        foreground.resize(active_cols, [0; 4]);
+        for (x, cell) in row.cells[..active_cols].iter().enumerate() {
+            if !colors.reverse && !line_selected && !line_linked && *cell == Cell::BLANK {
+                continue;
+            }
+            let selected = line_selected && colors.selection.is_some_and(|s| s.contains(line, x));
             let (fg, bg) = colors.cell(cell, selected);
             foreground[x] = fg;
             let trailing_half =
@@ -1654,51 +1774,145 @@ impl CellPipeline {
                 }
             }
             if !cell.flags.contains(Flags::HIDDEN) {
-                let linked = self
-                    .link_highlight
-                    .as_ref()
-                    .is_some_and(|h| h.contains(line, x, colors.extended(cell.extended).link));
-                let start = out.foreground.len();
-                self.push_decorations(cell, colors, fg, left, top, width, linked, &layout, out);
-                if layout.clipped {
-                    let clipped: Vec<Instance> =
-                        out.foreground.drain(start..).filter_map(|i| clip_vertical(i, top, top + cell_h)).collect();
-                    out.foreground.extend(clipped);
+                let linked = line_linked
+                    && self
+                        .link_highlight
+                        .as_ref()
+                        .is_some_and(|h| h.contains(line, x, colors.extended(cell.extended).link));
+                if linked || cell.flags.intersects(Flags::ANY_UNDERLINE | Flags::STRIKETHROUGH | Flags::OVERLINE) {
+                    let start = out.foreground.len();
+                    self.push_decorations(cell, colors, fg, left, top, width, linked, &layout, out);
+                    if layout.clipped {
+                        clip_range(&mut out.foreground, start, top, top + cell_h);
+                    }
                 }
             }
         }
 
-        // Text, shaped in runs.
+        // Text, with a direct ASCII fast path bypassing HarfBuzz for non-ligature runs.
+        let simple_layout = layout.bidi.is_none() && layout.scale_x == 1.0 && layout.scale_y == 1.0;
+        let baseline = top + layout.glyph_shift + m.baseline as f32 * layout.scale_y;
         let mut run = std::mem::take(&mut self.run);
         run.active = false;
         run.text.clear();
         run.cells.clear();
         let mut x = 0;
-        while x < cols {
+        while x < active_cols {
             let cell = &row.cells[x];
-            let width = if cell.flags.contains(Flags::WIDE) { 2 } else { 1 };
             let has_extra = cell.flags.contains(Flags::GRAPHEME);
             if cell.flags.intersects(Flags::WIDE_SPACER | Flags::HIDDEN)
                 || (cell.is_empty() && !has_extra)
                 || cell.ch == PLACEHOLDER
             {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
+                if run.active {
+                    self.flush_run(device, queue, &mut run, top, &foreground, &layout, fonts, out);
+                }
                 x += 1;
                 continue;
             }
             let style = Style::new(cell.flags.contains(Flags::BOLD), cell.flags.contains(Flags::ITALIC));
-            if let Some(size) = colors.extended(cell.extended).size
+            let cell_has_size = cell.extended != 0 && colors.extended(cell.extended).size.is_some();
+
+            // Direct ASCII fast path: bypasses `face_for`, UTF-8 run building, `shape_cache`,
+            // HarfBuzz, cluster binary search, and `glyphs` HashMap lookup.
+            if simple_layout
+                && !run.active
+                && !has_extra
+                && !cell_has_size
+                && !cell.flags.contains(Flags::WIDE)
+                && (0x21..=0x7e).contains(&u32::from(cell.ch))
+            {
+                let mut end = x + 1;
+                if cursor_col != Some(x) {
+                    while end < active_cols {
+                        if cursor_col == Some(end) {
+                            break;
+                        }
+                        let next = &row.cells[end];
+                        let next_style =
+                            Style::new(next.flags.contains(Flags::BOLD), next.flags.contains(Flags::ITALIC));
+                        if next_style != style
+                            || next.flags.intersects(Flags::GRAPHEME | Flags::WIDE | Flags::WIDE_SPACER | Flags::HIDDEN)
+                            || !(0x21..=0x7e).contains(&u32::from(next.ch))
+                            || (next.extended != 0 && colors.extended(next.extended).size.is_some())
+                        {
+                            break;
+                        }
+                        end += 1;
+                    }
+                }
+                // Only use the fast path if the run ends at a boundary (space, style/cursor
+                // change, or end of row), never splitting an ASCII prefix from adjacent Unicode.
+                let clean_end = end == active_cols || cursor_col == Some(x) || cursor_col == Some(end) || {
+                    let next = &row.cells[end];
+                    next.is_empty()
+                        || next.flags.intersects(Flags::WIDE_SPACER | Flags::HIDDEN)
+                        || next.ch == PLACEHOLDER
+                        || Style::new(next.flags.contains(Flags::BOLD), next.flags.contains(Flags::ITALIC)) != style
+                        || tron_font::sprite::is_sprite(next.ch)
+                };
+                if clean_end {
+                    let style_idx = style as usize;
+                    let direct_ok = {
+                        let table = fonts.ascii_table(style);
+                        if end == x + 1 {
+                            table.glyph(cell.ch as u8).is_some()
+                        } else {
+                            row.cells[x..end].iter().all(|c| table.is_run_safe(c.ch as u8))
+                        }
+                    };
+                    if direct_ok {
+                        for (col, c) in row.cells[x..end].iter().enumerate().map(|(i, c)| (x + i, c)) {
+                            let b = c.ch as u8;
+                            let idx = (b - 0x20) as usize;
+                            let entry = match self.ascii_entries[style_idx][idx] {
+                                Some(entry) => Some(entry),
+                                None => {
+                                    let key = fonts.ascii_table(style).glyph(b);
+                                    if let Some(key) = key {
+                                        let loaded =
+                                            self.glyph(device, queue, GlyphSource::Font(key, GlyphScale::ONE), fonts);
+                                        if let Some(entry) = loaded {
+                                            self.ascii_entries[style_idx][idx] = Some(entry);
+                                        }
+                                        loaded
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(entry) = entry {
+                                let left = col as f32 * cell_w + entry.left as f32;
+                                let y = baseline - entry.top as f32;
+                                out.foreground.push(glyph_instance(&entry, left, y, foreground[col]));
+                            }
+                        }
+                        x = end;
+                        continue;
+                    }
+                }
+            }
+
+            let width = if cell.flags.contains(Flags::WIDE) { 2 } else { 1 };
+            if cell_has_size
+                && let Some(size) = colors.extended(cell.extended).size
                 && (size.dx, size.dy) == (0, 0)
                 && multicell_intact(row, x, &size, colors)
             {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
-                self.draw_multicell(row, x, size, style, foreground[x], &layout, fonts, out);
+                if run.active {
+                    self.flush_run(device, queue, &mut run, top, &foreground, &layout, fonts, out);
+                }
+                self.draw_multicell(device, queue, row, x, size, style, foreground[x], &layout, fonts, out);
                 x += size.cells().0.max(1);
                 continue;
             }
             if !has_extra && tron_font::sprite::is_sprite(cell.ch) {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
-                if let Some(glyph) = self.glyph(GlyphSource::Sprite(cell.ch, layout.glyph_scale()), fonts) {
+                if run.active {
+                    self.flush_run(device, queue, &mut run, top, &foreground, &layout, fonts, out);
+                }
+                if let Some(glyph) =
+                    self.glyph(device, queue, GlyphSource::Sprite(cell.ch, layout.glyph_scale()), fonts)
+                {
                     let y = top + layout.glyph_shift + m.baseline as f32 * layout.scale_y - glyph.top as f32;
                     layout.push_glyph(&mut out.foreground, glyph_instance(&glyph, layout.left(x), y, foreground[x]));
                 }
@@ -1715,7 +1929,7 @@ impl CellPipeline {
             if run.active
                 && (run.face != face || run.style != Some(style) || run.rtl != rtl || at_cursor || run.split_after)
             {
-                self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
+                self.flush_run(device, queue, &mut run, top, &foreground, &layout, fonts, out);
             }
             if !run.active {
                 run.active = true;
@@ -1728,7 +1942,9 @@ impl CellPipeline {
             run.split_after = at_cursor;
             x += width;
         }
-        self.flush_run(&mut run, top, &foreground, &layout, fonts, out);
+        if run.active {
+            self.flush_run(device, queue, &mut run, top, &foreground, &layout, fonts, out);
+        }
         self.run = run;
         self.foreground = foreground;
     }
@@ -1736,9 +1952,11 @@ impl CellPipeline {
     #[allow(clippy::too_many_arguments)]
     fn flush_run(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         run: &mut Run,
         top: f32,
-        foreground: &[[f32; 4]],
+        foreground: &[[u16; 4]],
         layout: &RowLayout,
         fonts: &mut FontSystem,
         out: &mut RowInstances,
@@ -1753,17 +1971,32 @@ impl CellPipeline {
         let scale = layout.glyph_scale();
         let mut cluster = u32::MAX;
         let mut pen = 0.0;
+        let mut cell_hint = 0usize;
         for glyph in &shaped {
             if glyph.cluster != cluster {
                 cluster = glyph.cluster;
                 pen = 0.0;
             }
-            let index = match run.cells.binary_search_by_key(&glyph.cluster, |c| c.0) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
+            let index = if !run.rtl {
+                while cell_hint + 1 < run.cells.len() && run.cells[cell_hint + 1].0 <= glyph.cluster {
+                    cell_hint += 1;
+                }
+                if run.cells[cell_hint].0 == glyph.cluster {
+                    cell_hint
+                } else {
+                    match run.cells.binary_search_by_key(&glyph.cluster, |c| c.0) {
+                        Ok(i) => i,
+                        Err(i) => i.saturating_sub(1),
+                    }
+                }
+            } else {
+                match run.cells.binary_search_by_key(&glyph.cluster, |c| c.0) {
+                    Ok(i) => i,
+                    Err(i) => i.saturating_sub(1),
+                }
             };
             let (_, col, width) = run.cells[index];
-            if let Some(entry) = self.glyph(GlyphSource::Font(glyph.glyph, scale), fonts) {
+            if let Some(entry) = self.glyph(device, queue, GlyphSource::Font(glyph.glyph, scale), fonts) {
                 let cell_left = layout.left(col);
                 let left = match entry.format {
                     GlyphFormat::Mask => cell_left + pen + glyph.x_offset * layout.scale_x + entry.left as f32,
@@ -1786,11 +2019,13 @@ impl CellPipeline {
     #[allow(clippy::too_many_arguments)]
     fn draw_multicell(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         row: &Row,
         x: usize,
         size: TextSize,
         style: Style,
-        color: [f32; 4],
+        color: [u16; 4],
         layout: &RowLayout,
         fonts: &mut FontSystem,
         out: &mut RowInstances,
@@ -1821,7 +2056,7 @@ impl CellPipeline {
         let glyph_scale = GlyphScale::new(scale, scale);
         let mut pen = 0.0;
         for glyph in &shaped {
-            if let Some(entry) = self.glyph(GlyphSource::Font(glyph.glyph, glyph_scale), fonts) {
+            if let Some(entry) = self.glyph(device, queue, GlyphSource::Font(glyph.glyph, glyph_scale), fonts) {
                 let left = match entry.format {
                     GlyphFormat::Mask => origin + pen + glyph.x_offset * scale + entry.left as f32,
                     GlyphFormat::Color => origin + ((block_w - entry.width as f32) / 2.0).floor(),
@@ -1843,9 +2078,19 @@ impl CellPipeline {
             shaped.extend_from_slice(cached);
             return shaped;
         }
+        if let Some(cached) = self.shape_cache_prev.get(&key).and_then(|cache| cache.get(text)) {
+            shaped.extend_from_slice(cached);
+            // Promote hot entries from the previous generation into the active generation.
+            if self.shape_cache_len < SHAPE_CACHE_LIMIT {
+                self.shape_cache.entry(key).or_default().insert(text.to_owned(), shaped.clone());
+                self.shape_cache_len += 1;
+            }
+            return shaped;
+        }
         fonts.shape_directional(face, text, rtl, &mut shaped);
         if self.shape_cache_len >= SHAPE_CACHE_LIMIT {
-            self.shape_cache.clear();
+            // Two-generation rotation keeps hot entries warm instead of cliff-evicting everything.
+            self.shape_cache_prev = std::mem::take(&mut self.shape_cache);
             self.shape_cache_len = 0;
         }
         self.shape_cache.entry(key).or_default().insert(text.to_owned(), shaped.clone());
@@ -1858,7 +2103,7 @@ impl CellPipeline {
         &self,
         cell: &Cell,
         colors: &ColorContext<'_>,
-        fg: [f32; 4],
+        fg: [u16; 4],
         left: f32,
         top: f32,
         width: f32,
@@ -1878,44 +2123,53 @@ impl CellPipeline {
             let color = if underline_color.is_default() {
                 fg
             } else {
-                colors.rgba(colors.palette.resolve(underline_color, colors.palette.foreground))
+                colors.rgba_u16(colors.palette.resolve(underline_color, colors.palette.foreground))
             };
             let y = at(m.underline_position);
             if flags.contains(Flags::DOUBLE_UNDERLINE) {
                 let second =
                     if y + 3.0 * thickness <= at(m.height) { y + 2.0 * thickness } else { y - 2.0 * thickness };
-                out.foreground.push(solid(left, y, width, thickness, color));
-                out.foreground.push(solid(left, second, width, thickness, color));
+                push_merged_decoration(&mut out.foreground, solid(left, y, width, thickness, color));
+                push_merged_decoration(&mut out.foreground, solid(left, second, width, thickness, color));
             } else if flags.intersects(Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE) {
                 let dash =
                     if flags.contains(Flags::DOTTED_UNDERLINE) { thickness } else { (layout.cell_width / 3.0).ceil() };
-                let mut x = left;
-                while x < left + width {
-                    out.foreground.push(solid(x, y, dash.min(left + width - x), thickness, color));
-                    x += dash * 2.0;
-                }
+                push_merged_decoration(
+                    &mut out.foreground,
+                    Instance {
+                        pos: [left, y],
+                        size: [width, thickness],
+                        uv: [dash, dash * 2.0, 0.0, 0.0],
+                        color,
+                        kind: KIND_DASHED,
+                        born: 0,
+                    },
+                );
             } else if flags.contains(Flags::CURLY_UNDERLINE) {
                 let amplitude = (thickness * 1.25).max(1.5);
                 let band = 2.0 * (amplitude + thickness) + 2.0;
-                out.foreground.push(Instance {
-                    pos: [left, y + thickness / 2.0 - band / 2.0],
-                    size: [width, band],
-                    uv: [layout.cell_width, amplitude, thickness.max(1.0), band],
-                    color,
-                    kind: KIND_CURLY,
-                    born: 0,
-                });
+                push_merged_decoration(
+                    &mut out.foreground,
+                    Instance {
+                        pos: [left, y + thickness / 2.0 - band / 2.0],
+                        size: [width, band],
+                        uv: [layout.cell_width, amplitude, thickness.max(1.0), band],
+                        color,
+                        kind: KIND_CURLY,
+                        born: 0,
+                    },
+                );
             } else {
-                out.foreground.push(solid(left, y, width, thickness, color));
+                push_merged_decoration(&mut out.foreground, solid(left, y, width, thickness, color));
             }
         } else if linked {
-            out.foreground.push(solid(left, at(m.underline_position), width, thickness, fg));
+            push_merged_decoration(&mut out.foreground, solid(left, at(m.underline_position), width, thickness, fg));
         }
         if flags.contains(Flags::STRIKETHROUGH) {
-            out.foreground.push(solid(left, at(m.strikeout_position), width, thickness, fg));
+            push_merged_decoration(&mut out.foreground, solid(left, at(m.strikeout_position), width, thickness, fg));
         }
         if flags.contains(Flags::OVERLINE) {
-            out.foreground.push(solid(left, origin, width, thickness, fg));
+            push_merged_decoration(&mut out.foreground, solid(left, origin, width, thickness, fg));
         }
     }
 
@@ -1938,11 +2192,32 @@ impl CellPipeline {
         let m = self.metrics;
         let (cell_w, cell_h) = (m.width as f32, m.height as f32);
         let row = &snapshot.rows[cursor.row];
-        let layout = RowLayout::new(row, self.padding[0], cell_w, cell_h, self.bidi);
-        let col = cursor.col.min(layout.cols - 1);
+        let scale_x = if row.line_size == LineSize::Single { 1.0 } else { 2.0 };
+        let row_cols = if row.line_size == LineSize::Single { row.cells.len() } else { (row.cells.len() / 2).max(1) };
+        let col = cursor.col.min(row_cols - 1);
+        let cell_width = cell_w * scale_x;
+        let visual_col = if self.bidi {
+            let scan_end = row.occupied().min(row_cols);
+            if row.cells[..scan_end].iter().any(|c| is_rtl_char(c.ch)) {
+                let key = row_key(row, None);
+                if self.cursor_bidi_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                    let visual = bidi_order(row, row_cols).map(|(v, _)| v);
+                    self.cursor_bidi_cache = Some((key, visual));
+                }
+                self.cursor_bidi_cache
+                    .as_ref()
+                    .and_then(|(_, v)| v.as_ref())
+                    .and_then(|v| v.get(col).copied())
+                    .unwrap_or(col)
+            } else {
+                col
+            }
+        } else {
+            col
+        };
         let wide = row.cells.get(col).is_some_and(|c| c.flags.contains(Flags::WIDE));
-        let width = if wide { 2.0 } else { 1.0 } * layout.cell_width;
-        let tx = layout.left(col);
+        let width = if wide { 2.0 } else { 1.0 } * cell_width;
+        let tx = self.padding[0] + visual_col as f32 * cell_width;
         let ty = self.padding[1] + cursor.row as f32 * cell_h;
         let target = [tx, ty, width, cell_h];
         self.cursor_rect = [tx, ty + self.scroll_offset, width, cell_h];
@@ -1983,12 +2258,13 @@ impl CellPipeline {
         let cursor_rgb = if self.secure_input { [0x2e, 0xcc, 0x71] } else { colors.palette.cursor };
         let mut color = colors.rgba(cursor_rgb);
         color[3] *= self.cursor_alpha;
+        let packed_cursor = pack_color(color);
         let stroke = (m.underline_thickness as f32).max((cell_h / 16.0).round()).max(1.0);
         let beam_w = if self.cursor_beam_width > 0.0 { self.cursor_beam_width } else { stroke.max(2.0) };
         let underline_h = if self.cursor_underline_height > 0.0 { self.cursor_underline_height } else { stroke * 2.0 };
 
         if !focused {
-            let alpha_outline = colors.rgba(cursor_rgb);
+            let alpha_outline = colors.rgba_u16(cursor_rgb);
             self.cursor_quads.extend_from_slice(&[
                 solid(gx, gy, gw, stroke, alpha_outline),
                 solid(gx, gy + gh - stroke, gw, stroke, alpha_outline),
@@ -1999,16 +2275,16 @@ impl CellPipeline {
         }
         match cursor.shape {
             CursorShape::Block => {
-                self.cursor_quads.push(solid(gx, gy, gw, gh, color));
+                self.cursor_quads.push(solid(gx, gy, gw, gh, packed_cursor));
                 if self.cursor_alpha >= 0.45 { [gx, gy, gx + gw, gy + gh] } else { NONE }
             }
             CursorShape::Beam => {
-                self.cursor_quads.push(solid(gx, gy, beam_w.min(gw), gh, color));
+                self.cursor_quads.push(solid(gx, gy, beam_w.min(gw), gh, packed_cursor));
                 NONE
             }
             CursorShape::Underline => {
                 let h = underline_h.min(gh);
-                self.cursor_quads.push(solid(gx, gy + gh - h, gw, h, color));
+                self.cursor_quads.push(solid(gx, gy + gh - h, gw, h, packed_cursor));
                 NONE
             }
         }
@@ -2043,57 +2319,102 @@ impl CellPipeline {
         Some(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * ease))
     }
 
-    fn glyph(&mut self, source: GlyphSource, fonts: &mut FontSystem) -> Option<GlyphEntry> {
+    fn glyph(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: GlyphSource,
+        fonts: &mut FontSystem,
+    ) -> Option<GlyphEntry> {
         if let Some(entry) = self.glyphs.get(&source) {
             return *entry;
         }
-        let raster = match source {
-            GlyphSource::Font(key, GlyphScale::ONE) => fonts.rasterize(key),
+        let max_atlas = self.max_atlas_size;
+        let entry = match source {
             GlyphSource::Font(key, scale) => {
-                let (x, y) = scale.factors();
-                fonts.rasterize_scaled(key, x, y)
+                let (sx, sy) = scale.factors();
+                let glyph = fonts.rasterize_scaled_ref(key, sx, sy);
+                match glyph {
+                    Some(g) if g.width > 0 && g.height > 0 => {
+                        let format = g.format;
+                        let (gw, gh, left, top, data) = (g.width, g.height, g.left, g.top, g.data);
+                        self.stage_atlas_glyph(device, queue, format, max_atlas, gw, gh, left, top, data)?
+                    }
+                    _ => None,
+                }
             }
             GlyphSource::Sprite(ch, scale) => {
-                let (x, y) = scale.factors();
-                fonts.sprite_scaled(ch, x, y)
+                let (sx, sy) = scale.factors();
+                match fonts.sprite_scaled(ch, sx, sy) {
+                    Some(g) if g.width > 0 && g.height > 0 => self.stage_atlas_glyph(
+                        device, queue, g.format, max_atlas, g.width, g.height, g.left, g.top, &g.data,
+                    )?,
+                    _ => None,
+                }
             }
-        };
-        let entry = match raster {
-            Some(glyph) if glyph.width > 0 && glyph.height > 0 => {
-                let atlas = match glyph.format {
-                    GlyphFormat::Mask => &mut self.mask_atlas,
-                    GlyphFormat::Color => &mut self.color_atlas,
-                };
-                let Some((x, y)) = atlas.allocate(glyph.width, glyph.height) else {
-                    self.atlas_full = Some(glyph.format);
-                    return None;
-                };
-                atlas.stage(x, y, glyph.width, glyph.height, &glyph.data);
-                Some(GlyphEntry {
-                    format: glyph.format,
-                    x,
-                    y,
-                    width: glyph.width,
-                    height: glyph.height,
-                    left: glyph.left,
-                    top: glyph.top,
-                })
-            }
-            _ => None,
         };
         self.glyphs.insert(source, entry);
         entry
     }
 
-    /// Writes the frame to the GPU. Returns whether it differs from the last frame
-    /// written; an unchanged frame is not written again.
+    /// Allocates and stages a glyph into the matching atlas, growing the atlas
+    /// non-destructively via GPU copy when space runs out below `max_atlas`.
+    /// Returns `None` only if the atlas is already at `max_atlas` and needs a full reset.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_atlas_glyph(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: GlyphFormat,
+        max_atlas: u32,
+        width: u32,
+        height: u32,
+        left: i32,
+        top: i32,
+        data: &[u8],
+    ) -> Option<Option<GlyphEntry>> {
+        let mut rebind = false;
+        let pos = {
+            let atlas = match format {
+                GlyphFormat::Mask => &mut self.mask_atlas,
+                GlyphFormat::Color => &mut self.color_atlas,
+            };
+            let mut allocated = atlas.allocate(width, height);
+            while allocated.is_none() && atlas.size() < max_atlas {
+                let next = (atlas.size() * 2).min(max_atlas);
+                log::debug!("{format:?} atlas full, growing non-destructively to {next}px");
+                atlas.grow(device, queue, next);
+                rebind = true;
+                allocated = atlas.allocate(width, height);
+            }
+            if let Some((x, y)) = allocated {
+                atlas.stage(x, y, width, height, data);
+                Some((x, y))
+            } else {
+                None
+            }
+        };
+        if rebind {
+            self.rebind(device);
+        }
+        let Some((x, y)) = pos else {
+            self.atlas_full = Some(format);
+            return None;
+        };
+        Some(Some(GlyphEntry { format, x, y, width, height, left, top }))
+    }
+
     /// Writes what changed to the GPU. Returns whether anything did.
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let mut changed = self.mask_atlas.flush(queue) | self.color_atlas.flush(queue);
         let layout = self.layout;
         let relayout = std::mem::take(&mut self.relayout);
         if relayout {
-            self.instance_buffer = create_instance_buffer(device, layout.len());
+            let need = layout.len().max(1);
+            if need > self.instance_buffer_cap || self.instance_buffer_cap > need.max(1024) * 4 {
+                self.instance_buffer = create_instance_buffer(device, need);
+                self.instance_buffer_cap = need;
+            }
             self.dirty.fill(true);
         }
         let write = |queue: &wgpu::Queue, buffer: &wgpu::Buffer, at: usize, instances: &[Instance]| {
@@ -2166,7 +2487,9 @@ impl CellPipeline {
     pub fn draw_backgrounds(&self, pass: &mut wgpu::RenderPass<'_>) {
         let layout = self.layout;
         let mut bound = false;
-        self.draw_rows(pass, layout.background_start(), layout.background, &mut bound);
+        if self.row_bg_quads > 0 {
+            self.draw_rows(pass, layout.background_start(), layout.background, &mut bound);
+        }
         let start = layout.cursor_start();
         self.draw(pass, start..start + self.uploaded_cursor.len(), &mut bound);
     }
@@ -2187,12 +2510,28 @@ impl CellPipeline {
         if rows == 0 || rows != self.rows.len() {
             return;
         }
+        let vp_w = self.uniforms.viewport[0].max(0.0) as u32;
+        let vp_h = self.uniforms.viewport[1].max(0.0) as u32;
+        let scissored = if self.scroll > 0.0 && vp_w > 0 && vp_h > 0 {
+            let y0 = (self.padding[1].round().max(0.0) as u32).min(vp_h);
+            let y1 = ((self.padding[1] + rows as f32 * self.metrics.height as f32).round().max(0.0) as u32).min(vp_h);
+            if y1 <= y0 {
+                return;
+            }
+            pass.set_scissor_rect(0, y0, vp_w, y1 - y0);
+            true
+        } else {
+            false
+        };
         let slots = |first: usize, end: usize| start + first * room..start + end * room;
         if self.overscan_shown {
             self.draw(pass, slots(0, 1), bound);
         }
         self.draw(pass, slots(1 + self.ring, 1 + rows), bound);
         self.draw(pass, slots(1, 1 + self.ring), bound);
+        if scissored {
+            pass.set_scissor_rect(0, 0, vp_w, vp_h);
+        }
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<usize>, bound: &mut bool) {
@@ -2253,10 +2592,30 @@ fn overlay_row(overlay: &Overlay, cols: usize) -> Row {
         }
         col += width;
     }
+    row.mark_occupied(col);
     row
 }
 
-fn glyph_instance(entry: &GlyphEntry, left: f32, top: f32, color: [f32; 4]) -> Instance {
+/// Coalesces horizontally adjacent decorations with identical style/geometry.
+#[inline]
+fn push_merged_decoration(out: &mut Vec<Instance>, inst: Instance) {
+    let check_from = out.len().saturating_sub(4);
+    for prev in &mut out[check_from..] {
+        if prev.kind == inst.kind
+            && prev.color == inst.color
+            && prev.pos[1] == inst.pos[1]
+            && prev.size[1] == inst.size[1]
+            && prev.uv == inst.uv
+            && (prev.pos[0] + prev.size[0] - inst.pos[0]).abs() < 0.5
+        {
+            prev.size[0] += inst.size[0];
+            return;
+        }
+    }
+    out.push(inst);
+}
+
+fn glyph_instance(entry: &GlyphEntry, left: f32, top: f32, color: [u16; 4]) -> Instance {
     Instance {
         pos: [left.round(), top.round()],
         size: [entry.width as f32, entry.height as f32],
@@ -2313,11 +2672,11 @@ fn should_draw_command_divider(prompt: i64, prev_prompt: Option<i64>, top_line: 
     prompt > top_line && prompt <= last_line && prev_prompt.is_none_or(|prev| prompt > prev + 1)
 }
 
-fn solid(x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) -> Instance {
+fn solid(x: f32, y: f32, width: f32, height: f32, color: [u16; 4]) -> Instance {
     Instance { pos: [x, y], size: [width, height], uv: [0.0; 4], color, kind: KIND_SOLID, born: 0 }
 }
 
-fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: [f32; 4]) -> Instance {
+fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32, color: [u16; 4]) -> Instance {
     let radius = radius.max(0.0).min(width.max(0.0) * 0.5).min(height.max(0.0) * 0.5);
     Instance {
         pos: [x, y],
@@ -2390,16 +2749,18 @@ mod tests {
     use super::*;
 
     fn row(text: &str) -> Row {
-        let mut row = Row::new(text.chars().count());
+        let len = text.chars().count();
+        let mut row = Row::new(len);
         for (cell, ch) in row.cells.iter_mut().zip(text.chars()) {
             cell.ch = ch;
         }
+        row.mark_occupied(len);
         row
     }
 
     #[test]
     fn rows_hanging_over_the_grid_are_cut_at_its_edges() {
-        let color = [1.0; 4];
+        let color = [u16::MAX; 4];
         let mut frame = vec![
             solid(0.0, 5.0, 10.0, 20.0, color),   // crosses the top
             solid(0.0, 30.0, 10.0, 20.0, color),  // inside
@@ -2433,7 +2794,7 @@ mod tests {
             pos: [0.0, -10.0],
             size: [4.0, 20.0],
             uv: [0.0, 100.0, 4.0, 120.0],
-            color: [1.0; 4],
+            color: [u16::MAX; 4],
             kind: KIND_MASK,
             born: 0,
         };
@@ -2454,7 +2815,7 @@ mod tests {
 
     #[test]
     fn rounded_clamps_radius_to_half_dimension() {
-        let inst = rounded(4.0, 6.0, 12.0, 8.0, 10.0, [1.0; 4]);
+        let inst = rounded(4.0, 6.0, 12.0, 8.0, 10.0, [u16::MAX; 4]);
         assert_eq!(inst.kind, KIND_ROUNDED);
         assert_eq!(inst.uv, [4.0, 0.0, 12.0, 8.0]);
     }
@@ -2561,6 +2922,43 @@ mod kani_proofs {
         assert!(s2 >= 1 && s2 <= rows);
         if s1 == s2 {
             assert_eq!(y1, y2);
+        }
+    }
+
+    /// Proves reverse GPU ring rotation preserves surviving slots on downward scroll,
+    /// and branchless WGSL ring wrap equals `(y + ring) % rows` for all valid inputs.
+    #[kani::proof]
+    fn reverse_ring_rotation_and_wgsl_wrap_are_exact() {
+        let rows: usize = kani::any();
+        let ring: usize = kani::any();
+        let shift: usize = kani::any();
+        let y: usize = kani::any();
+        kani::assume(rows > 0 && rows <= 512);
+        kani::assume(ring < rows && shift < rows && y < rows);
+        let raw = y + ring;
+        let wrapped = if raw >= rows { raw - rows } else { raw };
+        assert_eq!(wrapped, (y + ring) % rows);
+        assert_eq!(1 + wrapped, ring_slot(rows, ring, y));
+        let ring_down = (ring + rows - shift) % rows;
+        if y >= shift {
+            assert_eq!(ring_slot(rows, ring_down, y), ring_slot(rows, ring, y - shift));
+        }
+    }
+
+    /// Proves packed UNORM16 color scaling never overflows and maps 0 -> 0 and 255 -> u16::MAX.
+    #[kani::proof]
+    fn pack_rgb_linear_is_exact() {
+        let r: u8 = kani::any();
+        let g: u8 = kani::any();
+        let b: u8 = kani::any();
+        let a: u16 = kani::any();
+        let packed = pack_rgb([r, g, b], a, false);
+        assert_eq!(packed[0], u16::from(r) * 257);
+        assert_eq!(packed[1], u16::from(g) * 257);
+        assert_eq!(packed[2], u16::from(b) * 257);
+        assert_eq!(packed[3], a);
+        if r == 255 {
+            assert_eq!(packed[0], u16::MAX);
         }
     }
 }

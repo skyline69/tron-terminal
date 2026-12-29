@@ -506,6 +506,38 @@ pub(crate) fn fade_blink_alpha(elapsed: Duration, interval: Duration) -> f32 {
     }
 }
 
+/// Time until the smooth blink opacity changes again, and whether it is currently
+/// mid-transition (requiring vsync cadence) rather than resting on a flat hold.
+pub(crate) fn fade_blink_next_wake(
+    elapsed: Duration,
+    interval: Duration,
+    frame_interval: Duration,
+) -> (Duration, bool) {
+    // Exact integer nanoseconds: avoids float remainder drift and `from_secs_f64` edge cases.
+    // Cycle is `2 * half` where `half = max(interval, 50 ms)`.
+    // Hold solid: `[0, 0.4 * cycle)`, fade down: `[0.4, 0.7)`,
+    // hold hidden: `[0.7, 0.8)`, fade up: `[0.8, 1.0)`.
+    let half_ns = interval.as_nanos().max(50_000_000);
+    let cycle_ns = half_ns.saturating_mul(2);
+    let pos_ns = elapsed.as_nanos() % cycle_ns;
+    // Compare `pos * 10` against `4 * cycle`, `7 * cycle`, `8 * cycle` to avoid division rounding.
+    let solid_end = (cycle_ns / 10).saturating_mul(4);
+    let fade_down_end = (cycle_ns / 10).saturating_mul(7);
+    let hidden_end = (cycle_ns / 10).saturating_mul(8);
+    let remaining_ns = if pos_ns < solid_end {
+        solid_end - pos_ns
+    } else if pos_ns < fade_down_end {
+        return (frame_interval, true);
+    } else if pos_ns < hidden_end {
+        hidden_end - pos_ns
+    } else {
+        return (frame_interval, true);
+    };
+    let until_fade = Duration::from_nanos(remaining_ns.min(u128::from(u64::MAX)) as u64);
+    let delay = until_fade.max(frame_interval);
+    (delay, delay <= frame_interval)
+}
+
 /// Returns true for keys that typically submit a command or clear/reset the prompt.
 pub(crate) fn is_cursor_reset_key(key: &Key, bytes: &[u8]) -> bool {
     matches!(key, Key::Named(NamedKey::Enter)) || matches!(bytes, [0x03] | [0x04] | [0x0c])
@@ -916,15 +948,21 @@ pub(crate) fn window_size(cols: usize, rows: usize, metrics: CellMetrics) -> Win
 /// The app icon, for compositors that take it from the window, like KDE Plasma
 /// on Wayland and X11 window managers. Others find it through the desktop entry.
 pub(crate) fn window_icon() -> Option<Icon> {
-    const PNG: &[u8] = include_bytes!("../../../dist/dev.tron.Terminal.png");
-    let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
-    let mut rgba = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut rgba).ok()?;
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    rgba.truncate(info.buffer_size());
-    RgbaIcon::new(rgba, info.width, info.height).ok().map(Icon::from)
+    static DECODED: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    let (rgba, width, height) = DECODED
+        .get_or_init(|| {
+            const PNG: &[u8] = include_bytes!("../../../dist/dev.tron.Terminal.png");
+            let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
+            let mut rgba = vec![0; reader.output_buffer_size()?];
+            let info = reader.next_frame(&mut rgba).ok()?;
+            if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+                return None;
+            }
+            rgba.truncate(info.buffer_size());
+            Some((rgba, info.width, info.height))
+        })
+        .as_ref()?;
+    RgbaIcon::new(rgba.clone(), *width, *height).ok().map(Icon::from)
 }
 
 #[cfg(kani)]
@@ -952,6 +990,24 @@ mod kani_proofs {
         if let Some((dir, count)) = accumulate_mouse_wheel(&mut acc, delta, precise) {
             assert!(dir == 1 || dir == -1);
             assert!((1..=MAX_MOUSE_WHEEL_BURST).contains(&count));
+        }
+    }
+
+    /// Proves `fade_blink_next_wake` never panics and always advances by at least `frame_interval`.
+    #[kani::proof]
+    fn fade_blink_next_wake_is_bounded_and_never_panics() {
+        let elapsed_ms: u64 = kani::any();
+        let interval_ms: u64 = kani::any();
+        let frame_ms: u64 = kani::any();
+        kani::assume(elapsed_ms <= 60_000);
+        kani::assume((50..=5_000).contains(&interval_ms));
+        kani::assume((1..=100).contains(&frame_ms));
+        let frame = Duration::from_millis(frame_ms);
+        let (delay, vsync) =
+            fade_blink_next_wake(Duration::from_millis(elapsed_ms), Duration::from_millis(interval_ms), frame);
+        assert!(delay >= frame);
+        if delay > frame {
+            assert!(!vsync);
         }
     }
 }

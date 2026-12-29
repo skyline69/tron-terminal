@@ -151,8 +151,8 @@ fn is_monospace_descriptor(descriptor: &CTFontDescriptor) -> bool {
 pub(crate) struct CoreTextFace {
     /// Cached `CTFontDescriptor` for `(blob, index, variations)`. `Some(None)` marks failure.
     descriptor: Option<Option<CFRetained<CTFontDescriptor>>>,
-    /// Cached `CTFont` for the most recent `(size_px, scale_x, scale_y, skew)` parameters.
-    font: Option<([u32; 4], CFRetained<CTFont>)>,
+    /// Cached `CTFont` and color-glyph trait for the most recent `(size_px, scale_x, scale_y, skew)`.
+    font: Option<([u32; 4], CFRetained<CTFont>, bool)>,
 }
 
 impl CoreTextFace {
@@ -167,11 +167,11 @@ impl CoreTextFace {
         scale_x: f32,
         scale_y: f32,
         skew: Option<f32>,
-    ) -> Option<&CTFont> {
+    ) -> Option<(&CTFont, bool)> {
         let descriptor = self.descriptor.get_or_insert_with(|| descriptor_for_face(path, data, index, variations));
         let descriptor = descriptor.as_ref()?;
         let key = [size_px.to_bits(), scale_x.to_bits(), scale_y.to_bits(), skew.unwrap_or(0.0).to_bits()];
-        let reuse = self.font.as_ref().is_some_and(|(cached, _)| *cached == key);
+        let reuse = self.font.as_ref().is_some_and(|(cached, _, _)| *cached == key);
         if !reuse {
             let stretch = f64::from(scale_x / scale_y);
             let shear = skew.map_or(0.0, |deg| f64::from(deg).to_radians().tan());
@@ -180,9 +180,11 @@ impl CoreTextFace {
             let matrix_ptr = if has_matrix { ptr::from_ref(&matrix) } else { ptr::null() };
             // SAFETY: `descriptor` is valid and `matrix_ptr` is null or points to `matrix`.
             let ct_font = unsafe { CTFont::with_font_descriptor(descriptor, f64::from(size_px * scale_y), matrix_ptr) };
-            self.font = Some((key, ct_font));
+            // SAFETY: `ct_font` is a valid Core Text font.
+            let is_color = unsafe { ct_font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
+            self.font = Some((key, ct_font, is_color));
         }
-        self.font.as_ref().map(|(_, font)| font.as_ref())
+        self.font.as_ref().map(|(_, font, is_color)| (font.as_ref(), *is_color))
     }
 }
 
@@ -336,9 +338,7 @@ impl CgRasterizer {
         embolden: bool,
         thicken: f32,
     ) -> Option<RasterizedGlyph> {
-        let font = ct_face.font(path, data, index, variations, size_px, scale_x, scale_y, skew)?;
-        // SAFETY: `font` is a valid Core Text font.
-        let is_color = unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs);
+        let (font, is_color) = ct_face.font(path, data, index, variations, size_px, scale_x, scale_y, skew)?;
         let mut glyph = glyph_id;
         let mut bounds = CGRect::ZERO;
         // SAFETY: `glyph` and `bounds` each point to 1 valid element.

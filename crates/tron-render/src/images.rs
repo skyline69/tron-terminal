@@ -9,7 +9,7 @@ use tron_core::{Image, Snapshot};
 use tron_font::CellMetrics;
 
 #[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
+#[derive(Copy, Clone, Pod, Zeroable, PartialEq)]
 struct ImageInstance {
     pos: [f32; 2],
     size: [f32; 2],
@@ -92,6 +92,16 @@ struct GpuImage {
     bind_group: wgpu::BindGroup,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PreparedKey {
+    graphics_generation: u64,
+    top_line: i64,
+    alt_screen: bool,
+    cell_size: [u32; 2],
+    padding_bits: [u32; 2],
+    rows: usize,
+}
+
 pub struct ImagePipeline {
     pipeline: wgpu::RenderPipeline,
     texture_layout: wgpu::BindGroupLayout,
@@ -100,12 +110,17 @@ pub struct ImagePipeline {
     sampler: wgpu::Sampler,
     textures: HashMap<u32, GpuImage>,
     instances: Vec<ImageInstance>,
+    uploaded_instances: Vec<ImageInstance>,
+    uploaded_viewport: Option<[f32; 2]>,
+    uploaded_bg: Option<([f32; 2], u64)>,
+    last_prepared: Option<PreparedKey>,
     layers: [Vec<(u32, u32)>; 3],
     buffer: wgpu::Buffer,
     capacity: usize,
     scratch: Vec<u8>,
     background: Option<BackgroundImage>,
     background_generation: u64,
+    textures_updated: bool,
 }
 
 impl ImagePipeline {
@@ -205,12 +220,17 @@ impl ImagePipeline {
             sampler,
             textures: HashMap::default(),
             instances: Vec::new(),
+            uploaded_instances: Vec::new(),
+            uploaded_viewport: None,
+            uploaded_bg: None,
+            last_prepared: None,
             layers: Default::default(),
             buffer: create_buffer(device, capacity),
             capacity,
             scratch: Vec::new(),
             background: None,
             background_generation: 0,
+            textures_updated: false,
         }
     }
 
@@ -237,17 +257,13 @@ impl ImagePipeline {
             return;
         }
         let opacity = data.opacity.clamp(0.0, 1.0);
-        let pixels: Vec<u8> = data
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| {
-                let a = (f32::from(p[3]) * opacity).round().clamp(0.0, 255.0) as u16;
-                let scale = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
-                [scale(p[0]), scale(p[1]), scale(p[2]), a as u8]
-            })
-            .collect();
+        let chunks = data.rgba.as_chunks::<4>().0;
+        let mut pixels = Vec::with_capacity(chunks.len() * 4);
+        for p in chunks {
+            let a = (f32::from(p[3]) * opacity).round().clamp(0.0, 255.0) as u16;
+            let scale = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+            pixels.extend_from_slice(&[scale(p[0]), scale(p[1]), scale(p[2]), a as u8]);
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("background image"),
             size: wgpu::Extent3d { width: data.width, height: data.height, depth_or_array_layers: 1 },
@@ -296,6 +312,20 @@ impl ImagePipeline {
         padding: [f32; 2],
         srgb: bool,
     ) {
+        let has_virtual = snapshot.placements.iter().any(|p| p.virtual_placement);
+        let any_damaged = has_virtual && snapshot.damaged.iter().any(|&d| d);
+        let prep_key = PreparedKey {
+            graphics_generation: snapshot.graphics_generation,
+            top_line: snapshot.top_line,
+            alt_screen: snapshot.alt_screen,
+            cell_size: [metrics.width, metrics.height],
+            padding_bits: [padding[0].to_bits(), padding[1].to_bits()],
+            rows: snapshot.rows(),
+        };
+        if !any_damaged && self.last_prepared == Some(prep_key) {
+            return;
+        }
+        self.last_prepared = Some(prep_key);
         self.instances.clear();
         for layer in &mut self.layers {
             layer.clear();
@@ -355,12 +385,13 @@ impl ImagePipeline {
         }
 
         // Unicode placeholders: each cell shows one tile of a virtual placement.
-        if !snapshot.placements.iter().any(|p| p.virtual_placement) {
+        if !has_virtual {
             return;
         }
         for (y, row) in snapshot.rows.iter().enumerate() {
             let mut previous = None;
-            for (x, cell) in row.cells.iter().enumerate() {
+            let end = row.occupied().min(row.cells.len());
+            for (x, cell) in row.cells[..end].iter().enumerate() {
                 let underline_color = snapshot.extended(cell.extended).underline_color;
                 let Some(tile) = placeholder_cell(cell, underline_color, row.combining(x), previous) else {
                     previous = None;
@@ -456,12 +487,14 @@ impl ImagePipeline {
         let pixels: &[u8] = if image.opaque {
             &image.rgba
         } else {
+            let chunks = image.rgba.as_chunks::<4>().0;
             self.scratch.clear();
-            self.scratch.extend(image.rgba.as_chunks::<4>().0.iter().flat_map(|p| {
+            self.scratch.reserve(chunks.len() * 4);
+            for p in chunks {
                 let a = u16::from(p[3]);
                 let scale = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
-                [scale(p[0]), scale(p[1]), scale(p[2]), p[3]]
-            }));
+                self.scratch.extend_from_slice(&[scale(p[0]), scale(p[1]), scale(p[2]), p[3]]);
+            }
             &self.scratch
         };
         let gpu = self.textures.get_mut(&image.id).expect("texture inserted above");
@@ -481,11 +514,7 @@ impl ImagePipeline {
             wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 },
         );
         gpu.generation = image.generation;
-    }
-
-    /// Whether no image is placed on the screen.
-    pub fn is_empty(&self) -> bool {
-        self.instances.is_empty()
+        self.textures_updated = true;
     }
 
     /// Image quads in the prepared frame.
@@ -493,23 +522,39 @@ impl ImagePipeline {
         self.instances.len()
     }
 
-    pub fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, viewport: [f32; 2]) {
-        if !self.instances.is_empty() || self.background.is_some() {
+    /// Uploads changed image uniforms/instances to the GPU. Returns whether anything changed.
+    pub fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, viewport: [f32; 2]) -> bool {
+        let mut changed = std::mem::take(&mut self.textures_updated);
+        if (!self.instances.is_empty() || self.background.is_some()) && self.uploaded_viewport != Some(viewport) {
             queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&[viewport[0], viewport[1], 0.0, 0.0]));
+            self.uploaded_viewport = Some(viewport);
+            changed = true;
         }
         if let Some(bg) = &self.background {
-            let (pos, size, uv) = background_image_quad(bg.size, viewport, bg.fit);
-            let instance = ImageInstance { pos, size, uv };
-            queue.write_buffer(&bg.buffer, 0, bytemuck::bytes_of(&instance));
+            let key = (viewport, self.background_generation);
+            if self.uploaded_bg != Some(key) {
+                let (pos, size, uv) = background_image_quad(bg.size, viewport, bg.fit);
+                let instance = ImageInstance { pos, size, uv };
+                queue.write_buffer(&bg.buffer, 0, bytemuck::bytes_of(&instance));
+                self.uploaded_bg = Some(key);
+                changed = true;
+            }
+        } else if self.uploaded_bg.is_some() {
+            self.uploaded_bg = None;
+            changed = true;
         }
-        if self.instances.is_empty() {
-            return;
+        if self.instances != self.uploaded_instances {
+            if !self.instances.is_empty() {
+                if self.instances.len() > self.capacity {
+                    self.capacity = self.instances.len().next_power_of_two();
+                    self.buffer = create_buffer(device, self.capacity);
+                }
+                queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.instances));
+            }
+            self.uploaded_instances.clone_from(&self.instances);
+            changed = true;
         }
-        if self.instances.len() > self.capacity {
-            self.capacity = self.instances.len().next_power_of_two();
-            self.buffer = create_buffer(device, self.capacity);
-        }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.instances));
+        changed
     }
 
     pub fn draw_background(&self, pass: &mut wgpu::RenderPass<'_>) {

@@ -1,13 +1,31 @@
 //! Themes and shaders the startup screen offers, with what it needs to show them.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use tron_config::{BUILTIN_SHADERS, Colors, Config, Paths};
+use tron_config::{BUILTIN_SHADERS, BUILTIN_THEMES, Colors, Config, Paths};
+
+enum ThemeSource {
+    Builtin(&'static str),
+    Loaded(Colors),
+}
 
 pub struct Theme {
     pub name: String,
-    pub colors: Colors,
     pub builtin: bool,
+    source: ThemeSource,
+    colors: OnceLock<Colors>,
+}
+
+impl Theme {
+    /// Theme colors, parsed lazily on first access for built-in themes.
+    pub fn colors(&self) -> &Colors {
+        self.colors.get_or_init(|| match &self.source {
+            ThemeSource::Loaded(colors) => colors.clone(),
+            ThemeSource::Builtin(text) => tron_config::parse_theme(text).unwrap_or_default(),
+        })
+    }
 }
 
 pub struct Shader {
@@ -68,6 +86,21 @@ fn installed_monospace() -> Vec<String> {
     tron_font::monospace_families()
 }
 
+fn shader_metadata(source: Option<&str>) -> (Motion, String) {
+    let motion = match source {
+        Some(s) if s.contains("tron.cursor_change_time") || s.contains("tron.previous_cursor") => {
+            Motion::AfterCursorMoves
+        }
+        Some(s) if s.contains("tron.time") || s.contains("tron.frame") => Motion::EveryFrame,
+        _ => Motion::OnChanges,
+    };
+    let description = source
+        .and_then(|s| s.lines().find_map(|line| line.trim().strip_prefix("//")))
+        .map(|line| line.trim().to_owned())
+        .unwrap_or_default();
+    (motion, description)
+}
+
 impl Catalog {
     /// Reads the catalog for tron's configuration directory, as passed by tron.
     pub fn load() -> Self {
@@ -80,40 +113,96 @@ impl Catalog {
     }
 
     pub fn for_paths(paths: Option<Paths>) -> Self {
-        let builtin_themes: Vec<&str> = tron_config::BUILTIN_THEMES.iter().map(|(name, _)| *name).collect();
-        let themes = tron_config::theme_names(paths.as_ref())
-            .into_iter()
-            .filter_map(|name| {
-                let config = Config { theme: Some(name.clone()), ..Config::default() };
-                let colors = config.colors(paths.as_ref()).ok()?;
-                Some(Theme { builtin: builtin_themes.contains(&name.as_str()), name, colors })
-            })
-            .collect();
-        let shaders = tron_config::shader_names(paths.as_ref())
-            .into_iter()
-            .map(|file| {
-                let config = Config {
-                    shader: tron_config::ShaderConfig { files: vec![file.clone()], ..Default::default() },
-                    ..Config::default()
-                };
-                let source = config.shader_sources(paths.as_ref()).pop().and_then(Result::ok).map(|s| s.source);
-                let motion = match source.as_deref() {
-                    Some(s) if s.contains("tron.cursor_change_time") || s.contains("tron.previous_cursor") => {
-                        Motion::AfterCursorMoves
-                    }
-                    Some(s) if s.contains("tron.time") || s.contains("tron.frame") => Motion::EveryFrame,
-                    _ => Motion::OnChanges,
-                };
-                let description = source
-                    .as_deref()
-                    .and_then(|s| s.lines().find_map(|line| line.trim().strip_prefix("//")))
-                    .map(|line| line.trim().to_owned())
-                    .unwrap_or_default();
-                let builtin = BUILTIN_SHADERS.iter().any(|(name, _)| *name == file)
-                    && paths.as_ref().is_none_or(|p| !p.shaders_dir.join(&file).exists());
-                Shader { file, description, builtin, motion }
-            })
-            .collect();
+        let builtin_themes: HashMap<&str, &'static str> = BUILTIN_THEMES.iter().copied().collect();
+        let mut user_theme_files: HashMap<String, PathBuf> = HashMap::new();
+        let mut user_theme_names: Vec<String> = Vec::new();
+        if let Some(entries) = paths.as_ref().and_then(|p| std::fs::read_dir(&p.themes_dir).ok()) {
+            for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+                if path.extension().is_some_and(|e| e == "toml")
+                    && let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                {
+                    user_theme_names.push(stem.clone());
+                    user_theme_files.insert(stem, path);
+                }
+            }
+            user_theme_names.sort();
+            user_theme_names.dedup();
+        }
+
+        let mut themes = Vec::with_capacity(BUILTIN_THEMES.len() + user_theme_names.len());
+        let mut seen_themes: HashSet<&str> = HashSet::with_capacity(BUILTIN_THEMES.len());
+        for &(name, text) in BUILTIN_THEMES {
+            if !seen_themes.insert(name) {
+                continue;
+            }
+            if let Some(path) = user_theme_files.get(name) {
+                let Ok(file_text) = std::fs::read_to_string(path) else { continue };
+                let Ok(colors) = tron_config::parse_theme(&file_text) else { continue };
+                themes.push(Theme {
+                    name: name.to_owned(),
+                    builtin: true,
+                    source: ThemeSource::Loaded(colors),
+                    colors: OnceLock::new(),
+                });
+            } else {
+                themes.push(Theme {
+                    name: name.to_owned(),
+                    builtin: true,
+                    source: ThemeSource::Builtin(text),
+                    colors: OnceLock::new(),
+                });
+            }
+        }
+        for name in user_theme_names {
+            if builtin_themes.contains_key(name.as_str()) {
+                continue;
+            }
+            let Some(path) = user_theme_files.get(&name) else { continue };
+            let Ok(file_text) = std::fs::read_to_string(path) else { continue };
+            let Ok(colors) = tron_config::parse_theme(&file_text) else { continue };
+            themes.push(Theme { name, builtin: false, source: ThemeSource::Loaded(colors), colors: OnceLock::new() });
+        }
+
+        let builtin_shaders: HashMap<&str, &'static str> = BUILTIN_SHADERS.iter().copied().collect();
+        let mut user_shader_files: HashMap<String, PathBuf> = HashMap::new();
+        let mut user_shader_names: Vec<String> = Vec::new();
+        if let Some(entries) = paths.as_ref().and_then(|p| std::fs::read_dir(&p.shaders_dir).ok()) {
+            for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+                if path.extension().is_some_and(|e| e == "wgsl")
+                    && let Some(stem) = path.file_stem().map(|s| format!("{}.wgsl", s.to_string_lossy()))
+                {
+                    user_shader_names.push(stem.clone());
+                    user_shader_files.insert(stem, path);
+                }
+            }
+            user_shader_names.sort();
+            user_shader_names.dedup();
+        }
+
+        let mut shaders = Vec::with_capacity(BUILTIN_SHADERS.len() + user_shader_names.len());
+        let mut seen_shaders: HashSet<&str> = HashSet::with_capacity(BUILTIN_SHADERS.len());
+        for &(file, builtin_src) in BUILTIN_SHADERS {
+            if !seen_shaders.insert(file) {
+                continue;
+            }
+            if let Some(path) = user_shader_files.get(file) {
+                let source = std::fs::read_to_string(path).ok();
+                let (motion, description) = shader_metadata(source.as_deref());
+                shaders.push(Shader { file: file.to_owned(), description, builtin: false, motion });
+            } else {
+                let (motion, description) = shader_metadata(Some(builtin_src));
+                shaders.push(Shader { file: file.to_owned(), description, builtin: true, motion });
+            }
+        }
+        for file in user_shader_names {
+            if builtin_shaders.contains_key(file.as_str()) {
+                continue;
+            }
+            let source = user_shader_files.get(&file).and_then(|p| std::fs::read_to_string(p).ok());
+            let (motion, description) = shader_metadata(source.as_deref());
+            shaders.push(Shader { file, description, builtin: false, motion });
+        }
+
         let config = paths.as_ref().and_then(|p| Config::load(p).ok()).unwrap_or_default();
         Self { paths, config, themes, shaders }
     }
@@ -134,7 +223,7 @@ mod tests {
         std::fs::write(paths.shaders_dir.join("wobble.wgsl"), "// Wobbles.\nfn shade() {}").unwrap();
         let catalog = Catalog::for_paths(Some(paths));
         let paper = catalog.themes.iter().find(|t| t.name == "paper").unwrap();
-        assert!(!paper.builtin && paper.colors.background.to_array() == [255, 255, 255]);
+        assert!(!paper.builtin && paper.colors().background.to_array() == [255, 255, 255]);
         assert!(catalog.themes.iter().any(|t| t.name == "dracula" && t.builtin));
         let crt = catalog.shaders.iter().find(|s| s.file == "crt.wgsl").unwrap();
         assert!(crt.builtin && crt.description.starts_with("CRT look"));

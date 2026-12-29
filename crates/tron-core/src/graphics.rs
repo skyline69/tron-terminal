@@ -10,11 +10,12 @@
 
 mod diacritics;
 
-use std::collections::HashMap;
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use foldhash::{HashMap, HashMapExt};
 
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -41,7 +42,7 @@ pub const PLACEHOLDER: char = '\u{10EEEE}';
 
 #[derive(Clone)]
 pub struct Frame {
-    pub rgba: Arc<[u8]>,
+    pub rgba: Arc<Vec<u8>>,
     pub gap_ms: u32,
 }
 
@@ -63,7 +64,7 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     /// Pixels of the frame currently shown.
-    pub rgba: Arc<[u8]>,
+    pub rgba: Arc<Vec<u8>>,
     /// Changes whenever the shown pixels change.
     pub generation: u64,
     /// Every pixel is fully opaque.
@@ -500,7 +501,7 @@ impl Graphics {
             }
             _ => return Err("EINVAL:unknown transmission medium".into()),
         };
-        let raw = if control.compressed {
+        let mut raw = if control.compressed {
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, MAX_TRANSFER)
                 .map_err(|_| "EINVAL:zlib decompression failed".to_string())?
         } else {
@@ -519,11 +520,11 @@ impl Graphics {
                     return Err("ENODATA:insufficient image data".into());
                 }
                 let (rgba, opaque) = if bpp == 4 {
-                    let rgba = raw[..pixels * 4].to_vec();
-                    let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
-                    (rgba, opaque)
+                    raw.truncate(pixels * 4);
+                    let opaque = raw.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+                    (raw, opaque)
                 } else {
-                    (raw[..pixels * 3].as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(), true)
+                    (rgb_to_rgba(&raw[..pixels * 3]), true)
                 };
                 Ok(Decoded { width, height, rgba, opaque })
             }
@@ -537,7 +538,7 @@ impl Graphics {
 
     fn store(&mut self, id: u32, number: u32, decoded: Decoded, anonymous: bool) {
         let generation = self.next_image_generation();
-        let rgba: Arc<[u8]> = decoded.rgba.into();
+        let rgba = Arc::new(decoded.rgba);
         let image = Image {
             id,
             number,
@@ -616,7 +617,7 @@ impl Graphics {
             image.frames[0].gap_ms = first_gap;
             for (rgba, gap_ms) in frames {
                 self.memory += rgba.len();
-                image.frames.push(Frame { rgba: rgba.into(), gap_ms });
+                image.frames.push(Frame { rgba: Arc::new(rgba), gap_ms });
             }
             if image.frames.len() > 1 {
                 image.state = AnimationState::Running;
@@ -861,7 +862,7 @@ impl Graphics {
                 composite(to, from, replace);
             }
         }
-        image.frames[dest - 1].rgba = canvas.into();
+        image.frames[dest - 1].rgba = Arc::new(canvas);
         if dest - 1 == image.current {
             image.rgba = image.frames[dest - 1].rgba.clone();
             image.generation = generation;
@@ -909,7 +910,7 @@ impl Graphics {
         } else {
             DEFAULT_GAP_MS
         };
-        let frame = Frame { rgba: canvas.into(), gap_ms };
+        let frame = Frame { rgba: Arc::new(canvas), gap_ms };
         if edit > 0 && edit <= count {
             let keep_gap = image.frames[edit - 1].gap_ms;
             image.frames[edit - 1] = Frame { gap_ms: if control.z == 0 { keep_gap } else { gap_ms }, ..frame };
@@ -1263,19 +1264,23 @@ impl Graphics {
                 let y0 = ry0.min(h);
                 let y1 = ry1.min(h);
                 if x0 < x1 && y0 < y1 {
-                    let mut rgba = image.rgba.to_vec();
+                    // Drop the duplicate Arc reference in `frames[current]` so `Arc::make_mut`
+                    // mutates in place without copying when no snapshot holds this image.
+                    let had_frame = image.frames.get(image.current).is_some_and(|f| Arc::ptr_eq(&f.rgba, &image.rgba));
+                    if had_frame {
+                        image.frames[image.current].rgba = Arc::new(Vec::new());
+                    }
+                    let rgba = Arc::make_mut(&mut image.rgba);
                     for y in y0..y1 {
                         let start = ((y * w + x0) * 4) as usize;
                         let end = ((y * w + x1) * 4) as usize;
                         rgba[start..end].fill(0);
                     }
                     now_empty = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+                    if had_frame {
+                        image.frames[image.current].rgba = image.rgba.clone();
+                    }
                     if !now_empty {
-                        let arc: Arc<[u8]> = rgba.into();
-                        image.rgba = arc.clone();
-                        if let Some(frame) = image.frames.get_mut(image.current) {
-                            frame.rgba = arc;
-                        }
                         image.opaque = false;
                         self.image_generation += 1;
                         image.generation = self.image_generation;
@@ -1640,14 +1645,38 @@ fn decode_png(data: &[u8]) -> Result<Decoded, String> {
             let opaque = buffer.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
             (buffer, opaque)
         }
-        png::ColorType::Rgb => (buffer.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(), true),
-        png::ColorType::GrayscaleAlpha => {
-            (buffer.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(), false)
-        }
-        png::ColorType::Grayscale => (buffer.iter().flat_map(|&g| [g, g, g, 255]).collect(), true),
+        png::ColorType::Rgb => (rgb_to_rgba(&buffer), true),
+        png::ColorType::GrayscaleAlpha => (gray_alpha_to_rgba(&buffer), false),
+        png::ColorType::Grayscale => (gray_to_rgba(&buffer), true),
         png::ColorType::Indexed => return Err("EINVAL:unexpanded palette PNG".into()),
     };
     Ok(Decoded { width, height, rgba, opaque })
+}
+
+fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+    let chunks = rgb.as_chunks::<3>().0;
+    let mut out = Vec::with_capacity(chunks.len() * 4);
+    for p in chunks {
+        out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+    }
+    out
+}
+
+fn gray_alpha_to_rgba(ga: &[u8]) -> Vec<u8> {
+    let chunks = ga.as_chunks::<2>().0;
+    let mut out = Vec::with_capacity(chunks.len() * 4);
+    for p in chunks {
+        out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+    }
+    out
+}
+
+fn gray_to_rgba(gray: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(gray.len() * 4);
+    for &g in gray {
+        out.extend_from_slice(&[g, g, g, 255]);
+    }
+    out
 }
 
 #[cfg(test)]

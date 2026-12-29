@@ -154,7 +154,7 @@ fn rgb(color: Rgb) -> Color {
 
 /// Palette swatches and a sample terminal session in the theme's colors.
 pub fn draw_theme_preview(frame: &mut Frame, area: Rect, theme: &Theme, chosen: bool) {
-    let colors = &theme.colors;
+    let colors = theme.colors();
     let [title, _, normal, bright, _, sample] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),

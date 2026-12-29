@@ -20,7 +20,7 @@ mod post;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tron_core::{Point, Progress, Snapshot};
@@ -200,13 +200,14 @@ pub(crate) const QOS_UTILITY: u32 = 0x11;
 pub(crate) const QOS_BACKGROUND: u32 = 0x09;
 
 /// Compiled pipelines kept on disk, so later launches skip shader compilation.
+#[derive(Clone)]
 struct PipelineCacheFile {
     cache: wgpu::PipelineCache,
     path: PathBuf,
-    /// Size of the data loaded at startup, to skip saving an unchanged cache.
-    loaded_len: usize,
+    /// Size of the data last loaded or saved, to skip redundant disk writes.
+    saved_len: Arc<AtomicUsize>,
     /// The last save, which holds the cache and with it the device.
-    saving: Option<std::thread::JoinHandle<()>>,
+    saving: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl PipelineCacheFile {
@@ -229,18 +230,23 @@ impl PipelineCacheFile {
                 fallback: true,
             })
         };
-        Some(Self { cache, path, loaded_len: data.map_or(0, |d| d.len()), saving: None })
+        Some(Self {
+            cache,
+            path,
+            saved_len: Arc::new(AtomicUsize::new(data.map_or(0, |d| d.len()))),
+            saving: Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
     /// Writes the cache on a background thread when it grew.
     fn save(&mut self) {
         // One save at a time: both write the same temporary file.
         self.wait();
-        let (cache, path, loaded_len) = (self.cache.clone(), self.path.clone(), self.loaded_len);
+        let (cache, path, saved_len) = (self.cache.clone(), self.path.clone(), self.saved_len.clone());
         let spawned = std::thread::Builder::new().name("pipeline-cache".into()).spawn(move || {
             set_thread_qos(QOS_BACKGROUND);
             let Some(data) = cache.get_data() else { return };
-            if data.len() == loaded_len {
+            if data.len() == saved_len.load(Ordering::Acquire) {
                 return;
             }
             let write = || -> std::io::Result<()> {
@@ -252,18 +258,26 @@ impl PipelineCacheFile {
                 std::fs::rename(&temp, &path)
             };
             match write() {
-                Ok(()) => log::debug!("saved pipeline cache to {}", path.display()),
+                Ok(()) => {
+                    saved_len.store(data.len(), Ordering::Release);
+                    log::debug!("saved pipeline cache to {}", path.display());
+                }
                 Err(error) => log::debug!("cannot save pipeline cache: {error}"),
             }
         });
         match spawned {
-            Ok(thread) => self.saving = Some(thread),
+            Ok(thread) => {
+                if let Ok(mut guard) = self.saving.lock() {
+                    *guard = Some(thread);
+                }
+            }
             Err(error) => log::debug!("cannot save pipeline cache: {error}"),
         }
     }
 
     fn wait(&mut self) {
-        if let Some(thread) = self.saving.take() {
+        let handle = self.saving.lock().ok().and_then(|mut g| g.take());
+        if let Some(thread) = handle {
             let _ = thread.join();
         }
     }
@@ -273,7 +287,9 @@ impl Drop for PipelineCacheFile {
     /// A save still running when `main` returns would release the device during
     /// the driver's exit handlers, like the shader compiler (see `compile.rs`).
     fn drop(&mut self) {
-        self.wait();
+        if Arc::strong_count(&self.saving) == 1 {
+            self.wait();
+        }
     }
 }
 
@@ -395,7 +411,13 @@ pub struct Renderer {
     /// What the frame on screen was presented with. `None` when it is unknown, like
     /// after the surface was configured, which discards the presented contents.
     presented: Option<PresentedKey>,
-    images: ImagePipeline,
+    /// True on compositors that retain the last committed buffer (macOS Core Animation,
+    /// Linux Wayland), allowing unchanged frames to skip presenting.
+    keeps_presented_frame: bool,
+    /// True when the surface supports `COPY_DST` for direct history blits.
+    surface_copy_dst: bool,
+    /// Lazily initialized on first Kitty/Sixel/background image use to speed up cold startup.
+    images: Option<ImagePipeline>,
     post: PostChain,
     /// The startup screen's own chain, after the user's shaders.
     startup: PostChain,
@@ -474,9 +496,18 @@ struct PresentedKey {
 }
 
 /// Whether the window keeps showing the last presented frame until the next one.
-/// Core Animation keeps a layer's contents. An X11 server without a compositor
-/// does not, and asks for a redraw when a covered window shows again.
-const KEEPS_PRESENTED_FRAME: bool = cfg!(target_os = "macos");
+/// Core Animation and Wayland compositors keep committed buffers; uncomposited
+/// X11 servers do not and ask for a redraw when an uncovered window shows again.
+fn keeps_presented_frame() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+}
 
 /// Mailbox where available: frames are paced by tron, never blocking on vsync.
 #[cfg(not(target_os = "macos"))]
@@ -601,6 +632,10 @@ impl Renderer {
             surface.get_default_config(&adapter, width.max(1), height.max(1)).ok_or(RenderError::Unsupported)?;
         config.format = format;
         config.view_formats.clear();
+        let surface_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
+        if surface_copy_dst {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
         config.present_mode = present_mode(&caps.present_modes, false);
         config.alpha_mode = alpha_mode(&caps.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
         config.desired_maximum_frame_latency = 1;
@@ -617,13 +652,10 @@ impl Renderer {
         let effective = centered_padding(config.width, config.height, metrics, padding, 0.0, true);
         let cells = CellPipeline::new(&device, format, metrics, effective, cache);
         log::debug!("gpu init: cell pipeline after {:?}", started.elapsed());
-        let images = ImagePipeline::new(&device, format, cache);
-        log::debug!("gpu init: image pipeline after {:?}", started.elapsed());
         let layouts = Layouts::new(&device, format, cache);
-        let mut post = PostChain::new(&device, &layouts);
+        let post = PostChain::new(&device, &layouts);
         let startup = PostChain::new(&device, &layouts);
         let compiler = Compiler::new(device.clone(), layouts);
-        post.resize(&device, config.width, config.height);
         log::debug!("gpu init: post chain after {:?}", started.elapsed());
         if let Some(cache) = &mut pipeline_cache {
             cache.save();
@@ -636,6 +668,8 @@ impl Renderer {
             cursor_snap_forced: false,
             drawn_terminal: None,
             presented: None,
+            keeps_presented_frame: keeps_presented_frame(),
+            surface_copy_dst,
             srgb_output: format.is_srgb(),
             instance,
             adapter,
@@ -644,7 +678,7 @@ impl Renderer {
             queue,
             config,
             cells,
-            images,
+            images: None,
             post,
             startup,
             startup_scene: 0,
@@ -690,9 +724,25 @@ impl Renderer {
             adapter: self.adapter.clone(),
             device: self.device.clone(),
             queue: self.queue.clone(),
-            pipeline_cache: None,
+            pipeline_cache: self.pipeline_cache.clone(),
             device_lost: Some(self.device_lost.clone()),
         }
+    }
+
+    fn ensure_images(&mut self) -> &mut ImagePipeline {
+        let device = &self.device;
+        let format = self.config.format;
+        let cache = self.pipeline_cache.as_ref().map(|c| &c.cache);
+        self.images.get_or_insert_with(|| ImagePipeline::new(device, format, cache))
+    }
+
+    /// True when the GPU has not yet completed the last submitted frame.
+    pub fn is_gpu_busy(&self) -> bool {
+        if !self.gpu_busy.load(Ordering::Acquire) {
+            return false;
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.gpu_busy.load(Ordering::Acquire)
     }
 
     /// A reading of the renderer and the GPU for the inspector.
@@ -710,7 +760,7 @@ impl Renderer {
             alpha_mode: format!("{:?}", self.config.alpha_mode),
             surface: (self.config.width, self.config.height),
             quads: self.cells.instances(),
-            image_quads: self.images.instances(),
+            image_quads: self.images.as_ref().map_or(0, ImagePipeline::instances),
             atlases: self.cells.atlases(),
             glyphs: self.cells.caches().0,
             shaped_runs: self.cells.caches().1,
@@ -857,7 +907,13 @@ impl Renderer {
     }
 
     pub fn set_background_image(&mut self, image: Option<BackgroundImageData>) {
-        self.images.set_background(&self.device, &self.queue, image, self.srgb_output);
+        if image.is_none() && self.images.is_none() {
+            return;
+        }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let srgb = self.srgb_output;
+        self.ensure_images().set_background(&device, &queue, image, srgb);
         self.presented = None;
         self.drawn_terminal = None;
     }
@@ -891,14 +947,17 @@ impl Renderer {
         if width == self.config.width && height == self.config.height {
             return;
         }
+        let old_grid = self.grid_size();
         self.resized_at = self.started.elapsed().as_secs_f32();
         self.config.width = width;
         self.config.height = height;
         self.configure_surface();
-        self.post.resize(&self.device, width, height);
-        self.startup.resize(&self.device, width, height);
         self.cells.set_padding(self.effective_padding(self.cells.metrics()));
-        self.cells.invalidate();
+        // Sub-cell pixel changes move the grid via `u.grid` without rebuilding rows or
+        // wiping `row_cache`; post/startup targets resize lazily on the next `render()`.
+        if self.grid_size() != old_grid {
+            self.cells.invalidate();
+        }
     }
 
     fn effective_padding(&self, metrics: CellMetrics) -> [f32; 2] {
@@ -1121,16 +1180,25 @@ impl Renderer {
         self.cells.set_clock(self.clock_ms());
         let resized = self.started.elapsed().as_secs_f32() - self.resized_at < 0.3;
         self.cells.set_cursor_snap(resized || self.cursor_snap_forced);
-        self.cells.prepare(&self.device, snapshot, fonts, &self.theme, focused, self.srgb_output, viewport);
-        let padding = self.cells.padding();
-        self.images.prepare(
+        self.cells.prepare(
             &self.device,
             &self.queue,
             snapshot,
-            self.cells.metrics(),
-            [padding[0], padding[1] + self.cells.scroll_offset()],
+            fonts,
+            &self.theme,
+            focused,
             self.srgb_output,
+            viewport,
         );
+        if self.images.is_some() || !snapshot.placements.is_empty() {
+            let padding = self.cells.padding();
+            let metrics = self.cells.metrics();
+            let scroll = self.cells.scroll_offset();
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            let srgb = self.srgb_output;
+            self.ensure_images().prepare(&device, &queue, snapshot, metrics, [padding[0], padding[1] + scroll], srgb);
+        }
     }
 
     /// Presents the prepared frame. `pre_present` runs immediately before
@@ -1144,7 +1212,9 @@ impl Renderer {
         let viewport = [self.config.width as f32, self.config.height as f32];
         self.cells.set_clock(self.clock_ms());
         let cells_changed = self.cells.upload(&self.device, &self.queue);
-        self.images.upload_instances(&self.device, &self.queue, viewport);
+        let images_changed =
+            self.images.as_mut().is_some_and(|images| images.upload_instances(&self.device, &self.queue, viewport));
+        let content_changed = cells_changed || images_changed;
 
         let background = cells::to_rgba(self.background, self.srgb_output);
         let alpha = if self.focused { self.theme.opacity } else { self.theme.unfocused_opacity }.clamp(0.0, 1.0);
@@ -1156,20 +1226,20 @@ impl Renderer {
             a: f64::from(alpha),
         };
         let (progress, progress_state) = self.progress_uniforms();
+        let bg_gen = self.images.as_ref().map_or(0, ImagePipeline::background_generation);
         let presented = PresentedKey {
             size: (self.config.width, self.config.height),
             chains: (self.post.targets_revision(), self.startup.targets_revision()),
             clear: [clear.r, clear.g, clear.b, clear.a].map(f64::to_bits),
             focused: self.focused,
             progress: [progress.to_bits(), progress_state],
-            background_image: self.images.background_generation(),
+            background_image: bg_gen,
         };
         // Programs like btop rewrite the screen with what it already shows. Every
         // present makes the window server composite the window again, which costs
         // far more GPU time than drawing the terminal.
-        if KEEPS_PRESENTED_FRAME
-            && !cells_changed
-            && self.images.is_empty()
+        if self.keeps_presented_frame
+            && !content_changed
             && self.capture.is_none()
             && !self.is_animated()
             && self.presented == Some(presented)
@@ -1197,9 +1267,11 @@ impl Renderer {
             }
         };
         let Some((frame, reconfigure)) = frame else {
-            // The cells were uploaded but not drawn: the next call must draw them.
-            self.presented = None;
-            self.drawn_terminal = None;
+            // Only invalidate cached terminal/presented state when new content was uploaded.
+            if content_changed {
+                self.presented = None;
+                self.drawn_terminal = None;
+            }
             return false;
         };
         let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1213,9 +1285,9 @@ impl Renderer {
             size: (self.config.width, self.config.height),
             chains: (self.post.targets_revision(), self.startup.targets_revision()),
             clear: [clear.r, clear.g, clear.b, clear.a].map(f64::to_bits),
-            background_image: self.images.background_generation(),
+            background_image: bg_gen,
         });
-        let reuse = key.is_some() && key == self.drawn_terminal && !cells_changed && self.images.is_empty();
+        let reuse = key.is_some() && key == self.drawn_terminal && !content_changed;
         self.drawn_terminal = key;
         if !reuse {
             let target = self.post.input_view().or(self.startup.input_view()).unwrap_or(&surface_view);
@@ -1229,12 +1301,18 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            self.images.draw_background(&mut pass);
-            self.images.draw(&mut pass, Layer::BelowBackground);
+            if let Some(images) = &self.images {
+                images.draw_background(&mut pass);
+                images.draw(&mut pass, Layer::BelowBackground);
+            }
             self.cells.draw_backgrounds(&mut pass);
-            self.images.draw(&mut pass, Layer::BelowText);
+            if let Some(images) = &self.images {
+                images.draw(&mut pass, Layer::BelowText);
+            }
             self.cells.draw_text(&mut pass);
-            self.images.draw(&mut pass, Layer::AboveText);
+            if let Some(images) = &self.images {
+                images.draw(&mut pass, Layer::AboveText);
+            }
         }
         let time = self.started.elapsed().as_secs_f32();
         let cursor = self.cells.cursor_rect();
@@ -1270,15 +1348,19 @@ impl Renderer {
                 params: [0.0; 4],
             };
             if self.post.is_active() {
+                let to_surface = !self.startup.is_active();
                 let output = self.startup.input_view().unwrap_or(&surface_view);
-                self.post.run(&self.queue, &mut encoder, output, &uniforms);
+                let copy_dst = (to_surface && self.surface_copy_dst).then_some(&frame.texture);
+                self.post.run(&self.queue, &mut encoder, output, copy_dst, &uniforms, reuse);
                 self.post_frame = self.post_frame.wrapping_add(1);
             }
             if self.startup.is_active() {
+                let startup_reuse = !self.post.is_active() && reuse;
+                let copy_dst = self.surface_copy_dst.then_some(&frame.texture);
                 uniforms.frame = self.startup_frame;
                 uniforms.scene = self.startup_scene;
                 uniforms.params = self.startup_params;
-                self.startup.run(&self.queue, &mut encoder, &surface_view, &uniforms);
+                self.startup.run(&self.queue, &mut encoder, &surface_view, copy_dst, &uniforms, startup_reuse);
                 self.startup_frame = self.startup_frame.wrapping_add(1);
             }
         }

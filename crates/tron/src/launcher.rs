@@ -8,13 +8,26 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use parking_lot::Mutex;
+
 /// Flatpak id used when the sandbox does not name one.
 const FLATPAK_ID: &str = "dev.tron.Terminal";
 
 /// Writes the launchers and returns their directory. The `ssh` and `tmux`
 /// wrappers are only kept while tron uses its own terminfo entry.
 pub fn install(data_dir: &Path, wrappers: bool) -> Option<PathBuf> {
+    static INSTALLED: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
     let dir = data_dir.join("bin");
+    {
+        let cached = INSTALLED.lock();
+        if let Some((cached_dir, cached_wrappers)) = cached.as_ref()
+            && cached_dir == data_dir
+            && *cached_wrappers == wrappers
+            && dir.join("tron").exists()
+        {
+            return Some(dir);
+        }
+    }
     if !write_executable(&dir.join("tron"), &tron_script()?) {
         return None;
     }
@@ -25,6 +38,7 @@ pub fn install(data_dir: &Path, wrappers: bool) -> Option<PathBuf> {
             let _ = std::fs::remove_file(dir.join(name));
         }
     }
+    *INSTALLED.lock() = Some((data_dir.to_path_buf(), wrappers));
     Some(dir)
 }
 

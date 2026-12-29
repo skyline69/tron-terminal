@@ -101,8 +101,11 @@ fn tron_vs(@builtin(vertex_index) index: u32) -> TronVertexOut {
 @fragment
 fn tron_fs(v: TronVertexOut) -> @location(0) vec4<f32> {
     let color = shade(v.uv, v.position.xy);
-    let input = terminal(v.uv).a;
-    let alpha = min(color.a, max(input, max(color.r, max(color.g, color.b))));
+    var alpha = min(color.a, 1.0);
+    if tron.background.a < 1.0 {
+        let input = terminal(v.uv).a;
+        alpha = min(color.a, max(input, max(color.r, max(color.g, color.b))));
+    }
     return vec4<f32>(min(color.rgb, vec3<f32>(alpha)), alpha);
 }
 

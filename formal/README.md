@@ -5,8 +5,8 @@ This directory holds the formal specifications and proofs backing `tron-terminal
 ## Layers
 
 1. **TLA+ (`formal/tla/`)** — Exhaustive state-space model checking (safety + liveness) with TLC:
-   - `SyncHandoff.tla` / `SyncHandoff.cfg`: Lock-ordering, no-torn-snapshot, and progress properties of the `pty-parser` <-> UI `SyncHandoff` protocol in `crates/tron/src/main.rs`.
-   - `RedrawScheduler.tla` / `RedrawScheduler.cfg`: Bounded-liveness proof that dirty frames are always eventually presented under frame pacing, overdue `wake_at`, and `?2026` sync deferral.
+   - `SyncHandoff.tla` / `SyncHandoff.cfg`: Lock-ordering, fair-unlock `ui_waiting` handoff, no-torn-snapshot, and progress properties of the `pty-parser` <-> UI `SyncHandoff` protocol in `crates/tron/src/main.rs`.
+   - `RedrawScheduler.tla` / `RedrawScheduler.cfg`: Bounded-liveness proof that dirty frames are always eventually presented under per-session `proxy_wake_up` gating, frame pacing, early `is_gpu_busy()` bail, overdue `wake_at`, and `?2026` sync deferral.
    - `TmuxControl.tla` / `TmuxControl.cfg`: State-machine invariants for tmux `-CC` control mode (block framing, active window/pane validity, closed-pane pruning, clean detach).
 
    Run with TLC (`tla2tools.jar` + Java 17+):
@@ -16,18 +16,20 @@ This directory holds the formal specifications and proofs backing `tron-terminal
    java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -metadir /tmp/tlc-tmux -config formal/tla/TmuxControl.cfg formal/tla/TmuxControl.tla
    ```
 
-2. **Lean 4 (`formal/lean/TronProofs.lean`)** — Machine-checked proofs (zero `sorry`) of pure algorithmic kernels:
+2. **Lean 4 (`formal/lean/TronProofs.lean`)** — 20 machine-checked theorems (zero `sorry`, standard axioms only) covering pure algorithmic kernels:
    - Exact pointwise equivalence of signed incremental `region_scroll` + `Snapshot` reconstruction against the live grid.
-   - Ring-buffer slot bijectivity/bounds and signed `shiftCursorUp` / `shiftCursorDown` bounds (`crates/tron-render/src/cells.rs`).
+   - Exact pointwise equivalence of incremental scrollback `Terminal::snapshot` (`viewport_delta` + `live_since`) and zero-copy stationary scrollback reuse.
+   - Ring-buffer slot bijectivity/bounds, forward & reverse GPU ring rotation slot preservation, branchless WGSL ring wrap equivalence, and signed `shiftCursorUp` / `shiftCursorDown` bounds (`crates/tron-render/src/cells.rs`).
+   - `Row::occupied` trailing-blank invariant across `reset`, `touch`, `copy_from_padded`, and `erase(BLANK)` (`crates/tron-core/src/grid.rs`).
    - Termination and completeness of iterative bracketed-paste sanitization.
-   - Orthogonality, jitter suppression, and per-burst boundedness of mouse-wheel scroll accumulation (`crates/tron/src/helpers.rs`).
+   - Orthogonality, jitter suppression, and per-burst boundedness of mouse-wheel scroll accumulation, plus `fade_blink_next_wake` hold-phase constancy (`crates/tron/src/helpers.rs`).
 
    Run:
    ```sh
    lean formal/lean/TronProofs.lean
    ```
 
-3. **Kani (bounded model checking on Rust)** — 11 `#[kani::proof]` harnesses across `tron-core`, `tron-render`, and `tron`:
+3. **Kani (bounded model checking on Rust)** — 15 `#[kani::proof]` harnesses across `tron-core`, `tron-render`, and `tron`:
    ```sh
    cargo kani -p tron-core
    cargo kani -p tron-render
@@ -44,9 +46,9 @@ This directory holds the formal specifications and proofs backing `tron-terminal
    cargo test -p tron-core --test properties
    ```
 
-6. **Miri (undefined behavior detection)** — Checks `unsafe` code (`Cell` zeroing, `fill_ascii` transmute, `row_key` slice reinterpretation) under stacked/tree borrows:
+6. **Miri (undefined behavior detection)** — Checks `unsafe` code (`Cell` zeroing / `write_bytes`, `fill_ascii` transmute, `row_key` slice reinterpretation) under stacked/tree borrows:
    ```sh
-   cargo +nightly miri test -p tron-core --lib
+   cargo +nightly miri test -p tron-core --lib -- --skip graphics::tests::inline_images_are_sized_like_iterm2 --skip graphics::tests::shared_memory --skip graphics::tests::zlib_compressed_payload
    cargo +nightly miri test -p tron-render --lib cells::tests
    ```
 

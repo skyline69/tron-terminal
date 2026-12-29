@@ -81,8 +81,9 @@ const pct = (value: number, max: number): string => `${Math.max(4, Math.round((v
     </div>
 
     <p class="bench-footer">
-      Headless parsing reaches about 500 MiB/s on plain ASCII, 270 MiB/s on true color SGR, and
-      200 MiB/s on Unicode on the same machine. Pin physical cores with{" "}
+      Headless parsing reaches about 520 MiB/s on plain ASCII, 278 MiB/s on true color SGR, and
+      187 MiB/s on Unicode on the same machine; per-frame cell prep runs in 394 ns idle and 18 µs
+      per 1-line scroll at 100x30 (609 ns / 18.5 µs at 240x70). Pin physical cores with{" "}
       <code>cargo xtask bench e2e --cpus 0-7</code> to compare builds cleanly.
     </p>
   </div>

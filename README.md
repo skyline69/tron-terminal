@@ -432,14 +432,17 @@ SUPER, each terminal with its default settings. Median of nine runs with
 
 | Workload | tron | Alacritty 0.17 | Ghostty 1.4 |
 |---|---|---|---|
-| Plain ASCII, 54 MiB | 692 ms | 858 ms | 730 ms |
-| True color SGR, 44 MiB | 572 ms | 673 ms | 1157 ms |
-| Unicode and CJK, 31 MiB | 334 ms | 455 ms | 379 ms |
-| Launch until a command runs | 57 ms | 139 ms | 385 ms |
+| Plain ASCII, 54 MiB | 690 ms | 752 ms | 730 ms |
+| True color SGR, 44 MiB | 562 ms | 589 ms | 1157 ms |
+| Unicode and CJK, 31 MiB | 340 ms | 403 ms | 379 ms |
+| Launch until a command runs | 36 ms | 119 ms | 385 ms |
 
-Headless parser throughput (about 500 MiB/s plain ASCII, 270 MiB/s true
-color SGR, 200 MiB/s Unicode on the same machine):
-`cargo run --release -p tron-core --example throughput`.
+Headless parser throughput (about 520 MiB/s plain ASCII, 278 MiB/s true
+color SGR, 187 MiB/s Unicode on the same machine):
+`cargo run --release -p tron-core --example throughput`. Per-frame cell
+snapshot, shaping, and GPU staging (`cargo xtask bench cells`) runs in
+394 ns idle / 18 µs per 1-line scroll at 100x30 (609 ns idle / 18.5 µs
+per 1-line scroll at 240x70).
 
 Measuring:
 

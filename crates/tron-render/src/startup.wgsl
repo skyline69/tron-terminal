@@ -38,19 +38,10 @@ fn grid(uv: vec2<f32>, time: f32) -> vec3<f32> {
     return color;
 }
 
-// Glow from bright pixels around `uv`.
-fn bloom(uv: vec2<f32>) -> vec3<f32> {
-    let texel = 1.0 / tron.resolution;
-    var sum = vec3<f32>(0.0);
-    for (var i = 0; i < 12; i++) {
-        let direction = vec2<f32>(cos(f32(i) * 0.5236), sin(f32(i) * 0.5236));
-        for (var ring = 1; ring <= 3; ring++) {
-            let sample = terminal(uv + direction * f32(ring) * 5.0 * texel).rgb;
-            let brightness = max(max(sample.r, sample.g), sample.b);
-            sum += sample * smoothstep(0.4, 0.95, brightness) / f32(ring);
-        }
-    }
-    return sum / 22.0;
+// Bright pixels fed into the mipmapped blur pyramid for cheap bloom.
+fn blur_source(color: vec4<f32>) -> vec4<f32> {
+    let brightness = max(max(color.r, color.g), color.b);
+    return vec4<f32>(color.rgb * smoothstep(0.4, 0.95, brightness), 1.0);
 }
 
 fn shade(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
@@ -79,7 +70,9 @@ fn shade(uv: vec2<f32>, frag_coord: vec2<f32>) -> vec4<f32> {
     // The grid shows only where the terminal shows its background.
     let background = 1.0 - smoothstep(0.02, 0.1, distance(base.rgb, tron.background.rgb));
     color += grid(at, tron.time) * params.y * background;
-    color += bloom(at) * params.w;
+    if params.w > 0.0 {
+        color += (terminal_blur(at, 1.5).rgb + terminal_blur(at, 2.8).rgb * 0.7) * params.w;
+    }
 
     let scanlines = 0.94 + 0.06 * sin(frag_coord.y * 3.14159);
     let vignette = smoothstep(1.25, 0.3, length(uv - 0.5));

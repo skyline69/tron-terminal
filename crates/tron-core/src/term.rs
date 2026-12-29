@@ -586,32 +586,48 @@ impl Terminal {
         let selection = self.selection_range();
         let grid = &self.grids[self.active];
         let rows = grid.rows();
-        let resized = snapshot.rows.len() != rows || snapshot.cols != grid.cols();
-        // Rows the screen scrolled keep their copies, moved up, when the viewport
-        // followed the text: same screen, bottom of history, lines renumbered
-        // with the scroll. Otherwise every row is copied again.
+        let cols = grid.cols();
+        let resized = snapshot.rows.len() != rows || snapshot.cols != cols;
+        let same_grid = !resized && snapshot.alt_screen == (self.active == ALTERNATE);
+        let display_offset = grid.display_offset();
         let scrolled = grid.scrolled();
-        let follows = scrolled > 0
-            && scrolled < rows
-            && !resized
-            && snapshot.alt_screen == (self.active == ALTERNATE)
-            && snapshot.display_offset == 0
-            && grid.display_offset() == 0
-            && grid.viewport_line(0) - snapshot.top_line == scrolled as i64;
-        let full = resized || (scrolled > 0 && !follows);
-        let region_shift = if !full
-            && !follows
-            && snapshot.alt_screen == (self.active == ALTERNATE)
-            && snapshot.display_offset == 0
-            && grid.display_offset() == 0
-        {
-            grid.region_scrolled().filter(|&(top, bottom, shift)| {
-                top < bottom && bottom < rows && shift != 0 && shift.unsigned_abs() < bottom + 1 - top
-            })
-        } else {
-            None
-        };
-        snapshot.shift = if follows { scrolled } else { 0 };
+        let at_bottom = same_grid && snapshot.display_offset == 0 && display_offset == 0;
+
+        let mut shift = 0usize;
+        let mut region_shift: Option<(usize, usize, isize)> = None;
+        let mut full = !same_grid || grid.is_full_damage();
+        let mut viewport_delta: i64 = 0;
+
+        if !full {
+            if at_bottom {
+                let follows =
+                    scrolled > 0 && scrolled < rows && grid.viewport_line(0) - snapshot.top_line == scrolled as i64;
+                if follows {
+                    shift = scrolled;
+                } else if scrolled > 0 {
+                    full = true;
+                } else {
+                    region_shift = grid.region_scrolled().filter(|&(top, bottom, delta)| {
+                        top < bottom && bottom < rows && delta != 0 && delta.unsigned_abs() < bottom + 1 - top
+                    });
+                }
+            } else {
+                // Viewport is (or was) scrolled into scrollback: rotate cached rows
+                // by the viewport top-line delta so only newly exposed or mutated
+                // active-screen rows are copied.
+                viewport_delta = grid.viewport_line(0) - snapshot.top_line;
+                let abs_delta = viewport_delta.unsigned_abs();
+                if abs_delta >= rows as u64 {
+                    full = true;
+                } else if viewport_delta > 0 {
+                    shift = abs_delta as usize;
+                } else if viewport_delta < 0 {
+                    region_shift = Some((0, rows - 1, viewport_delta as isize));
+                }
+            }
+        }
+
+        snapshot.shift = shift;
         snapshot.region_shift = region_shift;
         snapshot.cursor_hidden_in_frame = std::mem::take(&mut self.cursor_hidden_in_frame);
         snapshot.scroll_left = self.scroll_left;
@@ -625,13 +641,43 @@ impl Terminal {
                 snapshot.rows[top..=bottom].rotate_right(n);
             }
         }
-        let cols = grid.cols();
         snapshot.damaged.resize(rows, false);
-        for y in 0..rows {
-            let damaged = full || grid.is_damaged(y);
-            snapshot.damaged[y] = damaged;
-            if damaged {
+        let top_line = grid.viewport_line(0);
+        if full {
+            for y in 0..rows {
+                snapshot.damaged[y] = true;
                 snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
+            }
+        } else if at_bottom {
+            for y in 0..rows {
+                let damaged = grid.is_screen_row_damaged(y);
+                snapshot.damaged[y] = damaged;
+                if damaged {
+                    snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
+                }
+            }
+        } else {
+            // Lines strictly older than `live_since` were already in scrollback at
+            // the previous snapshot and are immutable.
+            let live_since = grid.screen_line(0) - scrolled as i64;
+            let exposed_down = if viewport_delta > 0 { viewport_delta as usize } else { 0 };
+            let exposed_up = if viewport_delta < 0 { (-viewport_delta) as usize } else { 0 };
+            for y in 0..rows {
+                let newly_exposed =
+                    (exposed_down > 0 && y >= rows - exposed_down) || (exposed_up > 0 && y < exposed_up);
+                let line_num = top_line + y as i64;
+                let live_damaged = if line_num < live_since {
+                    false
+                } else if scrolled > 0 {
+                    true
+                } else {
+                    grid.is_screen_row_damaged(y - display_offset)
+                };
+                let damaged = newly_exposed || live_damaged;
+                snapshot.damaged[y] = damaged;
+                if damaged {
+                    snapshot.rows[y].copy_from_padded(grid.visible_row(y), cols);
+                }
             }
         }
         match grid.overscan_row().filter(|_| snapshot.want_overscan) {
@@ -643,13 +689,15 @@ impl Terminal {
             None => snapshot.overscan = None,
         }
         snapshot.cols = cols;
-        snapshot.top_line = grid.viewport_line(0);
-        snapshot.display_offset = grid.display_offset();
+        snapshot.top_line = top_line;
+        snapshot.display_offset = display_offset;
         snapshot.cursor = Some(self.cursor());
         snapshot.modes = Some(self.modes);
         snapshot.alt_screen = self.active == ALTERNATE;
-        snapshot.palette = self.palette;
-        snapshot.palette_generation = self.palette_generation;
+        if snapshot.palette_generation != self.palette_generation {
+            snapshot.palette = self.palette;
+            snapshot.palette_generation = self.palette_generation;
+        }
         let known = snapshot.extended.len().min(self.extended.entries().len());
         snapshot.extended.truncate(known);
         snapshot.extended.extend_from_slice(&self.extended.entries()[known..]);
@@ -677,11 +725,14 @@ impl Terminal {
                 }
             }
         }
-        snapshot.next_frame_due = self.graphics.tick(Instant::now());
+        snapshot.next_frame_due =
+            if self.graphics.images().is_empty() { None } else { self.graphics.tick(Instant::now()) };
         if snapshot.graphics_generation != self.graphics.generation() {
             snapshot.graphics_generation = self.graphics.generation();
-            snapshot.placements.clone_from(&self.graphics.placements().to_vec());
-            snapshot.images = self.graphics.images().iter().map(|(id, image)| (*id, image.clone())).collect();
+            snapshot.placements.clear();
+            snapshot.placements.extend_from_slice(self.graphics.placements());
+            snapshot.images.clear();
+            snapshot.images.extend(self.graphics.images().iter().map(|(id, image)| (*id, image.clone())));
         }
         self.grids[self.active].clear_damage();
     }
@@ -870,6 +921,26 @@ impl Terminal {
         let first = grid.viewport_line(0);
         let last = first + grid.rows().saturating_sub(1) as i64;
         crate::text::search_in_range(grid, query, first, last, options)
+    }
+
+    /// Searches the screen and scrollback with a pre-compiled [`crate::SearchMatcher`].
+    pub fn search_with_matcher(
+        &self,
+        matcher: &crate::SearchMatcher,
+        from: Option<Point>,
+        backwards: bool,
+    ) -> Option<crate::SearchMatch> {
+        let grid = self.grid();
+        let from = from.unwrap_or(Point::new(grid.last_line(), grid.cols().saturating_sub(1)));
+        crate::text::search_with_matcher(grid, matcher, from, backwards)
+    }
+
+    /// Finds every match visible in the current viewport using a pre-compiled [`crate::SearchMatcher`].
+    pub fn search_visible_matcher(&self, matcher: &crate::SearchMatcher) -> Vec<crate::SearchMatch> {
+        let grid = self.grid();
+        let first = grid.viewport_line(0);
+        let last = first + grid.rows().saturating_sub(1) as i64;
+        crate::text::search_in_range_matcher(grid, matcher, first, last)
     }
 
     /// Scrolls the viewport to show absolute line `line`.
@@ -2730,95 +2801,185 @@ impl Terminal {
         let plain = self.cursor.link_extended;
         let mut underline_color = self.cursor.underline_color;
         let mut extended_changed = false;
-        let mut unhandled: Vec<u16> = Vec::new();
+        let mut unhandled = [0u16; crate::parser::MAX_PARAMS];
+        let mut unhandled_len = 0usize;
         let pen = &mut self.cursor.pen;
         if params.is_empty() {
             *pen = Cell { extended: plain, ..Cell::BLANK };
             self.cursor.underline_color = Color::DEFAULT;
             return;
         }
-        let mut groups = params.groups();
-        while let Some(group) = groups.next() {
-            match group[0] {
-                0 => {
-                    *pen = Cell { extended: plain, ..Cell::BLANK };
-                    underline_color = Color::DEFAULT;
-                    extended_changed = true;
-                }
-                1 => pen.flags.insert(Flags::BOLD),
-                2 => pen.flags.insert(Flags::DIM),
-                3 => pen.flags.insert(Flags::ITALIC),
-                4 => {
-                    if group.len() <= 2 {
-                        match group.get(1).copied().unwrap_or(1) {
-                            0 => pen.flags.remove(Flags::ANY_UNDERLINE),
-                            1 => {
-                                pen.flags.remove(Flags::ANY_UNDERLINE);
-                                pen.flags.insert(Flags::UNDERLINE);
+        if let Some(values) = params.plain_values() {
+            let mut idx = 0;
+            while idx < values.len() {
+                match values[idx] {
+                    0 => {
+                        *pen = Cell { extended: plain, ..Cell::BLANK };
+                        underline_color = Color::DEFAULT;
+                        extended_changed = true;
+                    }
+                    1 => pen.flags.insert(Flags::BOLD),
+                    2 => pen.flags.insert(Flags::DIM),
+                    3 => pen.flags.insert(Flags::ITALIC),
+                    4 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::UNDERLINE);
+                    }
+                    5 | 6 => pen.flags.insert(Flags::BLINK),
+                    7 => pen.flags.insert(Flags::INVERSE),
+                    8 => pen.flags.insert(Flags::HIDDEN),
+                    9 => pen.flags.insert(Flags::STRIKETHROUGH),
+                    21 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                    }
+                    22 => pen.flags.remove(Flags::BOLD | Flags::DIM),
+                    23 => pen.flags.remove(Flags::ITALIC),
+                    24 => pen.flags.remove(Flags::ANY_UNDERLINE),
+                    25 => pen.flags.remove(Flags::BLINK),
+                    27 => pen.flags.remove(Flags::INVERSE),
+                    28 => pen.flags.remove(Flags::HIDDEN),
+                    29 => pen.flags.remove(Flags::STRIKETHROUGH),
+                    n @ 30..=37 => pen.fg = Color::indexed((n - 30) as u8),
+                    code @ (38 | 48 | 58) => {
+                        let color = match values.get(idx + 1).copied() {
+                            Some(5) => {
+                                idx += 2;
+                                values.get(idx).map(|&c| Color::indexed(c.min(255) as u8))
                             }
-                            2 => {
-                                pen.flags.remove(Flags::ANY_UNDERLINE);
-                                pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                            Some(2) => {
+                                let color = values.get(idx + 4).map(|&b| {
+                                    Color::rgb(
+                                        values[idx + 2].min(255) as u8,
+                                        values[idx + 3].min(255) as u8,
+                                        b.min(255) as u8,
+                                    )
+                                });
+                                idx = (idx + 4).min(values.len());
+                                color
                             }
-                            3 => {
-                                pen.flags.remove(Flags::ANY_UNDERLINE);
-                                pen.flags.insert(Flags::CURLY_UNDERLINE);
+                            Some(_) => {
+                                idx += 1;
+                                None
                             }
-                            4 => {
-                                pen.flags.remove(Flags::ANY_UNDERLINE);
-                                pen.flags.insert(Flags::DOTTED_UNDERLINE);
+                            None => None,
+                        };
+                        if let Some(color) = color {
+                            match code {
+                                38 => pen.fg = color,
+                                48 => pen.bg = color,
+                                _ => {
+                                    underline_color = color;
+                                    extended_changed = true;
+                                }
                             }
-                            5 => {
-                                pen.flags.remove(Flags::ANY_UNDERLINE);
-                                pen.flags.insert(Flags::DASHED_UNDERLINE);
-                            }
-                            _ => {}
                         }
                     }
+                    39 => pen.fg = Color::DEFAULT,
+                    n @ 40..=47 => pen.bg = Color::indexed((n - 40) as u8),
+                    49 => pen.bg = Color::DEFAULT,
+                    53 => pen.flags.insert(Flags::OVERLINE),
+                    55 => pen.flags.remove(Flags::OVERLINE),
+                    59 => {
+                        underline_color = Color::DEFAULT;
+                        extended_changed = true;
+                    }
+                    n @ 90..=97 => pen.fg = Color::indexed((n - 90 + 8) as u8),
+                    n @ 100..=107 => pen.bg = Color::indexed((n - 100 + 8) as u8),
+                    n => {
+                        unhandled[unhandled_len] = n;
+                        unhandled_len += 1;
+                    }
                 }
-                5 | 6 => pen.flags.insert(Flags::BLINK),
-                7 => pen.flags.insert(Flags::INVERSE),
-                8 => pen.flags.insert(Flags::HIDDEN),
-                9 => pen.flags.insert(Flags::STRIKETHROUGH),
-                21 => {
-                    pen.flags.remove(Flags::ANY_UNDERLINE);
-                    pen.flags.insert(Flags::DOUBLE_UNDERLINE);
-                }
-                22 => pen.flags.remove(Flags::BOLD | Flags::DIM),
-                23 => pen.flags.remove(Flags::ITALIC),
-                24 => pen.flags.remove(Flags::ANY_UNDERLINE),
-                25 => pen.flags.remove(Flags::BLINK),
-                27 => pen.flags.remove(Flags::INVERSE),
-                28 => pen.flags.remove(Flags::HIDDEN),
-                29 => pen.flags.remove(Flags::STRIKETHROUGH),
-                n @ 30..=37 => pen.fg = Color::indexed((n - 30) as u8),
-                38 | 48 | 58 => {
-                    if let Some(color) = extended_color(group, &mut groups) {
-                        match group[0] {
-                            38 => pen.fg = color,
-                            48 => pen.bg = color,
-                            _ => {
-                                underline_color = color;
-                                extended_changed = true;
+                idx += 1;
+            }
+        } else {
+            let mut groups = params.groups();
+            while let Some(group) = groups.next() {
+                match group[0] {
+                    0 => {
+                        *pen = Cell { extended: plain, ..Cell::BLANK };
+                        underline_color = Color::DEFAULT;
+                        extended_changed = true;
+                    }
+                    1 => pen.flags.insert(Flags::BOLD),
+                    2 => pen.flags.insert(Flags::DIM),
+                    3 => pen.flags.insert(Flags::ITALIC),
+                    4 => {
+                        if group.len() <= 2 {
+                            match group.get(1).copied().unwrap_or(1) {
+                                0 => pen.flags.remove(Flags::ANY_UNDERLINE),
+                                1 => {
+                                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                                    pen.flags.insert(Flags::UNDERLINE);
+                                }
+                                2 => {
+                                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                                    pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                                }
+                                3 => {
+                                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                                    pen.flags.insert(Flags::CURLY_UNDERLINE);
+                                }
+                                4 => {
+                                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                                    pen.flags.insert(Flags::DOTTED_UNDERLINE);
+                                }
+                                5 => {
+                                    pen.flags.remove(Flags::ANY_UNDERLINE);
+                                    pen.flags.insert(Flags::DASHED_UNDERLINE);
+                                }
+                                _ => {}
                             }
                         }
                     }
+                    5 | 6 => pen.flags.insert(Flags::BLINK),
+                    7 => pen.flags.insert(Flags::INVERSE),
+                    8 => pen.flags.insert(Flags::HIDDEN),
+                    9 => pen.flags.insert(Flags::STRIKETHROUGH),
+                    21 => {
+                        pen.flags.remove(Flags::ANY_UNDERLINE);
+                        pen.flags.insert(Flags::DOUBLE_UNDERLINE);
+                    }
+                    22 => pen.flags.remove(Flags::BOLD | Flags::DIM),
+                    23 => pen.flags.remove(Flags::ITALIC),
+                    24 => pen.flags.remove(Flags::ANY_UNDERLINE),
+                    25 => pen.flags.remove(Flags::BLINK),
+                    27 => pen.flags.remove(Flags::INVERSE),
+                    28 => pen.flags.remove(Flags::HIDDEN),
+                    29 => pen.flags.remove(Flags::STRIKETHROUGH),
+                    n @ 30..=37 => pen.fg = Color::indexed((n - 30) as u8),
+                    38 | 48 | 58 => {
+                        if let Some(color) = extended_color(group, &mut groups) {
+                            match group[0] {
+                                38 => pen.fg = color,
+                                48 => pen.bg = color,
+                                _ => {
+                                    underline_color = color;
+                                    extended_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    39 => pen.fg = Color::DEFAULT,
+                    n @ 40..=47 => pen.bg = Color::indexed((n - 40) as u8),
+                    49 => pen.bg = Color::DEFAULT,
+                    53 => pen.flags.insert(Flags::OVERLINE),
+                    55 => pen.flags.remove(Flags::OVERLINE),
+                    59 => {
+                        underline_color = Color::DEFAULT;
+                        extended_changed = true;
+                    }
+                    n @ 90..=97 => pen.fg = Color::indexed((n - 90 + 8) as u8),
+                    n @ 100..=107 => pen.bg = Color::indexed((n - 100 + 8) as u8),
+                    n => {
+                        unhandled[unhandled_len] = n;
+                        unhandled_len += 1;
+                    }
                 }
-                39 => pen.fg = Color::DEFAULT,
-                n @ 40..=47 => pen.bg = Color::indexed((n - 40) as u8),
-                49 => pen.bg = Color::DEFAULT,
-                53 => pen.flags.insert(Flags::OVERLINE),
-                55 => pen.flags.remove(Flags::OVERLINE),
-                59 => {
-                    underline_color = Color::DEFAULT;
-                    extended_changed = true;
-                }
-                n @ 90..=97 => pen.fg = Color::indexed((n - 90 + 8) as u8),
-                n @ 100..=107 => pen.bg = Color::indexed((n - 100 + 8) as u8),
-                n => unhandled.push(n),
             }
         }
-        for n in unhandled {
+        for &n in &unhandled[..unhandled_len] {
             self.unhandled(format_args!("SGR {n}"));
         }
         if extended_changed {
@@ -3119,7 +3280,8 @@ fn char_width(c: char, ambiguous_width: u8) -> Option<usize> {
         0x20..=0x7e => Some(1),
         // Soft hyphen, Hangul Filler (tmux screen-write.c:3325), and Emoji Tag characters.
         0x00ad | 0x3164 | 0xe0020..=0xe007f => Some(0),
-        0xa0..=0x2ff if ambiguous_width == 1 => Some(1),
+        // Latin-1/Extended, Box Drawing, Block Elements, Braille (all width 1 when ambiguous=1).
+        0xa0..=0x2ff | 0x2500..=0x259f | 0x2800..=0x28ff if ambiguous_width == 1 => Some(1),
         0x4e00..=0x9fff => Some(2),
         _ if ambiguous_width == 2 => c.width_cjk(),
         _ => c.width(),
@@ -3948,6 +4110,35 @@ impl Perform for Terminal {
         }
     }
 
+    fn put_slice(&mut self, bytes: &[u8]) {
+        match &mut self.dcs {
+            Some(DcsRequest::Decrqss(buffer) | DcsRequest::Xtgettcap(buffer)) => {
+                let room = 4096usize.saturating_sub(buffer.len());
+                buffer.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            }
+            Some(DcsRequest::Sixel(decoder)) => decoder.put_slice(bytes),
+            Some(DcsRequest::TmuxControl(line)) => {
+                let mut rest = bytes;
+                while let Some(pos) = memchr::memchr(b'\n', rest) {
+                    let part = &rest[..pos];
+                    let room = (1024 * 1024usize).saturating_sub(line.len());
+                    line.extend_from_slice(&part[..part.len().min(room)]);
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    let completed = std::mem::take(line);
+                    self.events.push(TermEvent::TmuxControlLine(completed));
+                    rest = &rest[pos + 1..];
+                }
+                if !rest.is_empty() {
+                    let room = (1024 * 1024usize).saturating_sub(line.len());
+                    line.extend_from_slice(&rest[..rest.len().min(room)]);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn unhook_abort(&mut self) {
         if matches!(self.dcs.take(), Some(DcsRequest::TmuxControl(_))) {
             self.events.push(TermEvent::TmuxControlExit);
@@ -3960,9 +4151,8 @@ impl Perform for Terminal {
             Some(DcsRequest::Xtgettcap(request)) => self.xtgettcap(&request),
             Some(DcsRequest::Sixel(decoder)) => {
                 let trailing_newline = decoder.ended_with_newline();
-                let palette = decoder.palette().to_vec();
                 if !self.modes.contains(Modes::SIXEL_PRIVATE_PALETTE) {
-                    self.sixel_shared_palette = Some(palette);
+                    self.sixel_shared_palette = Some(decoder.palette().to_vec());
                 }
                 if let Some((width, height, rgba)) = decoder.finish(self.palette.background) {
                     let mut ctx = self.graphics_context();

@@ -366,6 +366,7 @@ fn osc7_host_matches_local_machine_only() {
 #[test]
 fn fade_blink_alpha_holds_fades_and_recovers() {
     let interval = Duration::from_millis(500);
+    let frame = Duration::from_millis(16);
     assert_eq!(fade_blink_alpha(Duration::from_millis(0), interval), 1.0);
     assert_eq!(fade_blink_alpha(Duration::from_millis(300), interval), 1.0);
     let mid_down = fade_blink_alpha(Duration::from_millis(550), interval);
@@ -374,6 +375,16 @@ fn fade_blink_alpha_holds_fades_and_recovers() {
     let mid_up = fade_blink_alpha(Duration::from_millis(900), interval);
     assert!(mid_up > 0.0 && mid_up < 1.0, "mid_up={mid_up}");
     assert_eq!(fade_blink_alpha(Duration::from_millis(1000), interval), 1.0);
+
+    // Hold phases sleep until the next transition instead of ticking every frame.
+    let (hold_solid, vsync_solid) = fade_blink_next_wake(Duration::from_millis(0), interval, frame);
+    assert!(!vsync_solid && hold_solid >= Duration::from_millis(390) && hold_solid <= Duration::from_millis(410));
+    let (fading_down, vsync_down) = fade_blink_next_wake(Duration::from_millis(550), interval, frame);
+    assert!(vsync_down && fading_down == frame);
+    let (hold_hidden, vsync_hidden) = fade_blink_next_wake(Duration::from_millis(710), interval, frame);
+    assert!(!vsync_hidden && hold_hidden >= Duration::from_millis(85) && hold_hidden <= Duration::from_millis(95));
+    let (fading_up, vsync_up) = fade_blink_next_wake(Duration::from_millis(900), interval, frame);
+    assert!(vsync_up && fading_up == frame);
 }
 
 #[test]

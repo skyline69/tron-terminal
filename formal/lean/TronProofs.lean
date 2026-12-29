@@ -11,8 +11,17 @@
      sanitization (`sanitize_bracketed_paste`), proving nested breakout payloads
      cannot survive.
   4. MouseWheel: orthogonality of `dominant_scroll_axis` (never emits both
-     horizontal and vertical events) and burst cap bound (`<= 2`) preventing
+     horizontal and vertical events) and burst cap bound (`<= 1`) preventing
      tmux `TTY_BLOCK` backoff.
+  5. ScrollbackSnapshot: exact pointwise equivalence of incremental scrollback
+     `Terminal::snapshot` (`viewport_delta` + `live_since`) vs full copy.
+  6. GpuRingOptimization: exactness of reverse GPU ring rotation
+     `(ring + rows - shift) % rows` on downward scroll and branchless WGSL
+     ring wrap `select(raw - rows, raw, raw >= rows) = (y + ring) % rows`.
+  7. RowOccupied: preservation of the trailing-blank `Row::occupied` invariant
+     across `reset`, `touch`, `copy_from_padded`, and `erase(BLANK)`.
+  8. FadeBlinkHold: constancy of `fade_blink_alpha` across both skipped hold
+     phases returned by `fade_blink_next_wake`.
 -/
 
 namespace TronProofs
@@ -282,6 +291,316 @@ theorem wheel_burst_bounded (whole : Nat) :
 
 end MouseWheel
 
+/-! ## 5. Incremental scrollback `Terminal::snapshot` soundness -/
+
+section ScrollbackSnapshot
+
+/-- Incremental scrollback snapshot reconstruction (`crates/tron-core/src/term.rs`):
+    reuses `oldSnap` for viewport rows that were already inside `[oldTop, oldTop + R)`
+    and are either frozen history (`line < liveSince`) or undamaged live screen rows,
+    and copies `curLine` only for newly exposed or live-damaged rows. -/
+def scrollbackSnap {Row : Type} (R : Nat)
+    (oldTop newTop liveSince : Int)
+    (oldSnap : Fin R → Row)
+    (curLine : Int → Row)
+    (liveDamaged : Int → Bool) : Fin R → Row :=
+  fun y =>
+    let line : Int := newTop + (y.val : Int)
+    let oldIdx : Int := line - oldTop
+    if h : 0 ≤ oldIdx ∧ oldIdx < (R : Int) ∧ (line < liveSince ∨ liveDamaged line = false) then
+      oldSnap ⟨oldIdx.toNat, by omega⟩
+    else
+      curLine line
+
+/-- Under the scrollback immutability and live-damage invariant, incremental
+    scrollback reconstruction matches `curLine (newTop + y)` pointwise at every row. -/
+theorem scrollbackSnap_exact {Row : Type} (R : Nat)
+    (oldTop newTop liveSince : Int)
+    (oldLine curLine : Int → Row)
+    (oldSnap : Fin R → Row)
+    (liveDamaged : Int → Bool)
+    (hOldSnap : ∀ k : Fin R, oldSnap k = oldLine (oldTop + (k.val : Int)))
+    (hHistoryFrozen : ∀ l : Int, l < liveSince → curLine l = oldLine l)
+    (hLiveClean : ∀ l : Int, liveSince ≤ l → liveDamaged l = false → curLine l = oldLine l) :
+    ∀ y : Fin R,
+      scrollbackSnap R oldTop newTop liveSince oldSnap curLine liveDamaged y =
+        curLine (newTop + (y.val : Int)) := by
+  intro y
+  unfold scrollbackSnap
+  dsimp only
+  split
+  · rename_i h
+    obtain ⟨hge, hlt, hclean⟩ := h
+    rw [hOldSnap ⟨(newTop + (y.val : Int) - oldTop).toNat, by omega⟩]
+    have hidx : oldTop + (((newTop + (y.val : Int) - oldTop).toNat : Nat) : Int) = newTop + (y.val : Int) := by
+      omega
+    rw [hidx]
+    rcases hclean with hhist | hnd
+    · exact (hHistoryFrozen _ hhist).symm
+    · by_cases hl : newTop + (y.val : Int) < liveSince
+      · exact (hHistoryFrozen _ hl).symm
+      · exact (hLiveClean _ (by omega) hnd).symm
+  · rfl
+
+/-- Stationary scrollback viewing above `liveSince` copies zero rows (`snap y = oldSnap y`). -/
+theorem scrollbackSnap_stationary_reuses_all {Row : Type} (R : Nat)
+    (top liveSince : Int)
+    (oldSnap : Fin R → Row)
+    (curLine : Int → Row)
+    (liveDamaged : Int → Bool)
+    (hAbove : top + (R : Int) ≤ liveSince) :
+    ∀ y : Fin R,
+      scrollbackSnap R top top liveSince oldSnap curLine liveDamaged y = oldSnap y := by
+  intro y
+  unfold scrollbackSnap
+  dsimp only
+  have hcond : 0 ≤ top + (y.val : Int) - top ∧ top + (y.val : Int) - top < (R : Int) ∧
+      (top + (y.val : Int) < liveSince ∨ liveDamaged (top + (y.val : Int)) = false) := by
+    refine ⟨by omega, by omega, Or.inl (by omega)⟩
+  split
+  · congr 1
+    apply Fin.ext
+    dsimp only
+    omega
+  · rename_i hneg
+    exact absurd hcond hneg
+
+end ScrollbackSnapshot
+
+/-! ## 6. Reverse GPU ring rotation & branchless WGSL ring wrap -/
+
+section GpuRingOptimization
+
+/-- Forward GPU ring rotation on full-screen scroll up (`self.ring = (self.ring + shift) % rows`). -/
+def ringRotateUp (rows ring shift : Nat) : Nat :=
+  (ring + shift) % rows
+
+/-- Reverse GPU ring rotation on full-screen scroll down (`self.ring = (self.ring + rows - shift) % rows`). -/
+def ringRotateDown (rows ring shift : Nat) : Nat :=
+  (ring + rows - shift) % rows
+
+/-- Branchless WGSL ring wrap in `cells.wgsl`: `select(raw - rows, raw, raw >= rows)`. -/
+def wgslRingWrap (rows ring y : Nat) : Nat :=
+  let raw := y + ring
+  if raw ≥ rows then raw - rows else raw
+
+/-- Branchless WGSL ring wrap equals `(y + ring) % rows` for all valid `y < rows`, `ring < rows`. -/
+theorem wgslRingWrap_eq_mod (rows ring y : Nat) (hy : y < rows) (hring : ring < rows) :
+    wgslRingWrap rows ring y = (y + ring) % rows := by
+  unfold wgslRingWrap
+  dsimp only
+  split
+  · rename_i hge
+    rw [Nat.mod_eq_sub_mod hge, Nat.mod_eq_of_lt (by omega)]
+  · rename_i hlt
+    rw [Nat.mod_eq_of_lt (by omega)]
+
+/-- Forward ring rotation preserves GPU slot indices for all surviving rows `y + shift < rows`. -/
+theorem ringRotateUp_preserves_slots (rows ring shift y : Nat)
+    (_hrows : rows > 0) (_hy : y + shift < rows) :
+    slot rows (ringRotateUp rows ring shift) y = slot rows ring (y + shift) := by
+  unfold slot ringRotateUp
+  have h1 : (y + (ring + shift) % rows) % rows = (y + (ring + shift)) % rows := by
+    rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+  have h2 : y + (ring + shift) = y + shift + ring := by omega
+  rw [h1, h2]
+
+/-- Reverse ring rotation preserves GPU slot indices for all surviving rows `shift ≤ y < rows`,
+    proving scrolling down into history requires zero GPU re-uploads for surviving rows. -/
+theorem ringRotateDown_preserves_slots (rows ring shift y : Nat)
+    (_hrows : rows > 0) (hshift : shift < rows) (hy : shift ≤ y) :
+    slot rows (ringRotateDown rows ring shift) y = slot rows ring (y - shift) := by
+  unfold slot ringRotateDown
+  have h1 : (y + (ring + rows - shift) % rows) % rows = (y + (ring + rows - shift)) % rows := by
+    rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+  have h2 : y + (ring + rows - shift) = (y - shift + ring) + rows := by omega
+  rw [h1, h2, Nat.add_mod_right]
+
+/-- Rotating up then down by `shift < rows` is an exact identity on `ring < rows`. -/
+theorem ringRotate_roundtrip (rows ring shift : Nat)
+    (hring : ring < rows) (hshift : shift < rows) :
+    ringRotateDown rows (ringRotateUp rows ring shift) shift = ring := by
+  unfold ringRotateDown ringRotateUp
+  have hadd : (ring + shift) % rows + rows - shift = (ring + shift) % rows + (rows - shift) := by omega
+  rw [hadd, Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+  have heq : ring + shift + (rows - shift) = ring + rows := by omega
+  rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt hring]
+
+end GpuRingOptimization
+
+/-! ## 7. `Row::occupied` trailing-blank invariant -/
+
+section RowOccupied
+
+/-- Invariant maintained by `Row::occupied`: every cell at or past `occ` is `blank`. -/
+def OccupiedInv {Cell : Type} (cols : Nat) (blank : Cell) (cells : Fin cols → Cell) (occ : Nat) : Prop :=
+  occ ≤ cols ∧ ∀ c : Fin cols, occ ≤ c.val → cells c = blank
+
+theorem occupied_reset {Cell : Type} (cols : Nat) (blank : Cell) :
+    OccupiedInv cols blank (fun _ => blank) 0 :=
+  ⟨Nat.zero_le cols, fun _ _ => rfl⟩
+
+theorem occupied_write {Cell : Type} (cols : Nat) (blank : Cell)
+    (cells : Fin cols → Cell) (occ : Nat) (col : Fin cols) (val : Cell)
+    (hinv : OccupiedInv cols blank cells occ) :
+    OccupiedInv cols blank (fun c => if c = col then val else cells c) (max occ (col.val + 1)) := by
+  refine ⟨by have := hinv.1; have := col.isLt; omega, ?_⟩
+  intro c hc
+  have hne : c ≠ col := by
+    intro heq
+    subst heq
+    omega
+  simp only [hne, ↓reduceIte]
+  exact hinv.2 c (by omega)
+
+/-- `Row::copy_from_padded` copies `0..min(otherOcc, cols)` and blanks only `copyLen..prevOcc`,
+    producing a row pointwise identical to copying the full padded source row while maintaining
+    `OccupiedInv` with `occ' = min(otherOcc, cols)`. -/
+theorem occupied_copy_from_padded {Cell : Type} (cols otherCols : Nat) (blank : Cell)
+    (dst : Fin cols → Cell) (prevOcc : Nat)
+    (src : Fin otherCols → Cell) (otherOcc : Nat)
+    (hdst : OccupiedInv cols blank dst prevOcc)
+    (hsrc : OccupiedInv otherCols blank src otherOcc) :
+    let copyLen := min otherOcc cols
+    let dst' : Fin cols → Cell := fun c =>
+      if h : c.val < copyLen then src ⟨c.val, by have := hsrc.1; omega⟩
+      else if c.val < prevOcc then blank
+      else dst c
+    let fullPadded : Fin cols → Cell := fun c =>
+      if h : c.val < otherCols then src ⟨c.val, h⟩ else blank
+    (∀ c : Fin cols, dst' c = fullPadded c) ∧ OccupiedInv cols blank dst' copyLen := by
+  intro copyLen dst' fullPadded
+  have hpoint : ∀ c : Fin cols, dst' c = fullPadded c := by
+    intro c
+    by_cases h1 : c.val < copyLen
+    · have hlt : c.val < otherCols := by have := hsrc.1; omega
+      simp only [dst', fullPadded, h1, hlt, ↓reduceDIte]
+    · simp only [dst', h1, ↓reduceDIte]
+      by_cases h2 : c.val < prevOcc
+      · simp only [h2, ↓reduceIte]
+        by_cases h3 : c.val < otherCols
+        · simp only [fullPadded, h3, ↓reduceDIte]
+          exact (hsrc.2 ⟨c.val, h3⟩ (by dsimp only; have := c.isLt; simp only [copyLen] at h1; omega)).symm
+        · simp only [fullPadded, h3, ↓reduceDIte]
+      · simp only [h2, ↓reduceIte]
+        have hdb : dst c = blank := hdst.2 c (by omega)
+        rw [hdb]
+        by_cases h3 : c.val < otherCols
+        · simp only [fullPadded, h3, ↓reduceDIte]
+          exact (hsrc.2 ⟨c.val, h3⟩ (by dsimp only; have := c.isLt; simp only [copyLen] at h1; omega)).symm
+        · simp only [fullPadded, h3, ↓reduceDIte]
+  refine ⟨hpoint, ⟨Nat.min_le_right _ _, ?_⟩⟩
+  intro c hc
+  rw [hpoint c]
+  by_cases h3 : c.val < otherCols
+  · simp only [fullPadded, h3, ↓reduceDIte]
+    exact hsrc.2 ⟨c.val, h3⟩ (by dsimp only; have := c.isLt; simp only [copyLen] at hc; omega)
+  · simp only [fullPadded, h3, ↓reduceDIte]
+
+/-- Erasing `start..stop` with `blank` and shrinking `occupied` when `stop ≥ occ`
+    preserves `OccupiedInv`. -/
+theorem occupied_erase_blank {Cell : Type} (cols : Nat) (blank : Cell)
+    (cells : Fin cols → Cell) (occ start stop : Nat)
+    (hinv : OccupiedInv cols blank cells occ) :
+    let cells' : Fin cols → Cell := fun c =>
+      if start ≤ c.val ∧ c.val < stop then blank else cells c
+    let occ' := if stop ≥ occ then min occ start else occ
+    OccupiedInv cols blank cells' occ' := by
+  intro cells' occ'
+  refine ⟨by have := hinv.1; simp only [occ']; split <;> omega, ?_⟩
+  intro c hc
+  dsimp only [cells']
+  split
+  · rfl
+  · rename_i hnot
+    by_cases hge : occ ≤ c.val
+    · exact hinv.2 c hge
+    · exfalso
+      by_cases hstop : stop ≥ occ
+      · simp only [occ', hstop, ↓reduceIte] at hc
+        omega
+      · simp only [occ', hstop, ↓reduceIte] at hc
+        omega
+
+end RowOccupied
+
+/-! ## 8. `fade_blink_next_wake` hold-phase constancy -/
+
+section FadeBlinkHold
+
+inductive BlinkPhase where
+  | Solid
+  | FadeDown
+  | Hidden
+  | FadeUp
+  deriving DecidableEq
+
+/-- Exact phase classification over a cycle of length `10 * k` (`k > 0`):
+    `[0, 4k)` Solid (`alpha = 1.0`), `[4k, 7k)` FadeDown,
+    `[7k, 8k)` Hidden (`alpha = 0.0`), `[8k, 10k)` FadeUp. -/
+def blinkPhase (k pos : Nat) : BlinkPhase :=
+  let p := pos % (10 * k)
+  if p < 4 * k then BlinkPhase.Solid
+  else if p < 7 * k then BlinkPhase.FadeDown
+  else if p < 8 * k then BlinkPhase.Hidden
+  else BlinkPhase.FadeUp
+
+/-- Sleep duration until the next opacity change (matching `fade_blink_next_wake`). -/
+def blinkNextWake (k frame pos : Nat) : Nat :=
+  let p := pos % (10 * k)
+  if p < 4 * k then max (4 * k - p) frame
+  else if p < 7 * k then frame
+  else if p < 8 * k then max (8 * k - p) frame
+  else frame
+
+/-- During the solid hold (`p < 4k`), every intermediate instant before `4k` has `Solid` phase. -/
+theorem blink_solid_hold_constant (k pos dt : Nat) (_hk : k > 0)
+    (hsolid : pos % (10 * k) < 4 * k)
+    (hdt : dt < 4 * k - pos % (10 * k)) :
+    blinkPhase k (pos + dt) = BlinkPhase.Solid := by
+  unfold blinkPhase
+  have hdt_lt : dt < 10 * k := by omega
+  have hsum_lt : pos % (10 * k) + dt < 10 * k := by omega
+  have hmod : (pos + dt) % (10 * k) = pos % (10 * k) + dt := by
+    rw [Nat.add_mod, Nat.mod_eq_of_lt hdt_lt, Nat.mod_eq_of_lt hsum_lt]
+  dsimp only
+  rw [hmod]
+  have hlt : pos % (10 * k) + dt < 4 * k := by omega
+  simp [hlt]
+
+/-- During the hidden hold (`7k ≤ p < 8k`), every intermediate instant before `8k` has `Hidden` phase. -/
+theorem blink_hidden_hold_constant (k pos dt : Nat) (_hk : k > 0)
+    (hge : 7 * k ≤ pos % (10 * k))
+    (hlt : pos % (10 * k) < 8 * k)
+    (hdt : dt < 8 * k - pos % (10 * k)) :
+    blinkPhase k (pos + dt) = BlinkPhase.Hidden := by
+  unfold blinkPhase
+  have hdt_lt : dt < 10 * k := by omega
+  have hsum_lt : pos % (10 * k) + dt < 10 * k := by omega
+  have hmod : (pos + dt) % (10 * k) = pos % (10 * k) + dt := by
+    rw [Nat.add_mod, Nat.mod_eq_of_lt hdt_lt, Nat.mod_eq_of_lt hsum_lt]
+  dsimp only
+  rw [hmod]
+  have h1 : ¬ (pos % (10 * k) + dt < 4 * k) := by omega
+  have h2 : ¬ (pos % (10 * k) + dt < 7 * k) := by omega
+  have h3 : pos % (10 * k) + dt < 8 * k := by omega
+  simp [h1, h2, h3]
+
+/-- `blinkNextWake` always makes positive forward progress of at least `frame`. -/
+theorem blink_next_wake_ge_frame (k frame pos : Nat) :
+    frame ≤ blinkNextWake k frame pos := by
+  unfold blinkNextWake
+  dsimp only
+  split
+  · omega
+  · split
+    · exact Nat.le_refl _
+    · split
+      · omega
+      · exact Nat.le_refl _
+
+end FadeBlinkHold
+
 end TronProofs
 
 #print axioms TronProofs.scroll_up_preserves
@@ -293,3 +612,14 @@ end TronProofs
 #print axioms TronProofs.sanitizeLoop_clean
 #print axioms TronProofs.dominantAxis_orthogonal
 #print axioms TronProofs.wheel_burst_bounded
+#print axioms TronProofs.scrollbackSnap_exact
+#print axioms TronProofs.scrollbackSnap_stationary_reuses_all
+#print axioms TronProofs.wgslRingWrap_eq_mod
+#print axioms TronProofs.ringRotateUp_preserves_slots
+#print axioms TronProofs.ringRotateDown_preserves_slots
+#print axioms TronProofs.ringRotate_roundtrip
+#print axioms TronProofs.occupied_copy_from_padded
+#print axioms TronProofs.occupied_erase_blank
+#print axioms TronProofs.blink_solid_hold_constant
+#print axioms TronProofs.blink_hidden_hold_constant
+#print axioms TronProofs.blink_next_wake_ge_frame

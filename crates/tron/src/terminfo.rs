@@ -46,6 +46,28 @@ pub fn path_with(dir: &Path) -> OsString {
     value
 }
 
+/// Fast filesystem probe of standard system terminfo directories so cold startup
+/// avoids spawning `infocmp` when `xterm-tron` is not installed system-wide.
+fn has_system_terminfo_file() -> bool {
+    const STANDARD_DIRS: &[&str] = &[
+        "/etc/terminfo",
+        "/lib/terminfo",
+        "/usr/lib/terminfo",
+        "/usr/share/terminfo",
+        "/usr/local/share/terminfo",
+        "/opt/homebrew/share/terminfo",
+        "/opt/local/share/terminfo",
+        "/run/current-system/sw/share/terminfo",
+    ];
+    let has_entry = |dir: &Path| ["x", "78"].iter().any(|sub| dir.join(sub).join("xterm-tron").exists());
+    if let Some(home) = std::env::home_dir()
+        && has_entry(&home.join(".terminfo"))
+    {
+        return true;
+    }
+    STANDARD_DIRS.iter().any(|dir| has_entry(Path::new(dir)))
+}
+
 /// Returns `true` if an up-to-date `xterm-tron` entry is already found in the
 /// default terminfo search paths without needing `TERMINFO_DIRS`.
 ///
@@ -58,6 +80,9 @@ pub fn is_system_installed() -> bool {
     }
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
+        if !has_system_terminfo_file() {
+            return false;
+        }
         let Ok(output) = Command::new("infocmp")
             .args(["-x", "xterm-tron"])
             .env_remove("TERMINFO")
