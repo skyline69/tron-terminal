@@ -284,7 +284,7 @@ jobs:
       - name: Build the disk image
         run: |
           tiffutil -cathidpicheck dist/macos/background.png dist/macos/background@2x.png -out background.tiff
-          pipx run --spec dmgbuild==1.6.7 dmgbuild -s dist/macos/dmg-settings.py \
+          pipx run --spec dmgbuild==2.0.0 dmgbuild -s dist/macos/dmg-settings.py \
             -D app=tron.app -D background=background.tiff -D icon=tron.icns \
             tron "tron-$VERSION-macos.dmg"
           shasum -a 256 "tron-$VERSION-macos.dmg" > "tron-$VERSION-macos.dmg.sha256"
