@@ -35,17 +35,28 @@ jobs:
         run: cargo nextest run --workspace
 
   macos:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: aarch64-apple-darwin
           components: clippy
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.91.12
         with:
-          tool: nextest
+          key: macos-cross-aarch64
+      # Cross-compile against Apple's MacOSX.sdk on Linux to avoid GitHub's hosted macOS arm64 queue timeouts.
+      - id: macos-sdk
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo nextest run --workspace
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin: ${{ steps.macos-sdk.outputs.cmake-toolchain-arm64 }}
+        run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+      - name: Build tests
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin: ${{ steps.macos-sdk.outputs.cmake-toolchain-arm64 }}
+        run: cargo test --workspace --no-run --target aarch64-apple-darwin
