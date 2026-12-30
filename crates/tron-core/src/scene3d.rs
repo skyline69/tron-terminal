@@ -31,6 +31,10 @@ pub enum AssetFormat {
     /// Binary glTF 2.0 (`.glb`).
     #[default]
     Glb,
+    /// Binary or ASCII STL triangle mesh (`.stl`).
+    Stl,
+    /// ASCII or binary PLY triangle mesh / point cloud (`.ply`).
+    Ply,
 }
 
 /// Shading preset for a 3D viewport placement.
@@ -269,7 +273,7 @@ impl Scene3d {
         if control.id > 0 {
             resp.push_str(&format!(",i={}", control.id));
         }
-        resp.push_str(&format!(",v=0,fmt=glb,ext=0,pick=1,max_mem={};OK\x1b\\", self.quota));
+        resp.push_str(&format!(",v=0,fmt=glb+stl+ply,ext=0,pick=1,max_mem={};OK\x1b\\", self.quota));
         Outcome { response: Some(resp.into_bytes()), cursor_advance: None }
     }
 
@@ -802,7 +806,7 @@ impl Scene3d {
     }
 }
 
-/// Validates binary container framing synchronously in `tron-core`.
+/// Validates binary/text container framing synchronously in `tron-core`.
 fn validate_asset(format: AssetFormat, bytes: &[u8]) -> Result<(), &'static str> {
     match format {
         AssetFormat::Glb => {
@@ -819,6 +823,39 @@ fn validate_asset(format: AssetFormat, bytes: &[u8]) -> Result<(), &'static str>
             let length = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
             if length < 12 || length > bytes.len() {
                 return Err("EBADFORMAT:glb length exceeds payload");
+            }
+            Ok(())
+        }
+        AssetFormat::Stl => {
+            if bytes.len() < 15 {
+                return Err("EBADFORMAT:stl payload too short");
+            }
+            // Binary STL: 80-byte header + u32 count + count * 50 bytes.
+            if bytes.len() >= 84 {
+                let tri_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+                if let Some(expected) = tri_count.checked_mul(50).and_then(|n| n.checked_add(84))
+                    && expected == bytes.len()
+                    && tri_count <= 2_000_000
+                {
+                    return Ok(());
+                }
+            }
+            // ASCII STL starts with "solid" and contains "facet" or "endsolid".
+            let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).map_or(bytes, |i| &bytes[i..]);
+            if trimmed.starts_with(b"solid")
+                && (trimmed.windows(5).any(|w| w == b"facet") || trimmed.windows(8).any(|w| w == b"endsolid"))
+            {
+                return Ok(());
+            }
+            Err("EBADFORMAT:invalid binary or ASCII STL payload")
+        }
+        AssetFormat::Ply => {
+            if !(bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n")) {
+                return Err("EBADFORMAT:invalid PLY magic");
+            }
+            let header_cap = bytes.len().min(64 * 1024);
+            if !bytes[..header_cap].windows(10).any(|w| w == b"end_header") {
+                return Err("EBADFORMAT:missing PLY end_header");
             }
             Ok(())
         }
@@ -974,6 +1011,8 @@ impl Control {
                 }
                 "f" => match val {
                     "glb" => ctrl.format = AssetFormat::Glb,
+                    "stl" => ctrl.format = AssetFormat::Stl,
+                    "ply" => ctrl.format = AssetFormat::Ply,
                     other => return Err(format!("EUNSUPPORTED:unsupported format `{other}`")),
                 },
                 "t" => {
@@ -1106,7 +1145,7 @@ fn parse_camera(val: &str) -> Result<CameraSpec, String> {
 
 fn parse_animation(val: &str) -> Result<AnimationMode, String> {
     match val {
-        "0" | "off" => Ok(AnimationMode::Paused(0.0)),
+        "0" | "off" | "pause" => Ok(AnimationMode::Paused(0.0)),
         "1" | "play" => Ok(AnimationMode::Play { clip: 0 }),
         other => {
             if let Some(clip) = other.strip_prefix("play:") {
@@ -1159,7 +1198,7 @@ mod tests {
         assert_eq!(s.generation(), 0);
         assert!(out.cursor_advance.is_none());
         let resp = String::from_utf8(out.response.unwrap_or_default()).unwrap_or_default();
-        assert!(resp.starts_with("\x1b_T3a=q,i=7,v=0,fmt=glb,ext=0,pick=1,max_mem="));
+        assert!(resp.starts_with("\x1b_T3a=q,i=7,v=0,fmt=glb+stl+ply,ext=0,pick=1,max_mem="));
         assert!(resp.ends_with(";OK\x1b\\"));
     }
 

@@ -9,7 +9,8 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use tron_core::{
-    CameraSpec, InteractionMode, PLACEHOLDER, ShadingMode, ViewportBackground, ViewportCursor, placeholder_diacritic,
+    AnimationMode, AssetFormat, CameraSpec, InteractionMode, PLACEHOLDER, ShadingMode, ViewportBackground,
+    ViewportCursor, placeholder_diacritic,
 };
 
 use crate::math::OrbitCamera;
@@ -40,6 +41,8 @@ pub struct PlaceOptions {
     pub cursor: ViewportCursor,
     pub drag_cursor: ViewportCursor,
     pub camera: CameraSpec,
+    /// Animation playback mode (`anim=play`, `anim=play:<clip>`, or paused).
+    pub animation: AnimationMode,
     /// Enable 3D raycast pick event reporting (`pick=1`).
     pub pick: bool,
     /// Response suppression: `0` = all, `1` = errors only, `2` = silent.
@@ -69,10 +72,28 @@ pub fn encode_query(id: u32) -> Vec<u8> {
     if id > 0 { format!("\x1b_T3a=q,i={id}\x1b\\\x1b[c").into_bytes() } else { b"\x1b_T3a=q\x1b\\\x1b[c".to_vec() }
 }
 
-/// Encodes a `t=f` file load (`a=l`) for a local `.glb` path.
+/// Infers [`AssetFormat`] from a file path extension (defaults to [`AssetFormat::Glb`]).
+pub fn format_from_path(path: &Path) -> AssetFormat {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("stl") => AssetFormat::Stl,
+        Some("ply") => AssetFormat::Ply,
+        _ => AssetFormat::Glb,
+    }
+}
+
+fn format_str(fmt: AssetFormat) -> &'static str {
+    match fmt {
+        AssetFormat::Glb => "glb",
+        AssetFormat::Stl => "stl",
+        AssetFormat::Ply => "ply",
+    }
+}
+
+/// Encodes a `t=f` file load (`a=l`) for a local `.glb`/`.stl`/`.ply` path.
 pub fn encode_load_file(asset_id: u32, path: &Path, quiet: u8) -> Vec<u8> {
+    let fmt = format_str(format_from_path(path));
     let encoded_path = BASE64.encode(path.as_os_str().as_encoded_bytes());
-    let mut header = format!("a=l,i={asset_id},f=glb,t=f");
+    let mut header = format!("a=l,i={asset_id},f={fmt},t=f");
     if quiet > 0 {
         let _ = write!(header, ",q={quiet}");
     }
@@ -81,14 +102,26 @@ pub fn encode_load_file(asset_id: u32, path: &Path, quiet: u8) -> Vec<u8> {
 
 /// Encodes a `t=d` inline chunked load (`a=l`) for `.glb` bytes (works over SSH).
 pub fn encode_load_inline(asset_id: u32, glb: &[u8], compress: bool, quiet: u8) -> Vec<u8> {
-    let mut first_header = format!("a=l,i={asset_id},f=glb,t=d");
+    encode_load_inline_format(asset_id, AssetFormat::Glb, glb, compress, quiet)
+}
+
+/// Encodes a `t=d` inline chunked load (`a=l`) with explicit [`AssetFormat`].
+pub fn encode_load_inline_format(
+    asset_id: u32,
+    format: AssetFormat,
+    data: &[u8],
+    compress: bool,
+    quiet: u8,
+) -> Vec<u8> {
+    let fmt = format_str(format);
+    let mut first_header = format!("a=l,i={asset_id},f={fmt},t=d");
     if compress {
         first_header.push_str(",o=z");
     }
     if quiet > 0 {
         let _ = write!(first_header, ",q={quiet}");
     }
-    encode_chunked_payload(&first_header, glb, compress, quiet)
+    encode_chunked_payload(&first_header, data, compress, quiet)
 }
 
 /// Encodes a standalone placement (`a=p`) for a previously loaded asset.
@@ -103,8 +136,9 @@ pub fn encode_place(asset_id: u32, placement_id: u32, opts: &PlaceOptions) -> Ve
 
 /// Encodes a combined transmit-and-place (`a=T`) using a local file path (`t=f`).
 pub fn encode_transmit_and_place_file(asset_id: u32, placement_id: u32, path: &Path, opts: &PlaceOptions) -> Vec<u8> {
+    let fmt = format_str(format_from_path(path));
     let encoded_path = BASE64.encode(path.as_os_str().as_encoded_bytes());
-    let mut header = String::from("a=T,f=glb,t=f");
+    let mut header = format!("a=T,f={fmt},t=f");
     if asset_id > 0 {
         let _ = write!(header, ",i={asset_id}");
     }
@@ -115,7 +149,7 @@ pub fn encode_transmit_and_place_file(asset_id: u32, placement_id: u32, path: &P
     format!("\x1b_T3{header};{encoded_path}\x1b\\").into_bytes()
 }
 
-/// Encodes a combined transmit-and-place (`a=T`) using chunked inline base64 (`t=d`).
+/// Encodes a combined transmit-and-place (`a=T`) using chunked inline base64 (`t=d`) for `.glb`.
 pub fn encode_transmit_and_place_inline(
     asset_id: u32,
     placement_id: u32,
@@ -123,7 +157,20 @@ pub fn encode_transmit_and_place_inline(
     compress: bool,
     opts: &PlaceOptions,
 ) -> Vec<u8> {
-    let mut header = String::from("a=T,f=glb,t=d");
+    encode_transmit_and_place_inline_format(asset_id, placement_id, AssetFormat::Glb, glb, compress, opts)
+}
+
+/// Encodes a combined transmit-and-place (`a=T`) using chunked inline base64 (`t=d`) with explicit [`AssetFormat`].
+pub fn encode_transmit_and_place_inline_format(
+    asset_id: u32,
+    placement_id: u32,
+    format: AssetFormat,
+    data: &[u8],
+    compress: bool,
+    opts: &PlaceOptions,
+) -> Vec<u8> {
+    let fmt = format_str(format);
+    let mut header = format!("a=T,f={fmt},t=d");
     if asset_id > 0 {
         let _ = write!(header, ",i={asset_id}");
     }
@@ -134,7 +181,7 @@ pub fn encode_transmit_and_place_inline(
         header.push_str(",o=z");
     }
     append_place_options(&mut header, opts);
-    encode_chunked_payload(&header, glb, compress, opts.quiet)
+    encode_chunked_payload(&header, data, compress, opts.quiet)
 }
 
 /// Parameters for a live scene update (`a=u`).
@@ -145,6 +192,7 @@ pub struct UpdateOptions<'a> {
     pub cursor: Option<ViewportCursor>,
     pub drag_cursor: Option<ViewportCursor>,
     pub camera: Option<CameraSpec>,
+    pub animation: Option<AnimationMode>,
     pub json_payload: Option<&'a str>,
     pub quiet: u8,
 }
@@ -166,6 +214,18 @@ pub fn encode_update(asset_id: u32, opts: &UpdateOptions<'_>) -> Vec<u8> {
     }
     if let Some(cam) = opts.camera {
         let _ = write!(header, ",cam={}", format_camera(cam));
+    }
+    if let Some(anim) = opts.animation {
+        match anim {
+            AnimationMode::Paused(t) if t > 0.0 => {
+                let _ = write!(header, ",anim=pause,t_anim={t:.4}");
+            }
+            AnimationMode::Paused(_) => header.push_str(",anim=pause"),
+            AnimationMode::Play { clip: 0 } => header.push_str(",anim=play"),
+            AnimationMode::Play { clip } => {
+                let _ = write!(header, ",anim=play:{clip}");
+            }
+        }
     }
     if opts.quiet > 0 {
         let _ = write!(header, ",q={}", opts.quiet);
@@ -283,6 +343,16 @@ fn append_place_options(header: &mut String, opts: &PlaceOptions) {
     }
     if opts.camera != CameraSpec::Auto {
         let _ = write!(header, ",cam={}", format_camera(opts.camera));
+    }
+    match opts.animation {
+        AnimationMode::Paused(t) if t > 0.0 => {
+            let _ = write!(header, ",t_anim={t:.4}");
+        }
+        AnimationMode::Paused(_) => {}
+        AnimationMode::Play { clip: 0 } => header.push_str(",anim=play"),
+        AnimationMode::Play { clip } => {
+            let _ = write!(header, ",anim=play:{clip}");
+        }
     }
     if opts.pick {
         header.push_str(",pick=1");

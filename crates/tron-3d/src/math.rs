@@ -48,6 +48,32 @@ pub fn vec3_normalize(a: Vec3) -> Vec3 {
     if len > 1e-8 { vec3_scale(a, 1.0 / len) } else { [0.0, 1.0, 0.0] }
 }
 
+#[inline]
+pub fn vec3_lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Spherical linear interpolation between two unit quaternions (`[x, y, z, w]`).
+pub fn quat_slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let mut b = b;
+    if dot < 0.0 {
+        dot = -dot;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    let out = if dot > 0.9995 {
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+    } else {
+        let theta = dot.clamp(-1.0, 1.0).acos();
+        let sin_theta = theta.sin().max(1e-6);
+        let wa = ((1.0 - t) * theta).sin() / sin_theta;
+        let wb = (t * theta).sin() / sin_theta;
+        [a[0] * wa + b[0] * wb, a[1] * wa + b[1] * wb, a[2] * wa + b[2] * wb, a[3] * wa + b[3] * wb]
+    };
+    let len = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+    if len > 1e-8 { [out[0] / len, out[1] / len, out[2] / len, out[3] / len] } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
 pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
     let mut out = [[0.0; 4]; 4];
     for c in 0..4 {
@@ -119,6 +145,9 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub target: Vec3,
     pub fov_y: f32,
+    /// Angular inertia velocity in radians/sec (damped smoothly after drag release).
+    pub vel_yaw: f32,
+    pub vel_pitch: f32,
 }
 
 impl OrbitCamera {
@@ -127,7 +156,7 @@ impl OrbitCamera {
         let fov_y = 40.0f32.to_radians();
         let radius = radius.max(0.05);
         let distance = (radius / (fov_y * 0.5).sin()) * 1.15;
-        Self { yaw: 0.65, pitch: 0.38, distance, target: center, fov_y }
+        Self { yaw: 0.65, pitch: 0.38, distance, target: center, fov_y, vel_yaw: 0.0, vel_pitch: 0.0 }
     }
 
     pub fn from_spec(spec: CameraSpec, center: Vec3, radius: f32) -> Self {
@@ -139,6 +168,8 @@ impl OrbitCamera {
                 distance: distance.max(0.01),
                 target,
                 fov_y: fov_deg.clamp(5.0, 150.0).to_radians(),
+                vel_yaw: 0.0,
+                vel_pitch: 0.0,
             },
         }
     }
@@ -155,8 +186,39 @@ impl OrbitCamera {
 
     pub fn orbit(&mut self, dx_px: f32, dy_px: f32) {
         const SENSITIVITY: f32 = 0.008;
-        self.yaw -= dx_px * SENSITIVITY;
-        self.pitch = (self.pitch + dy_px * SENSITIVITY).clamp(-1.54, 1.54);
+        let dyaw = -dx_px * SENSITIVITY;
+        let dpitch = dy_px * SENSITIVITY;
+        self.yaw += dyaw;
+        self.pitch = (self.pitch + dpitch).clamp(-1.54, 1.54);
+        self.vel_yaw = (self.vel_yaw * 0.45 + (dyaw * 45.0).clamp(-10.0, 10.0) * 0.55).clamp(-10.0, 10.0);
+        self.vel_pitch = (self.vel_pitch * 0.45 + (dpitch * 45.0).clamp(-8.0, 8.0) * 0.55).clamp(-8.0, 8.0);
+    }
+
+    pub fn stop_inertia(&mut self) {
+        self.vel_yaw = 0.0;
+        self.vel_pitch = 0.0;
+    }
+
+    pub fn has_inertia(&self) -> bool {
+        self.vel_yaw.abs() > 1e-3 || self.vel_pitch.abs() > 1e-3
+    }
+
+    /// Advances smooth post-drag orbit inertia by `dt_secs` with exponential damping.
+    /// Returns `true` if the camera moved.
+    pub fn step_inertia(&mut self, dt_secs: f32) -> bool {
+        if !self.has_inertia() {
+            return false;
+        }
+        let dt = dt_secs.clamp(0.0, 0.05);
+        self.yaw += self.vel_yaw * dt;
+        self.pitch = (self.pitch + self.vel_pitch * dt).clamp(-1.54, 1.54);
+        let damp = (-7.5 * dt).exp();
+        self.vel_yaw *= damp;
+        self.vel_pitch *= damp;
+        if !self.has_inertia() {
+            self.stop_inertia();
+        }
+        true
     }
 
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, viewport_height: f32) {

@@ -259,3 +259,120 @@ fn u1_virtual_placeholder_clips_and_raycast_picks_named_node() -> Result<(), Box
     assert_eq!(corner_px[..3], bg, "corner outside U=1 pane must remain untouched background");
     Ok(())
 }
+
+#[test]
+fn stl_mesh_ply_point_cloud_animation_msaa_and_inertia_render_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+
+    use tron_3d::{
+        build_demo_ply_cloud, build_demo_stl, build_inspector_demo_glb, encode_transmit_and_place_inline_format,
+    };
+    use tron_core::{AnimationMode, AssetFormat};
+
+    let Ok(mut fonts) = FontSystem::new("monospace", 12.0, 1.0) else {
+        eprintln!("skipped: no monospace font");
+        return Ok(());
+    };
+    let Ok(gpu) = pollster::block_on(Gpu::new()) else {
+        eprintln!("skipped: no GPU");
+        return Ok(());
+    };
+
+    let metrics = fonts.metrics();
+    let (cols, rows) = (40usize, 18usize);
+    let width = cols as u32 * metrics.width;
+    let height = rows as u32 * metrics.height;
+
+    let count_lit = |frame: &[u8], bg: [u8; 3]| -> usize {
+        frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                let dr = i32::from(px[0]) - i32::from(bg[0]);
+                let dg = i32::from(px[1]) - i32::from(bg[1]);
+                let db = i32::from(px[2]) - i32::from(bg[2]);
+                dr.abs() + dg.abs() + db.abs() > 35
+            })
+            .count()
+    };
+
+    let mut renderer = TerminalRenderer::new(
+        gpu.clone(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        width,
+        height,
+        metrics,
+        [0.0, 0.0],
+        Theme::default(),
+    );
+    renderer.set_center_grid(false);
+    let mut scene3d = Scene3dRenderer::new(gpu.clone());
+    assert!(scene3d.msaa_sample_count().is_none(), "3D pipelines must stay lazy until first scene");
+
+    // 1. Render a binary `.stl` mesh through T3.
+    let mut term = Terminal::new(cols, rows, 100);
+    term.set_cell_pixels(metrics.width, metrics.height);
+    let mut parser = Parser::new();
+    parser.advance(&mut term, b"\x1b[?25l");
+    let stl = build_demo_stl();
+    let opts = PlaceOptions { cols: 28, rows: 14, ..PlaceOptions::default() };
+    let seq = encode_transmit_and_place_inline_format(10, 0, AssetFormat::Stl, &stl, true, &opts);
+    parser.advance(&mut term, &seq);
+    let mut snap = Snapshot::default();
+    term.snapshot(&mut snap);
+    assert!(scene3d.sync_and_render(&snap, metrics, &mut renderer));
+    assert!(matches!(scene3d.msaa_sample_count(), Some(1 | 4)));
+    renderer.prepare(&snap, &mut fonts, true);
+    let stl_frame = render_readback(&gpu, &mut renderer, width, height)?;
+    assert!(count_lit(&stl_frame, snap.palette.background) > 300, "expected lit STL pixels");
+
+    // 2. Render a `.ply` point cloud through T3 (instanced circular point splats).
+    parser.advance(&mut term, b"\x1b[2J\x1b[H");
+    let ply = build_demo_ply_cloud();
+    let seq = encode_transmit_and_place_inline_format(11, 0, AssetFormat::Ply, &ply, true, &opts);
+    parser.advance(&mut term, &seq);
+    term.snapshot(&mut snap);
+    assert!(scene3d.sync_and_render(&snap, metrics, &mut renderer));
+    renderer.prepare(&snap, &mut fonts, true);
+    let ply_frame = render_readback(&gpu, &mut renderer, width, height)?;
+    assert!(count_lit(&ply_frame, snap.palette.background) > 250, "expected lit PLY point splat pixels");
+
+    // 3. Render an animated `.glb` (`anim=play`) and verify `tick()` advances frames + orbit inertia decays.
+    parser.advance(&mut term, b"\x1b[2J\x1b[H");
+    let glb = build_inspector_demo_glb();
+    let anim_opts =
+        PlaceOptions { cols: 28, rows: 14, animation: AnimationMode::Play { clip: 0 }, ..PlaceOptions::default() };
+    let seq = encode_transmit_and_place_inline_format(12, 0, AssetFormat::Glb, &glb, true, &anim_opts);
+    parser.advance(&mut term, &seq);
+    term.snapshot(&mut snap);
+    assert!(scene3d.sync_and_render(&snap, metrics, &mut renderer));
+    assert!(scene3d.needs_animation(&snap), "anim=play scene should request continuous animation frames");
+    renderer.prepare(&snap, &mut fonts, true);
+    let anim_frame_0 = render_readback(&gpu, &mut renderer, width, height)?;
+
+    // Advance animation by several ticks (300ms total) and verify rendered pixels move.
+    let mut now = Instant::now();
+    for _ in 0..10 {
+        now += Duration::from_millis(30);
+        assert!(scene3d.tick(&snap, now));
+    }
+    assert!(scene3d.sync_and_render(&snap, metrics, &mut renderer));
+    renderer.prepare(&snap, &mut fonts, true);
+    let anim_frame_1 = render_readback(&gpu, &mut renderer, width, height)?;
+    assert_ne!(anim_frame_0, anim_frame_1, "anim=play should advance animated glTF meshes");
+
+    // Test smooth orbit inertia: drag -> orbit -> release -> tick smoothly coasts camera.
+    scene3d.begin_drag((12, 0));
+    let yaw_before = scene3d.camera((12, 0)).ok_or("missing camera")?.yaw;
+    scene3d.orbit((12, 0), 40.0, 12.0);
+    let yaw_after_drag = scene3d.camera((12, 0)).ok_or("missing camera")?.yaw;
+    assert_ne!(yaw_before, yaw_after_drag);
+    scene3d.end_drag((12, 0));
+    now += Duration::from_millis(16);
+    assert!(scene3d.tick(&snap, now));
+    let yaw_coasting = scene3d.camera((12, 0)).ok_or("missing camera")?.yaw;
+    assert_ne!(yaw_after_drag, yaw_coasting, "released orbit drag should coast via inertia");
+
+    Ok(())
+}

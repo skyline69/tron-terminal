@@ -56,7 +56,8 @@ pub use tron_3d as scene3d;
 #[cfg(feature = "3d")]
 pub use tron_3d::{
     CamEvent, DeleteSelector, HitViewport, OrbitCamera, PickEvent, PickResult, PlaceOptions, Scene3dRenderer, T3Event,
-    UpdateOptions, ViewportSink, encode_cam_event, encode_pick_event, parse_t3_event, placeholder_cell_str,
+    UpdateOptions, ViewportSink, encode_cam_event, encode_load_inline_format, encode_pick_event,
+    encode_transmit_and_place_inline_format, format_from_path, parse_t3_event, placeholder_cell_str,
     placeholder_fg_rgb, placeholder_ul_rgb,
 };
 

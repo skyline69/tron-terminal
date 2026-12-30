@@ -7,10 +7,13 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tron_3d::{
-    DeleteSelector, PlaceOptions, UpdateOptions, build_demo_glb, encode_delete, encode_query,
-    encode_transmit_and_place_file, encode_transmit_and_place_inline, encode_update,
+    DeleteSelector, PlaceOptions, UpdateOptions, build_demo_glb, build_demo_ply_cloud, build_demo_stl,
+    build_inspector_demo_glb, encode_delete, encode_query, encode_transmit_and_place_file,
+    encode_transmit_and_place_inline_format, encode_update, format_from_path,
 };
-use tron_core::{CameraSpec, InteractionMode, ShadingMode, ViewportBackground, ViewportCursor};
+use tron_core::{
+    AnimationMode, AssetFormat, CameraSpec, InteractionMode, ShadingMode, ViewportBackground, ViewportCursor,
+};
 
 #[derive(Parser)]
 #[command(name = "t3d", about = "Display interactive 3D models in terminals supporting the Tron 3D (T3) protocol")]
@@ -21,8 +24,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Display a built-in procedural 3D torus knot (no external files needed).
+    /// Display a built-in procedural 3D demo (`.glb`, `.stl`, or `.ply` point cloud).
     Demo {
+        #[arg(long, value_enum, default_value_t = CliDemoFormat::Glb)]
+        format: CliDemoFormat,
+        /// Enable looping glTF animation playback (`anim=play`, uses the animated inspector scene for `glb`).
+        #[arg(long)]
+        anim: bool,
         #[arg(long, default_value_t = 48)]
         cols: u32,
         #[arg(long, default_value_t = 20)]
@@ -40,9 +48,9 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         id: u32,
     },
-    /// Display a binary glTF 2.0 (`.glb`) file inside the terminal.
+    /// Display a `.glb`, `.stl`, or `.ply` file inside the terminal.
     Show {
-        /// Path to the `.glb` file.
+        /// Path to the `.glb`, `.stl`, or `.ply` file.
         file: PathBuf,
         #[arg(long, default_value_t = 48)]
         cols: u32,
@@ -58,6 +66,9 @@ enum Command {
         /// Active drag CSS cursor name (`auto`, `grabbing`, `move`, ...).
         #[arg(long, default_value = "auto")]
         drag_cursor: String,
+        /// Play glTF animation (`play`, `play:<clip>`, `pause`, or timestamp seconds).
+        #[arg(long)]
+        anim: Option<String>,
         #[arg(long, default_value_t = 1)]
         id: u32,
         /// Transmit bytes inline over the PTY (works over SSH).
@@ -70,7 +81,7 @@ enum Command {
         #[arg(long)]
         no_cursor_move: bool,
     },
-    /// Update shading, cursor, camera, or JSON transforms/debug overlay on an active 3D scene.
+    /// Update shading, cursor, camera, animation, or JSON transforms/debug overlay on an active 3D scene.
     Update {
         /// Asset ID to update.
         id: u32,
@@ -87,6 +98,9 @@ enum Command {
         /// Camera in `auto` or `yaw:pitch:dist:tx:ty:tz:fov` form.
         #[arg(long)]
         cam: Option<String>,
+        /// Animation control (`play`, `play:<clip>`, `pause`, or timestamp seconds).
+        #[arg(long)]
+        anim: Option<String>,
         /// JSON update payload (`{"transforms":..., "visibility":..., "debug":...}`).
         #[arg(long)]
         json: Option<String>,
@@ -102,6 +116,13 @@ enum Command {
     },
     /// Emit a `T3` capability probe (`a=q` + `DA1`).
     Probe,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CliDemoFormat {
+    Glb,
+    Stl,
+    Ply,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -123,6 +144,25 @@ impl From<CliShading> for ShadingMode {
             CliShading::Unlit => Self::Unlit,
         }
     }
+}
+
+fn parse_anim(val: &str) -> Result<AnimationMode, String> {
+    if val.eq_ignore_ascii_case("play") {
+        return Ok(AnimationMode::Play { clip: 0 });
+    }
+    if val.eq_ignore_ascii_case("pause") {
+        return Ok(AnimationMode::Paused(0.0));
+    }
+    if let Some(clip) = val.strip_prefix("play:") {
+        let idx: u32 = clip.parse().map_err(|_| format!("invalid animation clip `{clip}`"))?;
+        return Ok(AnimationMode::Play { clip: idx });
+    }
+    let t: f32 =
+        val.parse().map_err(|_| format!("expected `play`, `play:<clip>`, `pause`, or seconds; got `{val}`"))?;
+    if !t.is_finite() || t < 0.0 {
+        return Err(format!("invalid animation timestamp `{val}`"));
+    }
+    Ok(AnimationMode::Paused(t))
 }
 
 fn parse_cursor(val: &str) -> Result<ViewportCursor, String> {
@@ -173,8 +213,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stdout = io::stdout().lock();
 
     match cli.command {
-        Command::Demo { cols, rows, shading, bg, cursor, drag_cursor, id } => {
-            let glb = build_demo_glb();
+        Command::Demo { format, anim, cols, rows, shading, bg, cursor, drag_cursor, id } => {
+            let (fmt, bytes) = match format {
+                CliDemoFormat::Glb => {
+                    (AssetFormat::Glb, if anim { build_inspector_demo_glb() } else { build_demo_glb() })
+                }
+                CliDemoFormat::Stl => (AssetFormat::Stl, build_demo_stl()),
+                CliDemoFormat::Ply => (AssetFormat::Ply, build_demo_ply_cloud()),
+            };
             let opts = PlaceOptions {
                 cols,
                 rows,
@@ -183,14 +229,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 interaction: InteractionMode::Local,
                 cursor: parse_cursor(&cursor)?,
                 drag_cursor: parse_cursor(&drag_cursor)?,
+                animation: if anim { AnimationMode::Play { clip: 0 } } else { AnimationMode::default() },
                 quiet: 1,
                 ..PlaceOptions::default()
             };
-            let seq = encode_transmit_and_place_inline(id, 0, &glb, true, &opts);
+            let seq = encode_transmit_and_place_inline_format(id, 0, fmt, &bytes, true, &opts);
             stdout.write_all(&seq)?;
             stdout.write_all(b"\n")?;
         }
-        Command::Show { file, cols, rows, shading, bg, cursor, drag_cursor, id, inline, compress, no_cursor_move } => {
+        Command::Show {
+            file,
+            cols,
+            rows,
+            shading,
+            bg,
+            cursor,
+            drag_cursor,
+            anim,
+            id,
+            inline,
+            compress,
+            no_cursor_move,
+        } => {
+            let animation = match anim {
+                Some(a) => parse_anim(&a)?,
+                None => AnimationMode::default(),
+            };
             let opts = PlaceOptions {
                 cols,
                 rows,
@@ -200,12 +264,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 interaction: InteractionMode::Local,
                 cursor: parse_cursor(&cursor)?,
                 drag_cursor: parse_cursor(&drag_cursor)?,
+                animation,
                 quiet: 1,
                 ..PlaceOptions::default()
             };
             let seq = if inline {
+                let fmt = format_from_path(&file);
                 let bytes = fs::read(&file)?;
-                encode_transmit_and_place_inline(id, 0, &bytes, compress, &opts)
+                encode_transmit_and_place_inline_format(id, 0, fmt, &bytes, compress, &opts)
             } else {
                 let abs = fs::canonicalize(&file)?;
                 encode_transmit_and_place_file(id, 0, &abs, &opts)
@@ -215,7 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stdout.write_all(b"\n")?;
             }
         }
-        Command::Update { id, placement, shading, cursor, drag_cursor, cam, json } => {
+        Command::Update { id, placement, shading, cursor, drag_cursor, cam, anim, json } => {
             let camera = match cam {
                 Some(c) => Some(parse_cam(&c)?),
                 None => None,
@@ -228,12 +294,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(c) => Some(parse_cursor(&c)?),
                 None => None,
             };
+            let animation = match anim {
+                Some(a) => Some(parse_anim(&a)?),
+                None => None,
+            };
             let opts = UpdateOptions {
                 placement_id: placement,
                 shading: shading.map(Into::into),
                 cursor,
                 drag_cursor,
                 camera,
+                animation,
                 json_payload: json.as_deref(),
                 quiet: 1,
             };

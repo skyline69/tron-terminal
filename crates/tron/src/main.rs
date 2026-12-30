@@ -1907,7 +1907,9 @@ impl App {
                     session.blink_epoch = Instant::now();
                 } else {
                     session.mouse.buttons.clear();
-                    session.viewport3d.drag = None;
+                    if let Some(drag) = session.viewport3d.drag.take() {
+                        session.scene3d.end_drag(drag.key);
+                    }
                 }
                 if let Some(accessibility) = &mut session.accessibility {
                     accessibility.set_focused(focused);
@@ -3065,6 +3067,7 @@ impl Session {
 
         // Built without the lock, so the reader keeps parsing meanwhile.
         let t_prep = Instant::now();
+        self.scene3d.tick(&self.snapshot, now);
         self.scene3d.sync_and_render(&self.snapshot, self.fonts.metrics(), &mut self.renderer);
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
         let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
@@ -3152,10 +3155,11 @@ impl Session {
         // screen keep the display's rate; backgrounds run at `[shader] fps`.
         let ambient = self.renderer.has_ambient_animation() && !self.animations_paused(now);
         let ambient_interval = animation_interval(self.animation_fps, self.focused, power_state(), self.frame_interval);
+        let smooth_anim = self.renderer.has_smooth_animation() || self.scene3d.needs_animation(&self.snapshot);
         if has_display_link {
             let mode = choose_display_link_mode(
                 self.occluded,
-                want_native_vsync || self.renderer.has_smooth_animation(),
+                want_native_vsync || smooth_anim,
                 ambient,
                 ambient_interval,
                 self.frame_interval,
@@ -3163,7 +3167,7 @@ impl Session {
             );
             self.set_display_link(mode);
         } else if !self.occluded {
-            if self.renderer.has_smooth_animation() || (ambient && ambient_interval <= self.frame_interval) {
+            if smooth_anim || (ambient && ambient_interval <= self.frame_interval) {
                 // The next frame is asked for now, not on a timer: the compositor
                 // hands it over when the display is ready, and a timer that fires
                 // just after it would wait for the one after that.
@@ -4358,6 +4362,7 @@ impl Session {
     fn viewport3d_button(&mut self, pressed: bool, button: MouseButton) -> bool {
         if !pressed {
             if let Some(drag) = self.viewport3d.drag.take() {
+                self.scene3d.end_drag(drag.key);
                 if drag.pick && drag.moved_px < 4.0 {
                     let (x, y) = self.mouse.position;
                     if let Some(hit) = self.hit_3d_viewport(x, y)
@@ -4371,6 +4376,9 @@ impl Session {
                 }
                 let modes = self.shared.term.lock().modes();
                 self.update_pointer_icon(modes);
+                if self.scene3d.needs_animation(&self.snapshot) {
+                    self.schedule_redraw();
+                }
                 return true;
             }
             return false;
@@ -4413,6 +4421,7 @@ impl Session {
                     return true;
                 }
                 self.viewport3d.last_click = Some((key, now));
+                self.scene3d.begin_drag(key);
                 self.viewport3d.drag = Some(Viewport3dDrag {
                     key,
                     pan: self.modifiers.alt_key(),
@@ -4429,6 +4438,7 @@ impl Session {
             }
             MouseButton::Middle => {
                 self.viewport3d.focused = Some(key);
+                self.scene3d.begin_drag(key);
                 self.viewport3d.drag = Some(Viewport3dDrag {
                     key,
                     pan: true,

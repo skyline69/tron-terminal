@@ -1,16 +1,19 @@
-//! `tron-3d`: Tron 3D (`T3`) wire-protocol encoder, binary glTF 2.0 decoder,
-//! orbit camera math, and lazy `wgpu` 3D viewport renderer.
+//! `tron-3d`: Tron 3D (`T3`) wire-protocol encoder, binary glTF 2.0 / STL / PLY
+//! decoders, orbit camera math, and lazy `wgpu` 3D viewport renderer.
 //!
 //! Feature flags:
 //! - Default (`decode`, `render`): full decoder + GPU viewport renderer.
 //! - `default-features = false`: zero-GPU wire protocol encoder + camera math
 //!   for CLIs and TUIs (`ratatui`, scripts).
-//! - `decode`: binary glTF 2.0 (`.glb`) parser and procedural demo generator.
+//! - `decode`: binary glTF 2.0 (`.glb`), `.stl`, and `.ply` parsers + procedural demos.
 //! - `render`: lazy `wgpu` 3D viewport renderer (`Scene3dRenderer`).
 //! - `cli`: builds the `t3d` command-line tool.
 
 pub mod math;
 pub mod protocol;
+
+#[cfg(feature = "decode")]
+pub mod formats;
 
 #[cfg(feature = "decode")]
 pub mod glb;
@@ -21,14 +24,18 @@ pub mod render;
 pub use math::OrbitCamera;
 pub use protocol::{
     CamEvent, DeleteSelector, PickEvent, PlaceOptions, T3Event, UpdateOptions, encode_cam_event, encode_delete,
-    encode_load_file, encode_load_inline, encode_pick_event, encode_place, encode_query,
-    encode_transmit_and_place_file, encode_transmit_and_place_inline, encode_update, parse_t3_event,
-    placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
+    encode_load_file, encode_load_inline, encode_load_inline_format, encode_pick_event, encode_place, encode_query,
+    encode_transmit_and_place_file, encode_transmit_and_place_inline, encode_transmit_and_place_inline_format,
+    encode_update, format_from_path, parse_t3_event, placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
 };
 
 #[cfg(feature = "decode")]
+pub use formats::{MAX_POINTS, build_demo_ply_cloud, build_demo_stl, decode_asset, decode_ply, decode_stl};
+
+#[cfg(feature = "decode")]
 pub use glb::{
-    DecodeError, DecodedMaterial, DecodedMesh, DecodedNode, DecodedPrimitive, DecodedScene, Vertex3d, build_demo_glb,
+    AnimInterpolation, AnimationChannel, AnimationValues, DecodeError, DecodedAnimation, DecodedMaterial, DecodedMesh,
+    DecodedNode, DecodedPointCloud, DecodedPrimitive, DecodedScene, Point3d, Vertex3d, build_demo_glb,
     build_inspector_demo_glb, decode_glb,
 };
 

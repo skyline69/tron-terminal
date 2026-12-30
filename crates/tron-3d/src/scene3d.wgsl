@@ -192,3 +192,46 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     let a = clamp(in.color.a, 0.0, 1.0);
     return vec4<f32>(in.color.rgb * a, a);
 }
+
+// --- Instanced screen-space circular point splats for `.ply` point clouds ---
+
+struct PointIn {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct PointOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) quad_uv: vec2<f32>,
+};
+
+@vertex
+fn vs_point(@builtin(vertex_index) corner_idx: u32, p: PointIn) -> PointOut {
+    let corner = vec2<f32>(
+        select(-1.0, 1.0, (corner_idx & 1u) != 0u),
+        select(-1.0, 1.0, ((corner_idx >> 1u) & 1u) != 0u),
+    );
+    var clip = frame.view_proj * vec4<f32>(p.position, 1.0);
+    // Viewport size encoded in draw.params.xy (pixels); splat radius ~2.5 px.
+    let radius_ndc = (vec2<f32>(5.0, 5.0) / max(draw.params.xy, vec2<f32>(1.0))) * clip.w;
+    clip.x += corner.x * radius_ndc.x;
+    clip.y += corner.y * radius_ndc.y;
+
+    var out: PointOut;
+    out.clip_pos = clip;
+    out.color = p.color;
+    out.quad_uv = corner;
+    return out;
+}
+
+@fragment
+fn fs_point(in: PointOut) -> @location(0) vec4<f32> {
+    let d2 = dot(in.quad_uv, in.quad_uv);
+    if (d2 > 1.0) {
+        discard;
+    }
+    let edge = smoothstep(1.0, 0.55, d2);
+    let a = clamp(in.color.a * edge, 0.0, 1.0);
+    return vec4<f32>(in.color.rgb * a, a);
+}

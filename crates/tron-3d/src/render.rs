@@ -6,20 +6,22 @@
 
 use std::collections::HashMap as StdHashMap;
 use std::mem::size_of;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use foldhash::{HashMap, HashMapExt};
 use serde::Deserialize;
 use tron_core::{
-    InteractionMode, Scene3dAsset, Scene3dPlacement, ShadingMode, Snapshot, ViewportBackground, ViewportCursor,
-    placeholder_cell,
+    AnimationMode, InteractionMode, Scene3dAsset, Scene3dPlacement, ShadingMode, Snapshot, ViewportBackground,
+    ViewportCursor, placeholder_cell,
 };
 use tron_font::CellMetrics;
 use tron_render::{
     Gpu, SurfaceRenderer, TerminalRenderer, ViewportKey, ViewportNamespace, ViewportPlacement, ViewportTexture,
 };
 
-use crate::glb::{DecodedMaterial, DecodedScene, Vertex3d, decode_glb};
+use crate::formats::decode_asset;
+use crate::glb::{DecodedMaterial, DecodedScene, Point3d, Vertex3d};
 use crate::math::{
     MAT4_IDENTITY, Mat4, OrbitCamera, Vec3, mat4_from_trs, mat4_inverse, mat4_look_at_rh, mat4_mul,
     mat4_perspective_rh, mat4_transform_dir, mat4_transform_point, ray_aabb_intersect, ray_triangle_intersect,
@@ -133,18 +135,35 @@ const LINE_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     1 => Float32x4,
 ];
 
+const POINT_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+    0 => Float32x3,
+    1 => Float32x4,
+];
+
 struct Gpu3dPipelines {
+    sample_count: u32,
     frame_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     mesh_pipeline_cull: wgpu::RenderPipeline,
     mesh_pipeline_double_sided: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    point_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     white_view: wgpu::TextureView,
 }
 
 impl Gpu3dPipelines {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let color_x4 = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm)
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+        let depth_x4 = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Depth24Plus)
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+        let sample_count = if color_x4 && depth_x4 { 4 } else { 1 };
+        let multisample = wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false };
         let shader = device.create_shader_module(wgpu::include_wgsl!("scene3d.wgsl"));
 
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -226,7 +245,7 @@ impl Gpu3dPipelines {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample,
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs_mesh"),
@@ -266,10 +285,46 @@ impl Gpu3dPipelines {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_line"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let point_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tron3d point cloud"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_point"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Point3d>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &POINT_ATTRS,
+                })],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_point"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -314,11 +369,13 @@ impl Gpu3dPipelines {
         let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         Self {
+            sample_count,
             frame_layout,
             draw_layout,
             mesh_pipeline_cull,
             mesh_pipeline_double_sided,
             line_pipeline,
+            point_pipeline,
             sampler,
             white_view,
         }
@@ -341,10 +398,16 @@ struct GpuMesh {
     primitives: Vec<GpuPrimitive>,
 }
 
+struct GpuPointCloud {
+    buffer: wgpu::Buffer,
+    count: u32,
+}
+
 struct GpuAsset {
     generation: u64,
     scene: DecodedScene,
     meshes: Vec<GpuMesh>,
+    point_clouds: Vec<GpuPointCloud>,
     gpu_bytes: usize,
     last_used_tick: u64,
 }
@@ -357,7 +420,7 @@ impl GpuAsset {
         asset: &Scene3dAsset,
         tick: u64,
     ) -> Option<Self> {
-        let scene = match decode_glb(&asset.bytes) {
+        let scene = match decode_asset(asset.format, &asset.bytes) {
             Ok(s) => s,
             Err(error) => {
                 log::warn!("tron-3d: failed to decode asset {}: {error}", asset.id);
@@ -462,7 +525,24 @@ impl GpuAsset {
             meshes.push(GpuMesh { primitives });
         }
 
-        Some(Self { generation: asset.generation, scene, meshes, gpu_bytes, last_used_tick: tick })
+        let mut point_clouds = Vec::with_capacity(scene.point_clouds.len());
+        for cloud in &scene.point_clouds {
+            if cloud.points.is_empty() {
+                continue;
+            }
+            let bytes = bytemuck::cast_slice(&cloud.points);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tron3d point cloud"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytes);
+            gpu_bytes = gpu_bytes.saturating_add(bytes.len());
+            point_clouds.push(GpuPointCloud { buffer, count: cloud.points.len() as u32 });
+        }
+
+        Some(Self { generation: asset.generation, scene, meshes, point_clouds, gpu_bytes, last_used_tick: tick })
     }
 
     /// Lazily builds portable line-list vertices for wireframe shading only if wireframe is requested.
@@ -511,6 +591,7 @@ struct RenderCacheKey {
     asset_generation: u64,
     update_generation: u64,
     camera_bits: [u32; 7],
+    anim_key: Option<(u32, u32)>,
     shading: ShadingMode,
     background: ViewportBackground,
     pixel_size: [u32; 2],
@@ -520,16 +601,23 @@ struct ViewportEntry {
     camera: OrbitCamera,
     default_center: Vec3,
     default_radius: f32,
+    dragging: bool,
+    last_animation: AnimationMode,
+    anim_time: f32,
+    active_anim_sample: Option<(usize, f32)>,
     shading_override: Option<ShadingMode>,
     last_update_generation: u64,
     parsed_update: Option<SceneUpdate>,
     color_view: Option<wgpu::TextureView>,
+    msaa_color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
     size: [u32; 2],
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     debug_draw_buffer: wgpu::Buffer,
     debug_draw_bind_group: wgpu::BindGroup,
+    point_draw_buffer: wgpu::Buffer,
+    point_draw_bind_group: wgpu::BindGroup,
     last_rendered: Option<RenderCacheKey>,
     texture_generation: u64,
     last_used_tick: u64,
@@ -542,6 +630,7 @@ impl ViewportEntry {
         camera: OrbitCamera,
         center: Vec3,
         radius: f32,
+        animation: AnimationMode,
         tick: u64,
     ) -> Self {
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -570,28 +659,55 @@ impl ViewportEntry {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
             ],
         });
+        let point_draw_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tron3d point draw uniform"),
+            size: size_of::<DrawUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let point_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tron3d point draw bg"),
+            layout: &pipes.draw_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: point_draw_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pipes.white_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipes.sampler) },
+            ],
+        });
+        let anim_time = match animation {
+            AnimationMode::Paused(t) => t,
+            AnimationMode::Play { .. } => 0.0,
+        };
         Self {
             camera,
             default_center: center,
             default_radius: radius,
+            dragging: false,
+            last_animation: animation,
+            anim_time,
+            active_anim_sample: None,
             shading_override: None,
             last_update_generation: 0,
             parsed_update: None,
             color_view: None,
+            msaa_color_view: None,
             depth_view: None,
             size: [0, 0],
             frame_buffer,
             frame_bind_group,
             debug_draw_buffer,
             debug_draw_bind_group,
+            point_draw_buffer,
+            point_draw_bind_group,
             last_rendered: None,
             texture_generation: 0,
             last_used_tick: tick,
         }
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
-        if self.size == size && self.color_view.is_some() && self.depth_view.is_some() {
+    fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2], sample_count: u32) -> bool {
+        let msaa_ok = sample_count <= 1 || self.msaa_color_view.is_some();
+        if self.size == size && self.color_view.is_some() && self.depth_view.is_some() && msaa_ok {
             return false;
         }
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
@@ -605,11 +721,24 @@ impl ViewportEntry {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        self.msaa_color_view = (sample_count > 1).then(|| {
+            let msaa = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("tron3d viewport msaa"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            msaa.create_view(&wgpu::TextureViewDescriptor::default())
+        });
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tron3d viewport depth"),
             size: extent,
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth24Plus,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -697,6 +826,7 @@ pub struct Scene3dRenderer {
     viewports: HashMap<(u32, u32), ViewportEntry>,
     active_keys: Vec<ViewportKey>,
     tick: u64,
+    last_tick: Option<Instant>,
 }
 
 impl Scene3dRenderer {
@@ -708,7 +838,93 @@ impl Scene3dRenderer {
             viewports: HashMap::new(),
             active_keys: Vec::new(),
             tick: 0,
+            last_tick: None,
         }
+    }
+
+    /// Marks the start of a pointer drag on `key`, stopping any coasting inertia.
+    pub fn begin_drag(&mut self, key: (u32, u32)) {
+        if let Some(entry) = self.viewports.get_mut(&key) {
+            entry.dragging = true;
+            entry.camera.stop_inertia();
+        }
+    }
+
+    /// Marks the end of a pointer drag on `key`, releasing smooth orbit inertia if moving.
+    pub fn end_drag(&mut self, key: (u32, u32)) {
+        if let Some(entry) = self.viewports.get_mut(&key) {
+            entry.dragging = false;
+        }
+    }
+
+    /// Advances active glTF keyframe animations and smooth orbit camera inertia.
+    ///
+    /// Returns `true` if any visible viewport needs a re-render on this frame.
+    pub fn tick(&mut self, snapshot: &Snapshot, now: Instant) -> bool {
+        let dt = self
+            .last_tick
+            .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .clamp(0.0, 0.05);
+        self.last_tick = Some(now);
+        if self.viewports.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        for entry in self.viewports.values_mut() {
+            if !entry.dragging && entry.camera.has_inertia() && entry.camera.step_inertia(dt) {
+                changed = true;
+            }
+        }
+
+        for p in &snapshot.scene3d_placements {
+            let AnimationMode::Play { clip } = p.animation else { continue };
+            let render_key = ViewportKey {
+                namespace: ViewportNamespace::Scene3d,
+                asset_id: p.asset_id,
+                placement_id: p.placement_id,
+            };
+            if !self.active_keys.contains(&render_key) {
+                continue;
+            }
+            let Some(gpu_asset) = self.assets.get(&p.asset_id) else { continue };
+            if gpu_asset.scene.animations.get(clip as usize).is_none_or(|a| a.duration <= 1e-5) {
+                continue;
+            }
+            if let Some(entry) = self.viewports.get_mut(&(p.asset_id, p.placement_id)) {
+                entry.anim_time += dt;
+                entry.active_anim_sample = Some((clip as usize, entry.anim_time));
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    /// True if any visible 3D viewport is actively animating (glTF clip or orbit inertia).
+    pub fn needs_animation(&self, snapshot: &Snapshot) -> bool {
+        if self.viewports.values().any(|e| !e.dragging && e.camera.has_inertia()) {
+            return true;
+        }
+        snapshot.scene3d_placements.iter().any(|p| {
+            let AnimationMode::Play { clip } = p.animation else { return false };
+            let render_key = ViewportKey {
+                namespace: ViewportNamespace::Scene3d,
+                asset_id: p.asset_id,
+                placement_id: p.placement_id,
+            };
+            self.active_keys.contains(&render_key)
+                && self
+                    .assets
+                    .get(&p.asset_id)
+                    .and_then(|a| a.scene.animations.get(clip as usize))
+                    .is_some_and(|a| a.duration > 1e-5)
+        })
+    }
+
+    /// Active MSAA sample count once the lazy 3D GPU pipelines have been initialized (`4` or `1`).
+    pub fn msaa_sample_count(&self) -> Option<u32> {
+        self.pipelines.as_ref().map(|p| p.sample_count)
     }
 
     /// True if any 3D viewport placement is currently active in `snapshot`.
@@ -839,7 +1055,8 @@ impl Scene3dRenderer {
         let ndc_y = 1.0 - ((y as f32 - fy) / fh) * 2.0;
         let (ray_origin, ray_dir) = unproject_ray(inv_vp, ndc_x, ndc_y)?;
 
-        let world_transforms = compute_effective_transforms(&gpu_asset.scene, entry.parsed_update.as_ref());
+        let world_transforms =
+            compute_effective_transforms(&gpu_asset.scene, entry.active_anim_sample, entry.parsed_update.as_ref());
         let mut closest: Option<PickResult> = None;
 
         for (node_idx, node) in gpu_asset.scene.nodes.iter().enumerate() {
@@ -1002,8 +1219,8 @@ impl Scene3dRenderer {
             return false;
         }
 
-        let (_, _, device, queue) = self.gpu.handles();
-        let pipes = self.pipelines.get_or_insert_with(|| Gpu3dPipelines::new(device, queue));
+        let (_, adapter, device, queue) = self.gpu.handles();
+        let pipes = self.pipelines.get_or_insert_with(|| Gpu3dPipelines::new(adapter, device, queue));
 
         // Decode & upload any new or replaced visible assets.
         for p in &visible {
@@ -1035,11 +1252,21 @@ impl Scene3dRenderer {
             let radius = gpu_asset.scene.bounds_radius;
             let entry = self.viewports.entry(vp_key).or_insert_with(|| {
                 let cam = OrbitCamera::from_spec(p.camera, center, radius);
-                ViewportEntry::new(device, pipes, cam, center, radius, tick)
+                ViewportEntry::new(device, pipes, cam, center, radius, p.animation, tick)
             });
             entry.last_used_tick = tick;
             entry.default_center = center;
             entry.default_radius = radius;
+
+            if entry.last_animation != p.animation {
+                entry.last_animation = p.animation;
+                entry.anim_time = match p.animation {
+                    AnimationMode::Paused(t) => t,
+                    AnimationMode::Play { .. } => 0.0,
+                };
+            }
+            let anim_sample = resolve_anim_sample(&gpu_asset.scene, p.animation, entry.anim_time);
+            entry.active_anim_sample = anim_sample;
 
             // Parse new `a=u` JSON payload if update_generation advanced.
             if entry.last_update_generation != p.update_generation {
@@ -1062,12 +1289,13 @@ impl Scene3dRenderer {
                 gpu_asset.ensure_wireframes(device, queue);
             }
 
-            entry.ensure_targets(device, pixel_size);
+            entry.ensure_targets(device, pixel_size, pipes.sample_count);
 
             let cache_key = RenderCacheKey {
                 asset_generation: gpu_asset.generation,
                 update_generation: p.update_generation,
                 camera_bits: entry.camera.cache_key(),
+                anim_key: anim_sample.map(|(clip, t)| (clip as u32, t.to_bits())),
                 shading,
                 background: p.background,
                 pixel_size,
@@ -1169,8 +1397,19 @@ fn encode_viewport_pass(
         FrameUniforms { view_proj, view, eye: [eye[0], eye[1], eye[2], 1.0], shading_mode: mode_id, _pad: [0; 3] };
     queue.write_buffer(&entry.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
 
-    // Compute world transforms (applying optional `a=u` transform overrides).
-    let world_transforms = compute_effective_transforms(&asset.scene, entry.parsed_update.as_ref());
+    // Compute world transforms (applying glTF animation & optional `a=u` transform overrides).
+    let world_transforms =
+        compute_effective_transforms(&asset.scene, entry.active_anim_sample, entry.parsed_update.as_ref());
+
+    if !asset.point_clouds.is_empty() {
+        let point_draw_u = DrawUniforms {
+            model: MAT4_IDENTITY,
+            base_color: [1.0; 4],
+            emissive: [0.0; 4],
+            params: [entry.size[0].max(1) as f32, entry.size[1].max(1) as f32, 0.0, 0.0],
+        };
+        queue.write_buffer(&entry.point_draw_buffer, 0, bytemuck::bytes_of(&point_draw_u));
+    }
 
     // Build optional `a=u` debug line buffer before beginning the pass.
     let debug_vb = entry.parsed_update.as_ref().and_then(|u| u.debug.as_ref()).and_then(|dbg| {
@@ -1243,13 +1482,18 @@ fn encode_viewport_pass(
         }
     };
 
+    let (target_view, resolve_target, color_store) = match entry.msaa_color_view.as_ref() {
+        Some(msaa) => (msaa, Some(color_view), wgpu::StoreOp::Discard),
+        None => (color_view, None, wgpu::StoreOp::Store),
+    };
+
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("tron3d viewport"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: color_view,
+            view: target_view,
             depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+            resolve_target,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: color_store },
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth_view,
@@ -1275,7 +1519,18 @@ fn encode_viewport_pass(
         pass.draw_indexed(0..prim.index_count, 0, 0..1);
     }
 
-    // 2. Portable wireframe overlay pass.
+    // 2. Point cloud splats (`.ply` clouds).
+    if !asset.point_clouds.is_empty() {
+        pass.set_pipeline(&pipes.point_pipeline);
+        pass.set_bind_group(0, &entry.frame_bind_group, &[]);
+        pass.set_bind_group(1, &entry.point_draw_bind_group, &[]);
+        for cloud in &asset.point_clouds {
+            pass.set_vertex_buffer(0, cloud.buffer.slice(..));
+            pass.draw(0..4, 0..cloud.count);
+        }
+    }
+
+    // 3. Portable wireframe overlay pass.
     if shading == ShadingMode::Wireframe {
         pass.set_pipeline(&pipes.line_pipeline);
         pass.set_bind_group(0, &entry.frame_bind_group, &[]);
@@ -1289,7 +1544,7 @@ fn encode_viewport_pass(
         }
     }
 
-    // 3. Optional `a=u` debug lines/boxes.
+    // 4. Optional `a=u` debug lines/boxes.
     if let Some((ref buf, count)) = debug_vb {
         pass.set_pipeline(&pipes.line_pipeline);
         pass.set_bind_group(0, &entry.frame_bind_group, &[]);
@@ -1299,30 +1554,46 @@ fn encode_viewport_pass(
     }
 }
 
-fn compute_effective_transforms(scene: &DecodedScene, update: Option<&SceneUpdate>) -> Vec<Mat4> {
-    let Some(upd) = update.filter(|u| !u.transforms.is_empty()) else {
+fn resolve_anim_sample(scene: &DecodedScene, mode: AnimationMode, elapsed: f32) -> Option<(usize, f32)> {
+    if scene.animations.is_empty() {
+        return None;
+    }
+    match mode {
+        AnimationMode::Play { clip } => scene.animations.get(clip as usize).map(|_| (clip as usize, elapsed)),
+        AnimationMode::Paused(t) if t > 0.0 => Some((0, t)),
+        AnimationMode::Paused(_) => None,
+    }
+}
+
+fn compute_effective_transforms(
+    scene: &DecodedScene,
+    anim_sample: Option<(usize, f32)>,
+    update: Option<&SceneUpdate>,
+) -> Vec<Mat4> {
+    let has_overrides = update.is_some_and(|u| !u.transforms.is_empty());
+    if anim_sample.is_none() && !has_overrides {
         return scene.nodes.iter().map(|n| n.world_transform).collect();
+    }
+    let mut locals: Vec<Mat4> = match anim_sample {
+        Some((clip, t)) => scene.sample_animation_locals(clip, t),
+        None => scene.nodes.iter().map(|n| n.local_transform).collect(),
     };
-    let locals: Vec<Mat4> = scene
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(idx, node)| {
+    if let Some(upd) = update.filter(|u| !u.transforms.is_empty()) {
+        for (idx, node) in scene.nodes.iter().enumerate() {
             let ov = node
                 .name
                 .as_deref()
                 .and_then(|n| upd.transforms.get(n))
                 .or_else(|| upd.transforms.get(&format!("#{idx}")));
-            match ov {
-                Some(tr) => mat4_from_trs(
-                    tr.t.unwrap_or([0.0, 0.0, 0.0]),
-                    tr.r.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                    tr.s.unwrap_or([1.0, 1.0, 1.0]),
-                ),
-                None => node.local_transform,
+            if let Some(tr) = ov {
+                locals[idx] = mat4_from_trs(
+                    tr.t.unwrap_or(node.translation),
+                    tr.r.unwrap_or(node.rotation),
+                    tr.s.unwrap_or(node.scale),
+                );
             }
-        })
-        .collect();
+        }
+    }
     let mut worlds = vec![MAT4_IDENTITY; scene.nodes.len()];
     fn walk(scene: &DecodedScene, locals: &[Mat4], worlds: &mut [Mat4], idx: usize, parent: Mat4, depth: usize) {
         if depth >= 64 || idx >= scene.nodes.len() {
@@ -1464,7 +1735,8 @@ fn trim_viewport_targets(viewports: &mut HashMap<(u32, u32), ViewportEntry>) {
     let drop_count = sorted.len() - MAX_ACTIVE_VIEWPORTS;
     for (key, _) in sorted.into_iter().take(drop_count) {
         if let Some(entry) = viewports.get_mut(&key) {
-            // Release depth buffer & re-render lazily when scrolled back into view.
+            // Release MSAA & depth buffers and re-render lazily when scrolled back into view.
+            entry.msaa_color_view = None;
             entry.depth_view = None;
         }
     }

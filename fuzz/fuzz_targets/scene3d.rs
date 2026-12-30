@@ -6,8 +6,10 @@ use libfuzzer_sys::fuzz_target;
 use tron_core::{Parser, Snapshot, Terminal};
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Fuzz raw `.glb` decoder directly against adversarial inputs.
+    // 1. Fuzz raw `.glb`, `.stl`, and `.ply` decoders directly against adversarial inputs.
     let _ = tron_3d::decode_glb(data);
+    let _ = tron_3d::decode_stl(data);
+    let _ = tron_3d::decode_ply(data);
 
     // 2. Fuzz `T3` APC protocol handling + scrollback lifecycle in `tron-core`.
     let mut term = Terminal::new(40, 16, 50);

@@ -8,8 +8,8 @@ use std::io::Cursor;
 use serde::Deserialize;
 
 use crate::math::{
-    MAT4_IDENTITY, Mat4, Vec3, mat4_from_trs, mat4_mul, mat4_transform_point, vec3_cross, vec3_len, vec3_normalize,
-    vec3_sub,
+    MAT4_IDENTITY, Mat4, Quat, Vec3, mat4_from_trs, mat4_mul, mat4_transform_point, quat_slerp, vec3_cross, vec3_len,
+    vec3_lerp, vec3_normalize, vec3_sub,
 };
 
 /// Security caps matching `docs/protocol-3d.md`.
@@ -96,11 +96,57 @@ pub struct DecodedTexture {
     pub rgba: Vec<u8>,
 }
 
+/// GPU-ready point splat layout for `.ply` point clouds.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "render", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Point3d {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedPointCloud {
+    pub name: String,
+    pub points: Vec<Point3d>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AnimInterpolation {
+    Step,
+    Linear,
+}
+
+#[derive(Clone, Debug)]
+pub enum AnimationValues {
+    Translation(Vec<Vec3>),
+    Rotation(Vec<Quat>),
+    Scale(Vec<Vec3>),
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimationChannel {
+    pub node: usize,
+    pub interpolation: AnimInterpolation,
+    pub times: Vec<f32>,
+    pub values: AnimationValues,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedAnimation {
+    pub name: Option<String>,
+    pub duration: f32,
+    pub channels: Vec<AnimationChannel>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodedNode {
     pub name: Option<String>,
     pub mesh: Option<usize>,
     pub children: Vec<usize>,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
     pub local_transform: Mat4,
     pub world_transform: Mat4,
 }
@@ -110,10 +156,78 @@ pub struct DecodedScene {
     pub nodes: Vec<DecodedNode>,
     pub root_nodes: Vec<usize>,
     pub meshes: Vec<DecodedMesh>,
+    pub point_clouds: Vec<DecodedPointCloud>,
     pub materials: Vec<DecodedMaterial>,
     pub textures: Vec<DecodedTexture>,
+    pub animations: Vec<DecodedAnimation>,
     pub bounds_center: Vec3,
     pub bounds_radius: f32,
+}
+
+impl DecodedScene {
+    /// Evaluates animation `clip_idx` at `time_secs` (wrapping cleanly by duration),
+    /// returning per-node local transforms for all nodes.
+    pub fn sample_animation_locals(&self, clip_idx: usize, time_secs: f32) -> Vec<Mat4> {
+        let Some(anim) = self.animations.get(clip_idx) else {
+            return self.nodes.iter().map(|n| n.local_transform).collect();
+        };
+        let t = if anim.duration > 1e-5 { time_secs.rem_euclid(anim.duration) } else { 0.0 };
+        let mut trs: Vec<(Vec3, Quat, Vec3, bool)> =
+            self.nodes.iter().map(|n| (n.translation, n.rotation, n.scale, false)).collect();
+        for ch in &anim.channels {
+            let Some(slot) = trs.get_mut(ch.node) else { continue };
+            if ch.times.is_empty() {
+                continue;
+            }
+            let (i0, i1, alpha) = find_keyframe(&ch.times, t, ch.interpolation);
+            match &ch.values {
+                AnimationValues::Translation(vals) => {
+                    if let (Some(&a), Some(&b)) = (vals.get(i0), vals.get(i1)) {
+                        slot.0 = vec3_lerp(a, b, alpha);
+                        slot.3 = true;
+                    }
+                }
+                AnimationValues::Rotation(vals) => {
+                    if let (Some(&a), Some(&b)) = (vals.get(i0), vals.get(i1)) {
+                        slot.1 = quat_slerp(a, b, alpha);
+                        slot.3 = true;
+                    }
+                }
+                AnimationValues::Scale(vals) => {
+                    if let (Some(&a), Some(&b)) = (vals.get(i0), vals.get(i1)) {
+                        slot.2 = vec3_lerp(a, b, alpha);
+                        slot.3 = true;
+                    }
+                }
+            }
+        }
+        self.nodes
+            .iter()
+            .zip(trs)
+            .map(
+                |(node, (tr, rot, sc, touched))| {
+                    if touched { mat4_from_trs(tr, rot, sc) } else { node.local_transform }
+                },
+            )
+            .collect()
+    }
+}
+
+fn find_keyframe(times: &[f32], t: f32, interp: AnimInterpolation) -> (usize, usize, f32) {
+    if times.len() <= 1 || t <= times[0] {
+        return (0, 0, 0.0);
+    }
+    let last = times.len() - 1;
+    if t >= times[last] {
+        return (last, last, 0.0);
+    }
+    let next = times.partition_point(|&k| k <= t).clamp(1, last);
+    let prev = next - 1;
+    if interp == AnimInterpolation::Step {
+        return (prev, prev, 0.0);
+    }
+    let span = (times[next] - times[prev]).max(1e-6);
+    (prev, next, ((t - times[prev]) / span).clamp(0.0, 1.0))
 }
 
 /// Decodes a binary glTF 2.0 (`.glb`) buffer into GPU-ready meshes, materials,
@@ -246,6 +360,9 @@ pub fn decode_glb(bytes: &[u8]) -> Result<DecodedScene, DecodeError> {
         .nodes
         .iter()
         .map(|n| {
+            let translation = n.translation.unwrap_or([0.0, 0.0, 0.0]);
+            let rotation = n.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let scale = n.scale.unwrap_or([1.0, 1.0, 1.0]);
             let local_transform = if let Some(m) = n.matrix {
                 [
                     [m[0], m[1], m[2], m[3]],
@@ -254,16 +371,15 @@ pub fn decode_glb(bytes: &[u8]) -> Result<DecodedScene, DecodeError> {
                     [m[12], m[13], m[14], m[15]],
                 ]
             } else {
-                mat4_from_trs(
-                    n.translation.unwrap_or([0.0, 0.0, 0.0]),
-                    n.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                    n.scale.unwrap_or([1.0, 1.0, 1.0]),
-                )
+                mat4_from_trs(translation, rotation, scale)
             };
             DecodedNode {
                 name: n.name.clone(),
                 mesh: n.mesh.filter(|&idx| idx < meshes.len()),
                 children: n.children.iter().copied().filter(|&c| c < doc.nodes.len()).collect(),
+                translation,
+                rotation,
+                scale,
                 local_transform,
                 world_transform: MAT4_IDENTITY,
             }
@@ -287,6 +403,9 @@ pub fn decode_glb(bytes: &[u8]) -> Result<DecodedScene, DecodeError> {
                 name: None,
                 mesh: Some(mesh_idx),
                 children: Vec::new(),
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
                 local_transform: MAT4_IDENTITY,
                 world_transform: MAT4_IDENTITY,
             });
@@ -298,9 +417,20 @@ pub fn decode_glb(bytes: &[u8]) -> Result<DecodedScene, DecodeError> {
         propagate_transforms(&mut nodes, root, MAT4_IDENTITY, 0);
     }
 
+    let animations = decode_animations(&doc, bin_chunk, nodes.len())?;
     let (bounds_center, bounds_radius) = compute_scene_bounds(&nodes, &meshes);
 
-    Ok(DecodedScene { nodes, root_nodes, meshes, materials, textures, bounds_center, bounds_radius })
+    Ok(DecodedScene {
+        nodes,
+        root_nodes,
+        meshes,
+        point_clouds: Vec::new(),
+        materials,
+        textures,
+        animations,
+        bounds_center,
+        bounds_radius,
+    })
 }
 
 fn propagate_transforms(nodes: &mut [DecodedNode], index: usize, parent_world: Mat4, depth: usize) {
@@ -566,6 +696,83 @@ fn read_indices(doc: &GltfDoc, bin: &[u8], acc_idx: usize, vertex_count: usize) 
     Ok(out)
 }
 
+fn read_scalar_f32(doc: &GltfDoc, bin: &[u8], acc_idx: usize) -> Result<Vec<f32>, DecodeError> {
+    let acc = doc.accessors.get(acc_idx).ok_or(DecodeError::InvalidAccessor("accessor out of range"))?;
+    if acc.component_type != 5126 || acc.kind != "SCALAR" {
+        return Err(DecodeError::InvalidAccessor("expected SCALAR f32 accessor"));
+    }
+    let (data, count, stride) = accessor_slice(doc, bin, acc_idx, 4)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let b = &data[i * stride..i * stride + 4];
+        out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    }
+    Ok(out)
+}
+
+fn read_vec4_f32(doc: &GltfDoc, bin: &[u8], acc_idx: usize) -> Result<Vec<[f32; 4]>, DecodeError> {
+    let acc = doc.accessors.get(acc_idx).ok_or(DecodeError::InvalidAccessor("accessor out of range"))?;
+    if acc.component_type != 5126 || acc.kind != "VEC4" {
+        return Err(DecodeError::InvalidAccessor("expected VEC4 f32 accessor"));
+    }
+    let (data, count, stride) = accessor_slice(doc, bin, acc_idx, 16)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let b = &data[i * stride..i * stride + 16];
+        out.push([
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            f32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        ]);
+    }
+    Ok(out)
+}
+
+fn decode_animations(doc: &GltfDoc, bin: &[u8], node_count: usize) -> Result<Vec<DecodedAnimation>, DecodeError> {
+    let mut animations = Vec::with_capacity(doc.animations.len());
+    for anim in &doc.animations {
+        let mut channels = Vec::new();
+        let mut duration = 0.0f32;
+        for ch in &anim.channels {
+            let Some(node) = ch.target.node.filter(|&n| n < node_count) else { continue };
+            let Some(sampler) = anim.samplers.get(ch.sampler) else { continue };
+            let times = read_scalar_f32(doc, bin, sampler.input)?;
+            if let Some(&last) = times.last()
+                && last.is_finite()
+            {
+                duration = duration.max(last);
+            }
+            let interpolation = match sampler.interpolation.as_deref() {
+                Some("STEP") => AnimInterpolation::Step,
+                _ => AnimInterpolation::Linear,
+            };
+            let is_cubic = sampler.interpolation.as_deref() == Some("CUBICSPLINE");
+            let values = match ch.target.path.as_str() {
+                "translation" => {
+                    let raw = read_vec3_f32(doc, bin, sampler.output)?;
+                    let vals = if is_cubic { raw.chunks(3).filter_map(|c| c.get(1).copied()).collect() } else { raw };
+                    AnimationValues::Translation(vals)
+                }
+                "rotation" => {
+                    let raw = read_vec4_f32(doc, bin, sampler.output)?;
+                    let vals = if is_cubic { raw.chunks(3).filter_map(|c| c.get(1).copied()).collect() } else { raw };
+                    AnimationValues::Rotation(vals)
+                }
+                "scale" => {
+                    let raw = read_vec3_f32(doc, bin, sampler.output)?;
+                    let vals = if is_cubic { raw.chunks(3).filter_map(|c| c.get(1).copied()).collect() } else { raw };
+                    AnimationValues::Scale(vals)
+                }
+                _ => continue,
+            };
+            channels.push(AnimationChannel { node, interpolation, times, values });
+        }
+        animations.push(DecodedAnimation { name: anim.name.clone(), duration, channels });
+    }
+    Ok(animations)
+}
+
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, DecodeError> {
     let slice = bytes.get(offset..offset + 4).ok_or(DecodeError::InvalidHeader)?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
@@ -591,6 +798,36 @@ struct GltfDoc {
     accessors: Vec<GltfAccessor>,
     #[serde(default, rename = "bufferViews")]
     buffer_views: Vec<GltfBufferView>,
+    #[serde(default)]
+    animations: Vec<GltfAnimation>,
+}
+
+#[derive(Deserialize)]
+struct GltfAnimation {
+    name: Option<String>,
+    #[serde(default)]
+    channels: Vec<GltfAnimationChannel>,
+    #[serde(default)]
+    samplers: Vec<GltfAnimationSampler>,
+}
+
+#[derive(Deserialize)]
+struct GltfAnimationChannel {
+    sampler: usize,
+    target: GltfAnimationTarget,
+}
+
+#[derive(Deserialize)]
+struct GltfAnimationTarget {
+    node: Option<usize>,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct GltfAnimationSampler {
+    input: usize,
+    output: usize,
+    interpolation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -963,6 +1200,64 @@ pub fn build_inspector_demo_glb() -> Vec<u8> {
         }));
     }
 
+    // Add a looping 6-second glTF keyframe animation clip (`Orbit`) rotating
+    // `TorusKnot` & `OrbitRing` and bobbing `Beacon_A` / `Beacon_B`.
+    let times: [f32; 5] = [0.0, 1.5, 3.0, 4.5, 6.0];
+    let half_s = std::f32::consts::FRAC_1_SQRT_2;
+    let ring_rots: [[f32; 4]; 5] = [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, half_s, 0.0, half_s],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, -half_s, 0.0, half_s],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let beacon_a_pos: [[f32; 3]; 5] =
+        [[1.95, 0.22, 0.0], [0.0, 0.48, -1.95], [-1.95, 0.22, 0.0], [0.0, -0.04, 1.95], [1.95, 0.22, 0.0]];
+    let beacon_b_pos: [[f32; 3]; 5] =
+        [[-1.95, -0.22, 0.0], [0.0, -0.48, 1.95], [1.95, -0.22, 0.0], [0.0, 0.04, -1.95], [-1.95, -0.22, 0.0]];
+
+    let time_off = bin.len();
+    for t in times {
+        bin.extend_from_slice(&t.to_le_bytes());
+    }
+    let time_len = bin.len() - time_off;
+
+    let rot_off = bin.len();
+    for q in ring_rots {
+        for c in q {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let rot_len = bin.len() - rot_off;
+
+    let ba_off = bin.len();
+    for p in beacon_a_pos {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let ba_len = bin.len() - ba_off;
+
+    let bb_off = bin.len();
+    for p in beacon_b_pos {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let bb_len = bin.len() - bb_off;
+
+    let anim_bv = buffer_views.len();
+    buffer_views.push(serde_json::json!({ "buffer": 0, "byteOffset": time_off, "byteLength": time_len }));
+    buffer_views.push(serde_json::json!({ "buffer": 0, "byteOffset": rot_off, "byteLength": rot_len }));
+    buffer_views.push(serde_json::json!({ "buffer": 0, "byteOffset": ba_off, "byteLength": ba_len }));
+    buffer_views.push(serde_json::json!({ "buffer": 0, "byteOffset": bb_off, "byteLength": bb_len }));
+
+    let anim_acc = accessors.len();
+    accessors.push(serde_json::json!({ "bufferView": anim_bv, "componentType": 5126, "count": times.len(), "type": "SCALAR", "min": [0.0], "max": [6.0] }));
+    accessors.push(serde_json::json!({ "bufferView": anim_bv + 1, "componentType": 5126, "count": ring_rots.len(), "type": "VEC4" }));
+    accessors.push(serde_json::json!({ "bufferView": anim_bv + 2, "componentType": 5126, "count": beacon_a_pos.len(), "type": "VEC3" }));
+    accessors.push(serde_json::json!({ "bufferView": anim_bv + 3, "componentType": 5126, "count": beacon_b_pos.len(), "type": "VEC3" }));
+
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
@@ -975,6 +1270,20 @@ pub fn build_inspector_demo_glb() -> Vec<u8> {
         "nodes": gltf_nodes,
         "materials": gltf_materials,
         "meshes": gltf_meshes,
+        "animations": [{
+            "name": "Orbit",
+            "samplers": [
+                { "input": anim_acc, "output": anim_acc + 1, "interpolation": "LINEAR" },
+                { "input": anim_acc, "output": anim_acc + 2, "interpolation": "LINEAR" },
+                { "input": anim_acc, "output": anim_acc + 3, "interpolation": "LINEAR" }
+            ],
+            "channels": [
+                { "sampler": 0, "target": { "node": 0, "path": "rotation" } },
+                { "sampler": 0, "target": { "node": 1, "path": "rotation" } },
+                { "sampler": 1, "target": { "node": 2, "path": "translation" } },
+                { "sampler": 2, "target": { "node": 3, "path": "translation" } }
+            ]
+        }],
         "buffers": [{ "byteLength": bin.len() }],
         "bufferViews": buffer_views,
         "accessors": accessors
@@ -1126,5 +1435,21 @@ mod tests {
     fn rejects_truncated_and_bad_magic_glb() {
         assert!(matches!(decode_glb(b"short"), Err(DecodeError::InvalidHeader)));
         assert!(matches!(decode_glb(b"BAD!1234567890"), Err(DecodeError::InvalidHeader)));
+    }
+
+    #[test]
+    fn inspector_demo_decodes_and_samples_keyframe_animation() -> Result<(), DecodeError> {
+        let glb = build_inspector_demo_glb();
+        let scene = decode_glb(&glb)?;
+        assert_eq!(scene.animations.len(), 1);
+        assert_eq!(scene.animations[0].name.as_deref(), Some("Orbit"));
+        assert!((scene.animations[0].duration - 6.0).abs() < 1e-4);
+        assert_eq!(scene.animations[0].channels.len(), 4);
+
+        let locals_0 = scene.sample_animation_locals(0, 0.0);
+        let locals_q = scene.sample_animation_locals(0, 1.5);
+        assert_ne!(locals_0[0], locals_q[0], "TorusKnot rotation should advance at t=1.5s");
+        assert!((locals_q[2][3][1] - 0.48).abs() < 1e-3, "Beacon_A translation should reach y=0.48");
+        Ok(())
     }
 }
