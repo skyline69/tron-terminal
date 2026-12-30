@@ -221,6 +221,8 @@ fn u1_virtual_placeholder_clips_and_raycast_picks_named_node() -> Result<(), Box
     let mut scene3d = Scene3dRenderer::new(gpu.clone());
     assert!(scene3d.sync_and_render(&snapshot, metrics, &mut renderer));
     renderer.prepare(&snapshot, &mut fonts, true);
+    // 24x12 = 288 U=1 placeholder cells must coalesce into 1 single GPU quad!
+    assert_eq!(renderer.stats().image_quads, 1, "contiguous U=1 viewport should coalesce into 1 quad");
     let pixels = render_readback(&gpu, &mut renderer, width, height)?;
 
     // Center of the clipped virtual pane (screen col 18, row 9).
@@ -257,6 +259,13 @@ fn u1_virtual_placeholder_clips_and_raycast_picks_named_node() -> Result<(), Box
     let bg = snapshot.palette.background;
     let corner_px = &pixels[0..4];
     assert_eq!(corner_px[..3], bg, "corner outside U=1 pane must remain untouched background");
+
+    // Punch a 4x2 modal cutout in the middle of the U=1 pane and verify coalescing produces 4 quads (top/left/right/bottom).
+    parser.advance(&mut term, b"\x1b[8;16H    \x1b[9;16H    ");
+    term.snapshot(&mut snapshot);
+    let _ = scene3d.sync_and_render(&snapshot, metrics, &mut renderer);
+    renderer.prepare(&snapshot, &mut fonts, true);
+    assert_eq!(renderer.stats().image_quads, 4, "U=1 viewport with interior cutout should coalesce into 4 quads");
     Ok(())
 }
 

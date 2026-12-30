@@ -6,8 +6,8 @@ use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
 use foldhash::HashMap;
-use tron_core::graphics::{BELOW_BACKGROUND_Z, placeholder_cell};
-use tron_core::{Image, Snapshot};
+use tron_core::graphics::{BELOW_BACKGROUND_Z, PLACEHOLDER, placeholder_cell};
+use tron_core::{Flags, Image, Snapshot};
 use tron_font::CellMetrics;
 
 #[repr(C)]
@@ -344,9 +344,15 @@ impl ImagePipeline {
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     ],
                 });
-                self.viewport_textures
-                    .insert(key, GpuViewportTexture { generation: tex.generation, size: tex.size, bind_group });
-                self.viewport_generation = self.viewport_generation.wrapping_add(1);
+                let existed = self
+                    .viewport_textures
+                    .insert(key, GpuViewportTexture { generation: tex.generation, size: tex.size, bind_group })
+                    .is_some();
+                // Only invalidate cached placement quads when a key enters the map; pixel-only
+                // updates to an existing key just mark `textures_updated` without rescanning cells.
+                if !existed {
+                    self.viewport_generation = self.viewport_generation.wrapping_add(1);
+                }
                 self.textures_updated = true;
                 true
             }
@@ -562,20 +568,94 @@ impl ImagePipeline {
         }
 
         // Unicode placeholders: each cell shows one tile of a virtual placement.
+        // Contiguous `U=1` GPU viewport tiles are coalesced both horizontally and vertically
+        // into maximal rectangles (so a 160x60 viewport emits 1 quad instead of 9,600 quads).
         if !has_virtual {
             return;
         }
+        struct ActiveVpRect {
+            vp_idx: usize,
+            x_start: usize,
+            x_end: usize,
+            tile_col_start: u32,
+            tile_row: u32,
+            inst_idx: usize,
+        }
+        let mut prev_vp_rects: Vec<ActiveVpRect> = Vec::new();
+        let mut curr_vp_rects: Vec<ActiveVpRect> = Vec::new();
+
         for (y, row) in snapshot.rows.iter().enumerate() {
+            curr_vp_rects.clear();
             let mut previous = None;
+            let mut open_vp: Option<(usize, usize, usize, u32, u32)> = None;
             let end = row.occupied().min(row.cells.len());
+
+            let flush_vp_run = |open: &mut Option<(usize, usize, usize, u32, u32)>,
+                                prev_rects: &[ActiveVpRect],
+                                curr_rects: &mut Vec<ActiveVpRect>,
+                                this: &mut Self| {
+                let Some((vp_idx, x_start, x_end, tile_col_start, tile_row)) = open.take() else {
+                    return;
+                };
+                let vp = &this.viewport_placements[vp_idx];
+                let (vp_cols, vp_rows) = (vp.cols.max(1), vp.rows.max(1));
+                let [bu0, bv0, bu1, bv1] = vp.uv;
+                let v1 = bv0 + ((tile_row + 1) as f32 / vp_rows as f32) * (bv1 - bv0);
+
+                if let Some(prev) = prev_rects.iter().find(|r| {
+                    r.vp_idx == vp_idx
+                        && r.x_start == x_start
+                        && r.x_end == x_end
+                        && r.tile_col_start == tile_col_start
+                        && r.tile_row + 1 == tile_row
+                }) {
+                    this.instances[prev.inst_idx].size[1] += cell_h;
+                    this.instances[prev.inst_idx].uv[3] = v1;
+                    curr_rects.push(ActiveVpRect {
+                        vp_idx,
+                        x_start,
+                        x_end,
+                        tile_col_start,
+                        tile_row,
+                        inst_idx: prev.inst_idx,
+                    });
+                    return;
+                }
+
+                let span_cols = (x_end - x_start) as u32;
+                let u0 = bu0 + (tile_col_start as f32 / vp_cols as f32) * (bu1 - bu0);
+                let u1 = bu0 + ((tile_col_start + span_cols) as f32 / vp_cols as f32) * (bu1 - bu0);
+                let v0 = bv0 + (tile_row as f32 / vp_rows as f32) * (bv1 - bv0);
+                let (layer, key) = (layer_for_z(vp.z), vp.key);
+                let inst_idx = this.instances.len();
+                this.push(
+                    layer,
+                    QuadSource::Viewport(key),
+                    ImageInstance {
+                        pos: [padding[0] + x_start as f32 * cell_w, padding[1] + y as f32 * cell_h],
+                        size: [span_cols as f32 * cell_w, cell_h],
+                        uv: [u0, v0, u1, v1],
+                    },
+                );
+                curr_rects.push(ActiveVpRect { vp_idx, x_start, x_end, tile_col_start, tile_row, inst_idx });
+            };
+
             for (x, cell) in row.cells[..end].iter().enumerate() {
+                if cell.ch != PLACEHOLDER {
+                    flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
+                    previous = None;
+                    continue;
+                }
                 let underline_color = snapshot.extended(cell.extended).underline_color;
-                let Some(tile) = placeholder_cell(cell, underline_color, row.combining(x), previous) else {
+                let combining = cell.flags.contains(Flags::GRAPHEME).then(|| row.combining(x)).flatten();
+                let Some(tile) = placeholder_cell(cell, underline_color, combining, previous) else {
+                    flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
                     previous = None;
                     continue;
                 };
                 previous = Some(tile);
                 if let Some(image) = images.get(&tile.image_id) {
+                    flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
                     let Some(placement) = snapshot
                         .placements
                         .iter()
@@ -626,10 +706,10 @@ impl ImagePipeline {
                             uv: [u(x0), v(y0), u(x1), v(y1)],
                         },
                     );
-                } else if let Some(vp) = self
+                } else if let Some(vp_idx) = self
                     .viewport_placements
                     .iter()
-                    .find(|vp| {
+                    .position(|vp| {
                         vp.virtual_placement
                             && vp.key.asset_id == tile.image_id
                             && vp.key.placement_id == tile.placement_id
@@ -639,33 +719,35 @@ impl ImagePipeline {
                             .then(|| {
                                 self.viewport_placements
                                     .iter()
-                                    .find(|vp| vp.virtual_placement && vp.key.asset_id == tile.image_id)
+                                    .position(|vp| vp.virtual_placement && vp.key.asset_id == tile.image_id)
                             })
                             .flatten()
                     })
-                    .filter(|vp| self.viewport_textures.contains_key(&vp.key))
+                    .filter(|&idx| self.viewport_textures.contains_key(&self.viewport_placements[idx].key))
                 {
+                    let vp = &self.viewport_placements[vp_idx];
                     let (vp_cols, vp_rows) = (vp.cols.max(1), vp.rows.max(1));
                     if tile.col >= vp_cols || tile.row >= vp_rows {
+                        flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
                         continue;
                     }
-                    let [bu0, bv0, bu1, bv1] = vp.uv;
-                    let u0 = bu0 + (tile.col as f32 / vp_cols as f32) * (bu1 - bu0);
-                    let u1 = bu0 + ((tile.col + 1) as f32 / vp_cols as f32) * (bu1 - bu0);
-                    let v0 = bv0 + (tile.row as f32 / vp_rows as f32) * (bv1 - bv0);
-                    let v1 = bv0 + ((tile.row + 1) as f32 / vp_rows as f32) * (bv1 - bv0);
-                    let (layer, key) = (layer_for_z(vp.z), vp.key);
-                    self.push(
-                        layer,
-                        QuadSource::Viewport(key),
-                        ImageInstance {
-                            pos: [padding[0] + x as f32 * cell_w, padding[1] + y as f32 * cell_h],
-                            size: [cell_w, cell_h],
-                            uv: [u0, v0, u1, v1],
-                        },
-                    );
+                    if let Some((o_vp, o_xs, o_xe, o_tc, o_tr)) = open_vp
+                        && o_vp == vp_idx
+                        && o_xe == x
+                        && o_tr == tile.row
+                        && o_tc + (o_xe - o_xs) as u32 == tile.col
+                    {
+                        open_vp = Some((o_vp, o_xs, x + 1, o_tc, o_tr));
+                    } else {
+                        flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
+                        open_vp = Some((vp_idx, x, x + 1, tile.col, tile.row));
+                    }
+                } else {
+                    flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
                 }
             }
+            flush_vp_run(&mut open_vp, &prev_vp_rects, &mut curr_vp_rects, self);
+            std::mem::swap(&mut prev_vp_rects, &mut curr_vp_rects);
         }
     }
 

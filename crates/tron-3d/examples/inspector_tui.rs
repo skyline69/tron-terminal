@@ -33,7 +33,7 @@ use tron_3d::{
     encode_delete, encode_place, encode_transmit_and_place_inline, encode_update, parse_t3_event, placeholder_cell_str,
     placeholder_fg_rgb,
 };
-use tron_core::{InteractionMode, ShadingMode, ViewportBackground, ViewportCursor};
+use tron_core::{InteractionMode, PLACEHOLDER, ShadingMode, ViewportBackground, ViewportCursor};
 
 const ASSET_ID: u32 = 1;
 const PLACEMENT_ID: u32 = 0;
@@ -86,6 +86,7 @@ struct InspectorApp {
     last_pick: Option<PickEvent>,
     last_cam: Option<CamEvent>,
     viewport_size: (u32, u32),
+    prev_buf: Option<Buffer>,
 }
 
 const CURSORS: [&str; 4] = ["grab", "crosshair", "pointer", "move"];
@@ -194,14 +195,20 @@ impl InspectorApp {
             .render(cols[1], &mut buf);
 
         let (fg_r, fg_g, fg_b) = placeholder_fg_rgb(ASSET_ID);
+        let placeholder_cont = PLACEHOLDER.to_string();
         for r in 0..vp_inner.height {
             for c in 0..vp_inner.width {
-                if let Some(sym) = placeholder_cell_str(ASSET_ID, u32::from(r), u32::from(c))
-                    && let Some(cell) = buf.cell_mut((vp_inner.x + c, vp_inner.y + r))
-                {
-                    cell.set_symbol(&sym);
-                    cell.set_fg(Color::Rgb(fg_r, fg_g, fg_b));
+                let Some(cell) = buf.cell_mut((vp_inner.x + c, vp_inner.y + r)) else { continue };
+                if c == 0 {
+                    // Only the first cell of each row carries row/col diacritics; subsequent cells
+                    // on the same row use bare `U+10EEEE` continuation cells per the Kitty spec.
+                    if let Some(sym) = placeholder_cell_str(ASSET_ID, u32::from(r), 0) {
+                        cell.set_symbol(&sym);
+                    }
+                } else {
+                    cell.set_symbol(&placeholder_cont);
                 }
+                cell.set_fg(Color::Rgb(fg_r, fg_g, fg_b));
             }
         }
 
@@ -268,20 +275,34 @@ impl InspectorApp {
             )
             .render(cols[2], &mut buf);
 
-        flush_buffer_ansi(&buf, out)?;
+        flush_buffer_ansi(&buf, self.prev_buf.as_ref(), out)?;
+        self.prev_buf = Some(buf);
         out.flush()
     }
 }
 
-fn flush_buffer_ansi(buf: &Buffer, out: &mut impl Write) -> io::Result<()> {
-    let mut frame = String::with_capacity(buf.area.width as usize * buf.area.height as usize * 8);
-    frame.push_str("\x1b[?2026h\x1b[H");
+fn flush_buffer_ansi(buf: &Buffer, prev: Option<&Buffer>, out: &mut impl Write) -> io::Result<()> {
+    let diff = prev.filter(|p| p.area == buf.area);
+    let mut frame = String::with_capacity(if diff.is_some() {
+        512
+    } else {
+        buf.area.width as usize * buf.area.height as usize * 6
+    });
+    frame.push_str("\x1b[?2026h");
     let mut last_fg: Option<Color> = None;
     let mut last_bold = false;
+    let mut cursor_pos: Option<(u16, u16)> = None;
     for y in 0..buf.area.height {
-        frame.push_str(&format!("\x1b[{};1H", y + 1));
         for x in 0..buf.area.width {
             let Some(cell) = buf.cell((x, y)) else { continue };
+            if let Some(prev_buf) = diff
+                && prev_buf.cell((x, y)) == Some(cell)
+            {
+                continue;
+            }
+            if cursor_pos != Some((x, y)) {
+                frame.push_str(&format!("\x1b[{};{}H", y + 1, x + 1));
+            }
             let bold = cell.modifier.contains(Modifier::BOLD);
             if bold != last_bold {
                 frame.push_str(if bold { "\x1b[1m" } else { "\x1b[22m" });
@@ -298,7 +319,11 @@ fn flush_buffer_ansi(buf: &Buffer, out: &mut impl Write) -> io::Result<()> {
                 last_fg = Some(cell.fg);
             }
             frame.push_str(cell.symbol());
+            cursor_pos = Some((x + 1, y));
         }
+    }
+    if cursor_pos.is_none() {
+        return Ok(());
     }
     frame.push_str("\x1b[0m\x1b[?2026l");
     out.write_all(frame.as_bytes())
@@ -349,6 +374,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_pick: None,
         last_cam: None,
         viewport_size: (0, 0),
+        prev_buf: None,
     };
 
     let _guard = RawTerminalGuard::enter()?;

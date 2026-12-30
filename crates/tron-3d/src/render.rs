@@ -14,8 +14,8 @@ use bytemuck::{Pod, Zeroable};
 use foldhash::{HashMap, HashMapExt};
 use serde::Deserialize;
 use tron_core::{
-    AnimationMode, AssetFormat, InteractionMode, Scene3dAsset, Scene3dPlacement, ShadingMode, Snapshot,
-    ViewportBackground, ViewportCursor, placeholder_cell,
+    AnimationMode, AssetFormat, Flags, InteractionMode, PLACEHOLDER, Scene3dAsset, Scene3dPlacement, ShadingMode,
+    Snapshot, ViewportBackground, ViewportCursor, placeholder_cell,
 };
 use tron_font::CellMetrics;
 use tron_render::{
@@ -819,6 +819,15 @@ fn default_debug_rgba() -> [u8; 4] {
     [80, 220, 255, 255]
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct VirtualBoundsKey {
+    scene3d_generation: u64,
+    top_line: i64,
+    alt_screen: bool,
+    rows: usize,
+    cols: usize,
+}
+
 /// Lazy GPU 3D viewport engine.
 ///
 /// Constructing [`Scene3dRenderer::new`] performs zero GPU allocations. Pipelines
@@ -828,6 +837,8 @@ pub struct Scene3dRenderer {
     pipelines: Option<Gpu3dPipelines>,
     assets: HashMap<u32, GpuAsset>,
     viewports: HashMap<(u32, u32), ViewportEntry>,
+    virtual_bounds: HashMap<(u32, u32), VirtualBounds>,
+    virtual_bounds_key: Option<VirtualBoundsKey>,
     #[cfg(unix)]
     external_registry: Option<Arc<ExternalSurfaceRegistry>>,
     #[cfg(unix)]
@@ -844,6 +855,8 @@ impl Scene3dRenderer {
             pipelines: None,
             assets: HashMap::new(),
             viewports: HashMap::new(),
+            virtual_bounds: HashMap::new(),
+            virtual_bounds_key: None,
             #[cfg(unix)]
             external_registry: None,
             #[cfg(unix)]
@@ -1007,9 +1020,16 @@ impl Scene3dRenderer {
             }
         }
 
-        // Also check `U=1` virtual placements visible through Unicode placeholder cells.
+        // Also check `U=1` virtual placements visible through Unicode placeholder cells,
+        // using cached bounds from `sync_and_render` (O(1) on pointer move) when available.
         if snapshot.scene3d_placements.iter().any(|p| p.virtual_placement) {
-            let virtual_bounds = scan_virtual_placements(snapshot);
+            let fallback;
+            let virtual_bounds = if self.virtual_bounds_key.is_some() {
+                &self.virtual_bounds
+            } else {
+                fallback = scan_virtual_placements(snapshot);
+                &fallback
+            };
             for p in &snapshot.scene3d_placements {
                 if !p.virtual_placement {
                     continue;
@@ -1220,13 +1240,29 @@ impl Scene3dRenderer {
         let top = snapshot.top_line;
         let rows = snapshot.rows() as i64;
         let has_virtual = snapshot.scene3d_placements.iter().any(|p| p.virtual_placement);
-        let virtual_bounds = if has_virtual { scan_virtual_placements(snapshot) } else { HashMap::new() };
+        if has_virtual {
+            let vb_key = VirtualBoundsKey {
+                scene3d_generation: snapshot.scene3d_generation,
+                top_line: top,
+                alt_screen: snapshot.alt_screen,
+                rows: snapshot.rows(),
+                cols: snapshot.cols,
+            };
+            let any_damaged = snapshot.damaged.iter().any(|&d| d);
+            if self.virtual_bounds_key != Some(vb_key) || any_damaged {
+                self.virtual_bounds = scan_virtual_placements(snapshot);
+                self.virtual_bounds_key = Some(vb_key);
+            }
+        } else {
+            self.virtual_bounds.clear();
+            self.virtual_bounds_key = None;
+        }
         let visible: Vec<&Scene3dPlacement> = snapshot
             .scene3d_placements
             .iter()
             .filter(|p| {
                 if p.virtual_placement {
-                    virtual_bounds.contains_key(&(p.asset_id, p.placement_id))
+                    self.virtual_bounds.contains_key(&(p.asset_id, p.placement_id))
                 } else {
                     p.alt_screen == snapshot.alt_screen && p.line + i64::from(p.rows) > top && p.line < top + rows
                 }
@@ -1773,8 +1809,13 @@ fn scan_virtual_placements(snapshot: &Snapshot) -> HashMap<(u32, u32), VirtualBo
         let mut previous = None;
         let end = row.occupied().min(row.cells.len());
         for (x, cell) in row.cells[..end].iter().enumerate() {
+            if cell.ch != PLACEHOLDER {
+                previous = None;
+                continue;
+            }
             let underline_color = snapshot.extended(cell.extended).underline_color;
-            let Some(tile) = placeholder_cell(cell, underline_color, row.combining(x), previous) else {
+            let combining = cell.flags.contains(Flags::GRAPHEME).then(|| row.combining(x)).flatten();
+            let Some(tile) = placeholder_cell(cell, underline_color, combining, previous) else {
                 previous = None;
                 continue;
             };

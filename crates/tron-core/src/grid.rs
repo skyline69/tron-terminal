@@ -80,7 +80,9 @@ impl<'a> RowRef<'a> {
     /// Combining characters stored for `col`, without the base character.
     #[inline]
     pub fn combining(&self, col: usize) -> Option<&'a str> {
-        self.extras.iter().find(|(c, _)| usize::from(*c) == col).map(|(_, s)| s.as_str())
+        let col = u16::try_from(col).ok()?;
+        let idx = self.extras.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(self.extras[idx].1.as_str())
     }
 
     /// Appends the full text of the cell at `col` (base plus combining characters).
@@ -151,7 +153,17 @@ impl Row {
         if let Some(extras) = &mut self.extras
             && !extras.is_empty()
         {
-            extras.retain(|(col, _)| !(start..end).contains(&usize::from(*col)));
+            // Fast path for left-to-right streaming beyond the last combining entry.
+            if let Some(&(last_col, _)) = extras.last()
+                && usize::from(last_col) < start
+            {
+                return;
+            }
+            let lo = extras.partition_point(|(col, _)| usize::from(*col) < start);
+            if lo < extras.len() && usize::from(extras[lo].0) < end {
+                let hi = lo + extras[lo..].partition_point(|(col, _)| usize::from(*col) < end);
+                extras.drain(lo..hi);
+            }
         }
     }
 
@@ -172,18 +184,36 @@ impl Row {
     /// Combining characters stored for `col`, without the base character.
     #[inline]
     pub fn combining(&self, col: usize) -> Option<&str> {
-        self.extras.as_deref()?.iter().find(|(c, _)| usize::from(*c) == col).map(|(_, s)| s.as_str())
+        let extras = self.extras.as_deref()?;
+        let col = u16::try_from(col).ok()?;
+        let idx = extras.binary_search_by_key(&col, |(c, _)| *c).ok()?;
+        Some(extras[idx].1.as_str())
     }
 
     pub fn push_combining(&mut self, col: usize, ch: char) {
+        let Ok(col_u16) = u16::try_from(col) else { return };
         let extras = self.extras.get_or_insert_with(|| Box::new(Vec::new()));
-        match extras.iter_mut().find(|(c, _)| usize::from(*c) == col) {
-            Some((_, text)) => {
+        // Fast path: appending at or past the last combining cell (common when streaming).
+        if let Some((last_col, text)) = extras.last_mut() {
+            if *last_col == col_u16 {
                 if text.len() < 64 {
                     text.push(ch);
                 }
+            } else if *last_col < col_u16 {
+                extras.push((col_u16, ch.to_string()));
+            } else {
+                match extras.binary_search_by_key(&col_u16, |(c, _)| *c) {
+                    Ok(idx) => {
+                        let text = &mut extras[idx].1;
+                        if text.len() < 64 {
+                            text.push(ch);
+                        }
+                    }
+                    Err(idx) => extras.insert(idx, (col_u16, ch.to_string())),
+                }
             }
-            None => extras.push((col as u16, ch.to_string())),
+        } else {
+            extras.push((col_u16, ch.to_string()));
         }
         self.cells[col].flags.insert(Flags::GRAPHEME);
         if col + 1 > self.occupied as usize {
@@ -250,6 +280,7 @@ impl Row {
                 }
             });
             extras.extend(moved);
+            extras.sort_by_key(|(c, _)| *c);
         }
         self.occupied = (self.occupied as usize).max(end) as u32;
     }
@@ -696,10 +727,15 @@ fn copy_region_row(screen: &mut [Row], src_idx: usize, dst_idx: usize, left: usi
     if let Some(src_extras) = &src.extras
         && !src_extras.is_empty()
     {
+        let mut added = false;
         for (c, s) in src_extras.iter() {
             if (left..end).contains(&usize::from(*c)) {
                 dst.extras.get_or_insert_with(|| Box::new(Vec::new())).push((*c, s.clone()));
+                added = true;
             }
+        }
+        if added && let Some(dst_extras) = &mut dst.extras {
+            dst_extras.sort_by_key(|(c, _)| *c);
         }
     }
     dst.occupied = (dst.occupied as usize).max(end) as u32;
