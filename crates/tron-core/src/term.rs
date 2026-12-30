@@ -9,6 +9,20 @@ use unicode_width::UnicodeWidthChar;
 use base64::Engine;
 
 use crate::cell::{Cell, Color, Extended, ExtendedTable, Flags, TextSize};
+
+/// Monotonic timestamp helper that avoids `std::time::Instant::now()` runtime traps
+/// on `wasm32-unknown-unknown` targets.
+#[inline]
+pub(crate) fn now_instant() -> Option<Instant> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(Instant::now())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
 use crate::graphics::{self, Graphics, InlineImageArgs};
 use crate::grid::{Grid, LineSize};
 use crate::palette::{Palette, format_color_spec, parse_color_spec};
@@ -740,8 +754,11 @@ impl Terminal {
                 }
             }
         }
-        snapshot.next_frame_due =
-            if self.graphics.images().is_empty() { None } else { self.graphics.tick(Instant::now()) };
+        snapshot.next_frame_due = if self.graphics.images().is_empty() {
+            None
+        } else {
+            now_instant().and_then(|now| self.graphics.tick(now))
+        };
         if snapshot.graphics_generation != self.graphics.generation() {
             snapshot.graphics_generation = self.graphics.generation();
             snapshot.placements.clear();
@@ -2859,7 +2876,7 @@ impl Terminal {
             2026 => {
                 let was_on = self.modes.contains(Modes::SYNC_OUTPUT);
                 self.modes.set(Modes::SYNC_OUTPUT, on);
-                self.sync_started = on.then(Instant::now);
+                self.sync_started = if on { now_instant() } else { None };
                 self.sync_timed_out = false;
                 if was_on && !on {
                     self.sync_ended = true;

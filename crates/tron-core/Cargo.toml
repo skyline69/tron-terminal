@@ -20,6 +20,8 @@ regex.workspace = true
 miniz_oxide.workspace = true
 gif.workspace = true
 zune-jpeg.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]

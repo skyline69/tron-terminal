@@ -169,6 +169,7 @@ unicode-bidi = "0.3.18"
 unicode-width = "0.2.3"
 # Only `tron update` uses it; rustls with aws-lc-rs needs no system TLS library or cmake.
 ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
+wasm-bindgen = "0.2.131"
 wgpu = "30.0.2"
 winit = "0.31.0-beta.5"
 zune-jpeg = "0.5.19"

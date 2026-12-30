@@ -1,0 +1,21 @@
+[package]
+name = "libtron-c"
+description = "C99 ABI bindings for the libtron embeddable terminal emulation engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+libtron.workspace = true
+
+[dev-dependencies]
+tron-3d = { workspace = true, default-features = false, features = ["decode"] }

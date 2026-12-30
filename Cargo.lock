@@ -2242,6 +2242,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "libtron-c"
+version = "0.5.5"
+dependencies = [
+ "libtron",
+ "tron-3d",
+]
+
+[[package]]
+name = "libtron-wasm"
+version = "0.5.5"
+dependencies = [
+ "libtron",
+ "serde",
+ "serde_json",
+ "tron-3d",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "line-clipping"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -10,6 +10,7 @@
 
 mod diacritics;
 
+#[cfg(unix)]
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -938,7 +939,7 @@ impl Graphics {
     fn control_animation(&mut self, control: &Control) -> Result<(), String> {
         let generation = self.next_image_generation();
         let image = self.images.get_mut(&control.id).ok_or("ENOENT:no such image")?;
-        let now = Instant::now();
+        let now = crate::term::now_instant();
         let state = match control.width {
             1 => Some(AnimationState::Stopped),
             2 => Some(AnimationState::Loading),
@@ -947,7 +948,7 @@ impl Graphics {
         };
         if let Some(state) = state {
             if state != AnimationState::Stopped && image.state == AnimationState::Stopped {
-                image.frame_started = Some(now);
+                image.frame_started = now;
             }
             image.state = state;
         }
@@ -958,7 +959,7 @@ impl Graphics {
             image.current = (control.cols as usize - 1).min(image.frames.len() - 1);
             image.rgba = image.frames[image.current].rgba.clone();
             image.generation = generation;
-            image.frame_started = Some(now);
+            image.frame_started = now;
         }
         if control.rows > 0
             && control.z != 0
@@ -1557,6 +1558,7 @@ fn respond(control: &Control, result: Result<(), String>) -> Outcome {
     Outcome { response: Some(response.into_bytes()), cursor_advance: None }
 }
 
+#[cfg(unix)]
 fn read_limited(mut file: std::fs::File, offset: usize, size: usize, max_transfer: usize) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     if offset > 0 {
@@ -1570,6 +1572,7 @@ fn read_limited(mut file: std::fs::File, offset: usize, size: usize, max_transfe
 /// Reads a regular file safely, refusing system pseudo-filesystems (`/proc`, `/sys`, `/dev`
 /// except `/dev/shm`) and optionally unlinking temporary files whose path contains
 /// `unlink_temp_marker` inside a canonical temporary directory.
+#[cfg(unix)]
 pub(crate) fn read_file_checked(
     path: &str,
     offset: usize,
@@ -1603,12 +1606,24 @@ pub(crate) fn read_file_checked(
     Ok(data)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn read_file_checked(
+    _path: &str,
+    _offset: usize,
+    _size: usize,
+    _max_transfer: usize,
+    _unlink_temp_marker: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    Err("EUNSUPPORTED:local file transfer is unavailable on this target".into())
+}
+
 fn read_file(path: &str, control: &Control) -> Result<Vec<u8>, String> {
     let unlink = (control.medium == b't').then_some("tty-graphics-protocol");
     read_file_checked(path, control.offset, control.size, MAX_TRANSFER, unlink)
 }
 
 /// Reads a POSIX shared memory object by name and unlinks it.
+#[cfg(unix)]
 pub(crate) fn read_shared_memory_checked(
     name: &str,
     offset: usize,
@@ -1625,6 +1640,16 @@ pub(crate) fn read_shared_memory_checked(
     data
 }
 
+#[cfg(not(unix))]
+pub(crate) fn read_shared_memory_checked(
+    _name: &str,
+    _offset: usize,
+    _size: usize,
+    _max_transfer: usize,
+) -> Result<Vec<u8>, String> {
+    Err("EUNSUPPORTED:shared memory transfer is unavailable on this target".into())
+}
+
 /// Reads a POSIX shared memory object by name and unlinks it, as the spec requires.
 fn read_shared_memory(name: &str, control: &Control) -> Result<Vec<u8>, String> {
     read_shared_memory_checked(name, control.offset, control.size, MAX_TRANSFER)
@@ -1632,6 +1657,7 @@ fn read_shared_memory(name: &str, control: &Control) -> Result<Vec<u8>, String> 
 
 /// Copies the requested range of a shared memory object. It is mapped rather
 /// than read, because macOS cannot `read` shared memory.
+#[cfg(unix)]
 fn map_shared_memory(name: &str, offset: usize, size: usize, max_transfer: usize) -> Result<Vec<u8>, String> {
     use rustix::mm::{MapFlags, ProtFlags};
     let fd = rustix::shm::open(name, rustix::shm::OFlags::RDONLY, rustix::fs::Mode::empty())

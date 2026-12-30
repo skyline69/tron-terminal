@@ -1,0 +1,22 @@
+[package]
+name = "libtron-wasm"
+description = "WebAssembly & WebGPU-ready bindings for libtron and Tron 3D (T3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libtron.workspace = true
+tron-3d = { workspace = true, default-features = false, features = ["decode"] }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
