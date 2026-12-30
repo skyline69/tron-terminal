@@ -66,6 +66,8 @@ pub struct ViewportPlacement {
     pub z: i32,
     /// True when this placement lives on the alternate screen.
     pub alt_screen: bool,
+    /// When true, drawn only where Kitty Unicode placeholder cells (`U+10EEEE`) reference it.
+    pub virtual_placement: bool,
     /// Normalized UV rectangle `[u0, v0, u1, v1]` (typically `[0.0, 0.0, 1.0, 1.0]`).
     pub uv: [f32; 4],
 }
@@ -445,7 +447,8 @@ impl ImagePipeline {
         padding: [f32; 2],
         srgb: bool,
     ) {
-        let has_virtual = snapshot.placements.iter().any(|p| p.virtual_placement);
+        let has_virtual = snapshot.placements.iter().any(|p| p.virtual_placement)
+            || self.viewport_placements.iter().any(|vp| vp.virtual_placement);
         let any_damaged = has_virtual && snapshot.damaged.iter().any(|&d| d);
         let prep_key = PreparedKey {
             graphics_generation: snapshot.graphics_generation,
@@ -490,7 +493,8 @@ impl ImagePipeline {
             }
         }
         for (idx, vp) in self.viewport_placements.iter().enumerate() {
-            if vp.alt_screen == snapshot.alt_screen
+            if !vp.virtual_placement
+                && vp.alt_screen == snapshot.alt_screen
                 && vp.line + i64::from(vp.rows) > top
                 && vp.line < top + rows
                 && self.viewport_textures.contains_key(&vp.key)
@@ -571,52 +575,96 @@ impl ImagePipeline {
                     continue;
                 };
                 previous = Some(tile);
-                let Some(image) = images.get(&tile.image_id) else { continue };
-                let Some(placement) = snapshot
-                    .placements
+                if let Some(image) = images.get(&tile.image_id) {
+                    let Some(placement) = snapshot
+                        .placements
+                        .iter()
+                        .find(|p| {
+                            p.virtual_placement && p.image_id == tile.image_id && p.placement_id == tile.placement_id
+                        })
+                        .or_else(|| {
+                            (tile.placement_id == 0)
+                                .then(|| {
+                                    snapshot
+                                        .placements
+                                        .iter()
+                                        .find(|p| p.virtual_placement && p.image_id == tile.image_id)
+                                })
+                                .flatten()
+                        })
+                    else {
+                        continue;
+                    };
+                    // Fit the image into the placement's cell box, centered, keeping its aspect ratio.
+                    let [sx, sy, sw, sh] = placement.source;
+                    let box_w = placement.cols as f32 * cell_w;
+                    let box_h = placement.rows as f32 * cell_h;
+                    let scale = (box_w / sw.max(1) as f32).min(box_h / sh.max(1) as f32);
+                    let (fit_w, fit_h) = (sw as f32 * scale, sh as f32 * scale);
+                    let (origin_x, origin_y) = ((box_w - fit_w) / 2.0, (box_h - fit_h) / 2.0);
+                    let (cell_x, cell_y) = (tile.col as f32 * cell_w, tile.row as f32 * cell_h);
+                    let x0 = cell_x.max(origin_x);
+                    let y0 = cell_y.max(origin_y);
+                    let x1 = (cell_x + cell_w).min(origin_x + fit_w);
+                    let y1 = (cell_y + cell_h).min(origin_y + fit_h);
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    self.ensure_texture(device, queue, image, srgb);
+                    let (iw, ih) = (image.width.max(1) as f32, image.height.max(1) as f32);
+                    let u = |px: f32| (sx as f32 + (px - origin_x) / scale) / iw;
+                    let v = |py: f32| (sy as f32 + (py - origin_y) / scale) / ih;
+                    self.push(
+                        Layer::AboveText,
+                        QuadSource::Image(image.id),
+                        ImageInstance {
+                            pos: [
+                                padding[0] + x as f32 * cell_w + (x0 - cell_x),
+                                padding[1] + y as f32 * cell_h + (y0 - cell_y),
+                            ],
+                            size: [x1 - x0, y1 - y0],
+                            uv: [u(x0), v(y0), u(x1), v(y1)],
+                        },
+                    );
+                } else if let Some(vp) = self
+                    .viewport_placements
                     .iter()
-                    .find(|p| p.virtual_placement && p.image_id == tile.image_id && p.placement_id == tile.placement_id)
+                    .find(|vp| {
+                        vp.virtual_placement
+                            && vp.key.asset_id == tile.image_id
+                            && vp.key.placement_id == tile.placement_id
+                    })
                     .or_else(|| {
                         (tile.placement_id == 0)
                             .then(|| {
-                                snapshot.placements.iter().find(|p| p.virtual_placement && p.image_id == tile.image_id)
+                                self.viewport_placements
+                                    .iter()
+                                    .find(|vp| vp.virtual_placement && vp.key.asset_id == tile.image_id)
                             })
                             .flatten()
                     })
-                else {
-                    continue;
-                };
-                // Fit the image into the placement's cell box, centered, keeping its aspect ratio.
-                let [sx, sy, sw, sh] = placement.source;
-                let box_w = placement.cols as f32 * cell_w;
-                let box_h = placement.rows as f32 * cell_h;
-                let scale = (box_w / sw.max(1) as f32).min(box_h / sh.max(1) as f32);
-                let (fit_w, fit_h) = (sw as f32 * scale, sh as f32 * scale);
-                let (origin_x, origin_y) = ((box_w - fit_w) / 2.0, (box_h - fit_h) / 2.0);
-                let (cell_x, cell_y) = (tile.col as f32 * cell_w, tile.row as f32 * cell_h);
-                let x0 = cell_x.max(origin_x);
-                let y0 = cell_y.max(origin_y);
-                let x1 = (cell_x + cell_w).min(origin_x + fit_w);
-                let y1 = (cell_y + cell_h).min(origin_y + fit_h);
-                if x0 >= x1 || y0 >= y1 {
-                    continue;
+                    .filter(|vp| self.viewport_textures.contains_key(&vp.key))
+                {
+                    let (vp_cols, vp_rows) = (vp.cols.max(1), vp.rows.max(1));
+                    if tile.col >= vp_cols || tile.row >= vp_rows {
+                        continue;
+                    }
+                    let [bu0, bv0, bu1, bv1] = vp.uv;
+                    let u0 = bu0 + (tile.col as f32 / vp_cols as f32) * (bu1 - bu0);
+                    let u1 = bu0 + ((tile.col + 1) as f32 / vp_cols as f32) * (bu1 - bu0);
+                    let v0 = bv0 + (tile.row as f32 / vp_rows as f32) * (bv1 - bv0);
+                    let v1 = bv0 + ((tile.row + 1) as f32 / vp_rows as f32) * (bv1 - bv0);
+                    let (layer, key) = (layer_for_z(vp.z), vp.key);
+                    self.push(
+                        layer,
+                        QuadSource::Viewport(key),
+                        ImageInstance {
+                            pos: [padding[0] + x as f32 * cell_w, padding[1] + y as f32 * cell_h],
+                            size: [cell_w, cell_h],
+                            uv: [u0, v0, u1, v1],
+                        },
+                    );
                 }
-                self.ensure_texture(device, queue, image, srgb);
-                let (iw, ih) = (image.width.max(1) as f32, image.height.max(1) as f32);
-                let u = |px: f32| (sx as f32 + (px - origin_x) / scale) / iw;
-                let v = |py: f32| (sy as f32 + (py - origin_y) / scale) / ih;
-                self.push(
-                    Layer::AboveText,
-                    QuadSource::Image(image.id),
-                    ImageInstance {
-                        pos: [
-                            padding[0] + x as f32 * cell_w + (x0 - cell_x),
-                            padding[1] + y as f32 * cell_h + (y0 - cell_y),
-                        ],
-                        size: [x1 - x0, y1 - y0],
-                        uv: [u(x0), v(y0), u(x1), v(y1)],
-                    },
-                );
             }
         }
     }

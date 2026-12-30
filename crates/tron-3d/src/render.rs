@@ -12,6 +12,7 @@ use foldhash::{HashMap, HashMapExt};
 use serde::Deserialize;
 use tron_core::{
     InteractionMode, Scene3dAsset, Scene3dPlacement, ShadingMode, Snapshot, ViewportBackground, ViewportCursor,
+    placeholder_cell,
 };
 use tron_font::CellMetrics;
 use tron_render::{
@@ -20,7 +21,9 @@ use tron_render::{
 
 use crate::glb::{DecodedMaterial, DecodedScene, Vertex3d, decode_glb};
 use crate::math::{
-    MAT4_IDENTITY, Mat4, OrbitCamera, Vec3, mat4_from_trs, mat4_look_at_rh, mat4_mul, mat4_perspective_rh,
+    MAT4_IDENTITY, Mat4, OrbitCamera, Vec3, mat4_from_trs, mat4_inverse, mat4_look_at_rh, mat4_mul,
+    mat4_perspective_rh, mat4_transform_dir, mat4_transform_point, ray_aabb_intersect, ray_triangle_intersect,
+    unproject_ray, vec3_add, vec3_len, vec3_normalize, vec3_scale, vec3_sub,
 };
 
 /// Maximum resolution along either axis for a single 3D viewport render target.
@@ -65,9 +68,25 @@ pub struct HitViewport {
     pub asset_id: u32,
     pub placement_id: u32,
     pub interaction: InteractionMode,
+    pub pick: bool,
     pub cursor: ViewportCursor,
     pub drag_cursor: ViewportCursor,
-    pub pixel_rect: [f32; 4], // [x, y, width, height]
+    /// Clipped visible pixel rectangle `[x, y, width, height]`.
+    pub pixel_rect: [f32; 4],
+    /// Full unclipped viewport pixel rectangle `[x, y, width, height]` (used for raycasting).
+    pub full_pixel_rect: [f32; 4],
+}
+
+/// Closest mesh triangle hit returned by [`Scene3dRenderer::pick`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickResult {
+    pub asset_id: u32,
+    pub placement_id: u32,
+    pub node_index: usize,
+    pub node_name: Option<String>,
+    pub world_pos: [f32; 3],
+    pub world_normal: [f32; 3],
+    pub distance: f32,
 }
 
 impl HitViewport {
@@ -697,7 +716,8 @@ impl Scene3dRenderer {
         !snapshot.scene3d_placements.is_empty()
     }
 
-    /// Hit-tests physical window pixel `(x, y)` against visible 3D placements,
+    /// Hit-tests physical window pixel `(x, y)` against visible 3D placements
+    /// (both direct grid placements and `U=1` Unicode placeholder tiles),
     /// returning the topmost matching placement (highest `z`).
     pub fn hit_test(
         &self,
@@ -730,20 +750,165 @@ impl Scene3dRenderer {
             let rw = (p.cols as f32 * cell_w - p.offset_x as f32).max(0.0);
             let rh = (p.rows as f32 * cell_h - p.offset_y as f32).max(0.0);
             if px >= rx && px <= rx + rw && py >= ry && py <= ry + rh && best.as_ref().is_none_or(|(z, _)| p.z >= *z) {
+                let rect = [rx, ry, rw, rh];
                 best = Some((
                     p.z,
                     HitViewport {
                         asset_id: p.asset_id,
                         placement_id: p.placement_id,
                         interaction: p.interaction,
+                        pick: p.pick,
                         cursor: p.cursor.clone(),
                         drag_cursor: p.drag_cursor.clone(),
-                        pixel_rect: [rx, ry, rw, rh],
+                        pixel_rect: rect,
+                        full_pixel_rect: rect,
                     },
                 ));
             }
         }
+
+        // Also check `U=1` virtual placements visible through Unicode placeholder cells.
+        if snapshot.scene3d_placements.iter().any(|p| p.virtual_placement) {
+            let virtual_bounds = scan_virtual_placements(snapshot);
+            for p in &snapshot.scene3d_placements {
+                if !p.virtual_placement {
+                    continue;
+                }
+                let Some(bounds) = virtual_bounds.get(&(p.asset_id, p.placement_id)) else {
+                    continue;
+                };
+                let rx = content_origin[0] + bounds.min_x as f32 * cell_w;
+                let ry = content_origin[1] + scroll_offset + bounds.min_y as f32 * cell_h;
+                let rw = ((bounds.max_x - bounds.min_x + 1) as f32) * cell_w;
+                let rh = ((bounds.max_y - bounds.min_y + 1) as f32) * cell_h;
+                if px >= rx
+                    && px <= rx + rw
+                    && py >= ry
+                    && py <= ry + rh
+                    && best.as_ref().is_none_or(|(z, _)| p.z >= *z)
+                {
+                    let full_x = content_origin[0] + bounds.origin_x as f32 * cell_w;
+                    let full_y = content_origin[1] + scroll_offset + bounds.origin_y as f32 * cell_h;
+                    let full_w = (p.cols.max(1) as f32) * cell_w;
+                    let full_h = (p.rows.max(1) as f32) * cell_h;
+                    best = Some((
+                        p.z,
+                        HitViewport {
+                            asset_id: p.asset_id,
+                            placement_id: p.placement_id,
+                            interaction: p.interaction,
+                            pick: p.pick,
+                            cursor: p.cursor.clone(),
+                            drag_cursor: p.drag_cursor.clone(),
+                            pixel_rect: [rx, ry, rw, rh],
+                            full_pixel_rect: [full_x, full_y, full_w, full_h],
+                        },
+                    ));
+                }
+            }
+        }
+
         best.map(|(_, hit)| hit)
+    }
+
+    /// Returns the active [`OrbitCamera`] for a live viewport placement, if initialized.
+    pub fn camera(&self, key: (u32, u32)) -> Option<OrbitCamera> {
+        self.viewports.get(&key).map(|e| e.camera)
+    }
+
+    /// Casts a ray from window pixel `(x, y)` into the 3D scene of `hit` and returns
+    /// the closest intersected visible mesh node in world coordinates.
+    pub fn pick(&self, hit: &HitViewport, x: f64, y: f64) -> Option<PickResult> {
+        let [fx, fy, fw, fh] = hit.full_pixel_rect;
+        if fw <= 1.0 || fh <= 1.0 {
+            return None;
+        }
+        let key = hit.key();
+        let entry = self.viewports.get(&key)?;
+        let gpu_asset = self.assets.get(&hit.asset_id)?;
+        let aspect = fw / fh;
+        let (view_proj, _, _) = if let Some(cam_ov) = entry.parsed_update.as_ref().and_then(|u| u.camera.as_ref()) {
+            let v = mat4_look_at_rh(cam_ov.pos, cam_ov.target, cam_ov.up);
+            let p = mat4_perspective_rh(cam_ov.fov_deg.clamp(5.0, 150.0).to_radians(), aspect, 0.01, 2000.0);
+            (mat4_mul(p, v), v, cam_ov.pos)
+        } else {
+            entry.camera.matrices(aspect)
+        };
+        let inv_vp = mat4_inverse(view_proj)?;
+        let ndc_x = ((x as f32 - fx) / fw) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((y as f32 - fy) / fh) * 2.0;
+        let (ray_origin, ray_dir) = unproject_ray(inv_vp, ndc_x, ndc_y)?;
+
+        let world_transforms = compute_effective_transforms(&gpu_asset.scene, entry.parsed_update.as_ref());
+        let mut closest: Option<PickResult> = None;
+
+        for (node_idx, node) in gpu_asset.scene.nodes.iter().enumerate() {
+            let Some(mesh_idx) = node.mesh else { continue };
+            if let Some(upd) = entry.parsed_update.as_ref() {
+                let hidden = node
+                    .name
+                    .as_deref()
+                    .and_then(|n| upd.visibility.get(n))
+                    .or_else(|| upd.visibility.get(&format!("#{node_idx}")))
+                    .is_some_and(|&vis| !vis);
+                if hidden {
+                    continue;
+                }
+            }
+            let Some(decoded_mesh) = gpu_asset.scene.meshes.get(mesh_idx) else { continue };
+            let model = world_transforms.get(node_idx).copied().unwrap_or(node.world_transform);
+            let Some(inv_model) = mat4_inverse(model) else { continue };
+
+            // Transform ray once into local mesh space.
+            let local_origin = mat4_transform_point(inv_model, ray_origin);
+            let local_end = mat4_transform_point(inv_model, vec3_add(ray_origin, ray_dir));
+            let local_dir = vec3_normalize(vec3_sub(local_end, local_origin));
+
+            for prim in &decoded_mesh.primitives {
+                if prim.vertices.is_empty() || prim.indices.len() < 3 {
+                    continue;
+                }
+                let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                for v in &prim.vertices {
+                    for axis in 0..3 {
+                        bmin[axis] = bmin[axis].min(v.position[axis]);
+                        bmax[axis] = bmax[axis].max(v.position[axis]);
+                    }
+                }
+                if ray_aabb_intersect(local_origin, local_dir, bmin, bmax).is_none() {
+                    continue;
+                }
+                for tri in prim.indices.as_chunks::<3>().0 {
+                    let (Some(v0), Some(v1), Some(v2)) = (
+                        prim.vertices.get(tri[0] as usize),
+                        prim.vertices.get(tri[1] as usize),
+                        prim.vertices.get(tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    if let Some((t_local, local_normal)) =
+                        ray_triangle_intersect(local_origin, local_dir, v0.position, v1.position, v2.position)
+                    {
+                        let local_hit = vec3_add(local_origin, vec3_scale(local_dir, t_local));
+                        let world_pos = mat4_transform_point(model, local_hit);
+                        let world_dist = vec3_len(vec3_sub(world_pos, ray_origin));
+                        if closest.as_ref().is_none_or(|c| world_dist < c.distance) {
+                            let world_normal = vec3_normalize(mat4_transform_dir(model, local_normal));
+                            closest = Some(PickResult {
+                                asset_id: hit.asset_id,
+                                placement_id: hit.placement_id,
+                                node_index: node_idx,
+                                node_name: node.name.clone(),
+                                world_pos,
+                                world_normal,
+                                distance: world_dist,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        closest
     }
 
     pub fn orbit(&mut self, key: (u32, u32), dx: f32, dy: f32) -> bool {
@@ -813,11 +978,18 @@ impl Scene3dRenderer {
 
         let top = snapshot.top_line;
         let rows = snapshot.rows() as i64;
+        let has_virtual = snapshot.scene3d_placements.iter().any(|p| p.virtual_placement);
+        let virtual_bounds = if has_virtual { scan_virtual_placements(snapshot) } else { HashMap::new() };
         let visible: Vec<&Scene3dPlacement> = snapshot
             .scene3d_placements
             .iter()
-            .filter(|p| !p.virtual_placement && p.alt_screen == snapshot.alt_screen)
-            .filter(|p| p.line + i64::from(p.rows) > top && p.line < top + rows)
+            .filter(|p| {
+                if p.virtual_placement {
+                    virtual_bounds.contains_key(&(p.asset_id, p.placement_id))
+                } else {
+                    p.alt_screen == snapshot.alt_screen && p.line + i64::from(p.rows) > top && p.line < top + rows
+                }
+            })
             .collect();
 
         if visible.is_empty() {
@@ -936,6 +1108,7 @@ impl Scene3dRenderer {
                     offset_y: p.offset_y,
                     z: p.z,
                     alt_screen: p.alt_screen,
+                    virtual_placement: p.virtual_placement,
                     uv: [0.0, 0.0, 1.0, 1.0],
                 });
             }
@@ -1223,6 +1396,61 @@ fn evict_gpu_assets(assets: &mut HashMap<u32, GpuAsset>, current_tick: u64) {
             total = total.saturating_sub(removed.gpu_bytes);
         }
     }
+}
+
+struct VirtualBounds {
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+    /// Virtual grid origin `(0, 0)` in screen cell coordinates (may be negative when top/left is clipped).
+    origin_x: i64,
+    origin_y: i64,
+}
+
+fn scan_virtual_placements(snapshot: &Snapshot) -> HashMap<(u32, u32), VirtualBounds> {
+    let mut out: HashMap<(u32, u32), VirtualBounds> = HashMap::new();
+    for (y, row) in snapshot.rows.iter().enumerate() {
+        let mut previous = None;
+        let end = row.occupied().min(row.cells.len());
+        for (x, cell) in row.cells[..end].iter().enumerate() {
+            let underline_color = snapshot.extended(cell.extended).underline_color;
+            let Some(tile) = placeholder_cell(cell, underline_color, row.combining(x), previous) else {
+                previous = None;
+                continue;
+            };
+            previous = Some(tile);
+            let Some(placement) = snapshot
+                .scene3d_placements
+                .iter()
+                .find(|p| p.virtual_placement && p.asset_id == tile.image_id && p.placement_id == tile.placement_id)
+                .or_else(|| {
+                    (tile.placement_id == 0)
+                        .then(|| {
+                            snapshot
+                                .scene3d_placements
+                                .iter()
+                                .find(|p| p.virtual_placement && p.asset_id == tile.image_id)
+                        })
+                        .flatten()
+                })
+            else {
+                continue;
+            };
+            let key = (placement.asset_id, placement.placement_id);
+            let origin_x = x as i64 - i64::from(tile.col);
+            let origin_y = y as i64 - i64::from(tile.row);
+            out.entry(key)
+                .and_modify(|b| {
+                    b.min_x = b.min_x.min(x);
+                    b.min_y = b.min_y.min(y);
+                    b.max_x = b.max_x.max(x);
+                    b.max_y = b.max_y.max(y);
+                })
+                .or_insert(VirtualBounds { min_x: x, min_y: y, max_x: x, max_y: y, origin_x, origin_y });
+        }
+    }
+    out
 }
 
 fn trim_viewport_targets(viewports: &mut HashMap<(u32, u32), ViewportEntry>) {

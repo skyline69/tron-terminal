@@ -149,3 +149,113 @@ fn t3_glb_renders_into_terminal_viewport_and_orbits_cleanly() -> Result<(), Box<
 
     Ok(())
 }
+
+#[test]
+fn u1_virtual_placeholder_clips_and_raycast_picks_named_node() -> Result<(), Box<dyn std::error::Error>> {
+    use tron_3d::{build_inspector_demo_glb, placeholder_cell_str, placeholder_fg_rgb};
+    use tron_core::InteractionMode;
+
+    let Ok(mut fonts) = FontSystem::new("monospace", 12.0, 1.0) else {
+        eprintln!("skipped: no monospace font");
+        return Ok(());
+    };
+    let Ok(gpu) = pollster::block_on(Gpu::new()) else {
+        eprintln!("skipped: no GPU");
+        return Ok(());
+    };
+
+    let metrics = fonts.metrics();
+    let (cols, rows) = (40usize, 18usize);
+    let width = cols as u32 * metrics.width;
+    let height = rows as u32 * metrics.height;
+
+    let mut term = Terminal::new(cols, rows, 100);
+    term.set_cell_pixels(metrics.width, metrics.height);
+    let mut parser = Parser::new();
+
+    // Load multi-node demo scene as a `U=1` virtual placement (24x12 logical cells) with `pick=1`.
+    parser.advance(&mut term, b"\x1b[?25l");
+    let glb = build_inspector_demo_glb();
+    let opts = PlaceOptions {
+        cols: 24,
+        rows: 12,
+        no_cursor_move: true,
+        placeholder: true,
+        shading: ShadingMode::Pbr,
+        background: ViewportBackground::Transparent,
+        interaction: InteractionMode::App,
+        pick: true,
+        ..PlaceOptions::default()
+    };
+    let seq = encode_transmit_and_place_inline(2, 1, &glb, true, &opts);
+    parser.advance(&mut term, &seq);
+
+    // Paint placeholder cells only in screen cols 6..30, rows 3..15 (clipped TUI pane!).
+    let (r, g, b) = placeholder_fg_rgb(2);
+    let mut paint = String::new();
+    for tile_r in 0..12u32 {
+        paint.push_str(&format!("\x1b[{};{}H\x1b[38;2;{r};{g};{b}m\x1b[58:2::0:0:1m", 3 + tile_r + 1, 6 + 1));
+        for tile_c in 0..24u32 {
+            if let Some(cell) = placeholder_cell_str(2, tile_r, tile_c) {
+                paint.push_str(&cell);
+            }
+        }
+    }
+    paint.push_str("\x1b[0m");
+    parser.advance(&mut term, paint.as_bytes());
+
+    let mut snapshot = Snapshot::default();
+    term.snapshot(&mut snapshot);
+
+    let mut renderer = TerminalRenderer::new(
+        gpu.clone(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        width,
+        height,
+        metrics,
+        [0.0, 0.0],
+        Theme::default(),
+    );
+    renderer.set_center_grid(false);
+
+    let mut scene3d = Scene3dRenderer::new(gpu.clone());
+    assert!(scene3d.sync_and_render(&snapshot, metrics, &mut renderer));
+    renderer.prepare(&snapshot, &mut fonts, true);
+    let pixels = render_readback(&gpu, &mut renderer, width, height)?;
+
+    // Center of the clipped virtual pane (screen col 18, row 9).
+    let cx = f64::from(18 * metrics.width + metrics.width / 2);
+    let cy = f64::from(9 * metrics.height + metrics.height / 2);
+    let hit = scene3d
+        .hit_test(&snapshot, cx, cy, metrics, [0.0, 0.0], 0.0)
+        .ok_or("expected hit_test to find U=1 virtual placement")?;
+    assert_eq!(hit.key(), (2, 1));
+    assert!(hit.pick);
+
+    // Outside the clipped pane (col 1, row 1) must NOT hit!
+    let miss =
+        scene3d.hit_test(&snapshot, f64::from(metrics.width), f64::from(metrics.height), metrics, [0.0, 0.0], 0.0);
+    assert!(miss.is_none());
+
+    // Raycast across the center of the scene and verify we hit a named node (e.g. TorusKnot).
+    let mut picked = None;
+    for dy in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+        for dx in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+            if let Some(res) = scene3d.pick(&hit, cx + dx, cy + dy) {
+                picked = Some(res);
+                break;
+            }
+        }
+        if picked.is_some() {
+            break;
+        }
+    }
+    let res = picked.ok_or("expected raycast pick to intersect TorusKnot/OrbitRing near viewport center")?;
+    assert!(res.node_name.is_some(), "expected named node hit, got {res:?}");
+
+    // Verify rendered pixels appeared inside the virtual pane and stayed clear in corner (col 0, row 0).
+    let bg = snapshot.palette.background;
+    let corner_px = &pixels[0..4];
+    assert_eq!(corner_px[..3], bg, "corner outside U=1 pane must remain untouched background");
+    Ok(())
+}

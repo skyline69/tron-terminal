@@ -269,7 +269,7 @@ impl Scene3d {
         if control.id > 0 {
             resp.push_str(&format!(",i={}", control.id));
         }
-        resp.push_str(&format!(",v=0,fmt=glb,ext=0,pick=0,max_mem={};OK\x1b\\", self.quota));
+        resp.push_str(&format!(",v=0,fmt=glb,ext=0,pick=1,max_mem={};OK\x1b\\", self.quota));
         Outcome { response: Some(resp.into_bytes()), cursor_advance: None }
     }
 
@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(s.generation(), 0);
         assert!(out.cursor_advance.is_none());
         let resp = String::from_utf8(out.response.unwrap_or_default()).unwrap_or_default();
-        assert!(resp.starts_with("\x1b_T3a=q,i=7,v=0,fmt=glb,ext=0,pick=0,max_mem="));
+        assert!(resp.starts_with("\x1b_T3a=q,i=7,v=0,fmt=glb,ext=0,pick=1,max_mem="));
         assert!(resp.ends_with(";OK\x1b\\"));
     }
 

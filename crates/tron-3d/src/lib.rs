@@ -20,15 +20,17 @@ pub mod render;
 
 pub use math::OrbitCamera;
 pub use protocol::{
-    DeleteSelector, PlaceOptions, UpdateOptions, encode_delete, encode_load_file, encode_load_inline, encode_place,
-    encode_query, encode_transmit_and_place_file, encode_transmit_and_place_inline, encode_update,
+    CamEvent, DeleteSelector, PickEvent, PlaceOptions, T3Event, UpdateOptions, encode_cam_event, encode_delete,
+    encode_load_file, encode_load_inline, encode_pick_event, encode_place, encode_query,
+    encode_transmit_and_place_file, encode_transmit_and_place_inline, encode_update, parse_t3_event,
+    placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
 };
 
 #[cfg(feature = "decode")]
 pub use glb::{
     DecodeError, DecodedMaterial, DecodedMesh, DecodedNode, DecodedPrimitive, DecodedScene, Vertex3d, build_demo_glb,
-    decode_glb,
+    build_inspector_demo_glb, decode_glb,
 };
 
 #[cfg(feature = "render")]
-pub use render::{HitViewport, Scene3dRenderer, ViewportSink};
+pub use render::{HitViewport, PickResult, Scene3dRenderer, ViewportSink};

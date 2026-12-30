@@ -819,6 +819,10 @@ struct Viewport3dDrag {
     key: (u32, u32),
     pan: bool,
     last: (f64, f64),
+    moved_px: f32,
+    button: u8,
+    pick: bool,
+    interaction: InteractionMode,
     cursor: CursorIcon,
 }
 
@@ -827,6 +831,7 @@ struct Viewport3dState {
     focused: Option<(u32, u32)>,
     drag: Option<Viewport3dDrag>,
     last_click: Option<((u32, u32), Instant)>,
+    last_cam_emit: Option<Instant>,
 }
 
 struct Session {
@@ -4310,7 +4315,7 @@ impl Session {
         let hit = self.hit_3d_viewport(self.mouse.position.0, self.mouse.position.1)?;
         match &hit.cursor {
             ViewportCursor::Named(name) => pointer_icon(name),
-            ViewportCursor::Auto if hit.interaction == InteractionMode::Local => Some(CursorIcon::Grab),
+            ViewportCursor::Auto if hit.interaction != InteractionMode::None => Some(CursorIcon::Grab),
             ViewportCursor::Auto => None,
         }
     }
@@ -4322,9 +4327,48 @@ impl Session {
         }
     }
 
+    fn emit_viewport3d_cam(&mut self, key: (u32, u32), force: bool) {
+        let now = Instant::now();
+        if !force
+            && self.viewport3d.last_cam_emit.is_some_and(|last| now.duration_since(last) < Duration::from_millis(16))
+        {
+            return;
+        }
+        if let Some(cam) = self.scene3d.camera(key) {
+            self.viewport3d.last_cam_emit = Some(now);
+            self.send(libtron::encode_cam_event(key.0, key.1, &cam));
+        }
+    }
+
+    fn emit_viewport3d_pick(&mut self, hit: &libtron::HitViewport, x: f64, y: f64, button: u8) {
+        if let Some(res) = self.scene3d.pick(hit, x, y) {
+            let ev = libtron::PickEvent {
+                asset_id: res.asset_id,
+                placement_id: res.placement_id,
+                button,
+                node_index: res.node_index,
+                node_name: res.node_name,
+                world_pos: res.world_pos,
+                world_normal: res.world_normal,
+            };
+            self.send(libtron::encode_pick_event(&ev));
+        }
+    }
+
     fn viewport3d_button(&mut self, pressed: bool, button: MouseButton) -> bool {
         if !pressed {
-            if self.viewport3d.drag.take().is_some() {
+            if let Some(drag) = self.viewport3d.drag.take() {
+                if drag.pick && drag.moved_px < 4.0 {
+                    let (x, y) = self.mouse.position;
+                    if let Some(hit) = self.hit_3d_viewport(x, y)
+                        && hit.key() == drag.key
+                    {
+                        self.emit_viewport3d_pick(&hit, x, y, drag.button);
+                    }
+                }
+                if drag.interaction == InteractionMode::App && drag.moved_px >= 4.0 {
+                    self.emit_viewport3d_cam(drag.key, true);
+                }
                 let modes = self.shared.term.lock().modes();
                 self.update_pointer_icon(modes);
                 return true;
@@ -4339,11 +4383,17 @@ impl Session {
             self.viewport3d.focused = None;
             return false;
         };
-        if hit.interaction != InteractionMode::Local {
+        if hit.interaction == InteractionMode::None {
             return false;
         }
         let key = hit.key();
         let drag_cursor = Self::resolve_drag_cursor(&hit.drag_cursor);
+        let btn_code = match button {
+            MouseButton::Left => 0u8,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            _ => return false,
+        };
         match button {
             MouseButton::Left => {
                 self.viewport3d.focused = Some(key);
@@ -4355,22 +4405,47 @@ impl Session {
                 if is_double {
                     self.viewport3d.last_click = None;
                     if self.scene3d.reset_camera(key) {
+                        if hit.interaction == InteractionMode::App {
+                            self.emit_viewport3d_cam(key, true);
+                        }
                         self.schedule_redraw();
                     }
                     return true;
                 }
                 self.viewport3d.last_click = Some((key, now));
-                self.viewport3d.drag =
-                    Some(Viewport3dDrag { key, pan: self.modifiers.alt_key(), last: (x, y), cursor: drag_cursor });
+                self.viewport3d.drag = Some(Viewport3dDrag {
+                    key,
+                    pan: self.modifiers.alt_key(),
+                    last: (x, y),
+                    moved_px: 0.0,
+                    button: btn_code,
+                    pick: hit.pick,
+                    interaction: hit.interaction,
+                    cursor: drag_cursor,
+                });
                 let modes = self.shared.term.lock().modes();
                 self.update_pointer_icon(modes);
                 true
             }
             MouseButton::Middle => {
                 self.viewport3d.focused = Some(key);
-                self.viewport3d.drag = Some(Viewport3dDrag { key, pan: true, last: (x, y), cursor: drag_cursor });
+                self.viewport3d.drag = Some(Viewport3dDrag {
+                    key,
+                    pan: true,
+                    last: (x, y),
+                    moved_px: 0.0,
+                    button: btn_code,
+                    pick: hit.pick,
+                    interaction: hit.interaction,
+                    cursor: drag_cursor,
+                });
                 let modes = self.shared.term.lock().modes();
                 self.update_pointer_icon(modes);
+                true
+            }
+            MouseButton::Right if hit.pick && hit.interaction == InteractionMode::App => {
+                self.viewport3d.focused = Some(key);
+                self.emit_viewport3d_pick(&hit, x, y, btn_code);
                 true
             }
             _ => false,
@@ -4383,10 +4458,14 @@ impl Session {
         };
         let dx = (x - drag.last.0) as f32;
         let dy = (y - drag.last.1) as f32;
+        drag.moved_px += (dx * dx + dy * dy).sqrt();
         drag.last = (x, y);
         self.viewport3d.drag = Some(drag);
         let changed = if drag.pan { self.scene3d.pan(drag.key, dx, dy) } else { self.scene3d.orbit(drag.key, dx, dy) };
         if changed {
+            if drag.interaction == InteractionMode::App {
+                self.emit_viewport3d_cam(drag.key, false);
+            }
             self.schedule_redraw();
         }
         true
@@ -4397,7 +4476,7 @@ impl Session {
         let Some(hit) = self.hit_3d_viewport(x, y) else {
             return false;
         };
-        if hit.interaction != InteractionMode::Local {
+        if hit.interaction == InteractionMode::None {
             return false;
         }
         // In scrollback, bare wheel scrolls history unless this viewport is focused or Ctrl is held.
@@ -4407,6 +4486,9 @@ impl Session {
             return false;
         }
         if self.scene3d.zoom(hit.key(), dy) {
+            if hit.interaction == InteractionMode::App {
+                self.emit_viewport3d_cam(hit.key(), false);
+            }
             self.schedule_redraw();
         }
         true

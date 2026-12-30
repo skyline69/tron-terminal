@@ -40,6 +40,11 @@ pub const BELOW_BACKGROUND_Z: i32 = i32::MIN / 2;
 /// Character that marks a cell showing part of an image (placeholder mode).
 pub const PLACEHOLDER: char = '\u{10EEEE}';
 
+/// Combining diacritic encoding row/column/MSB index `n` (`0..297`) for [`PLACEHOLDER`] cells.
+pub fn placeholder_diacritic(index: u32) -> Option<char> {
+    diacritics::char_for(index)
+}
+
 #[derive(Clone)]
 pub struct Frame {
     pub rgba: Arc<Vec<u8>>,

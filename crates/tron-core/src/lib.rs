@@ -19,7 +19,7 @@ pub mod term;
 pub mod text;
 
 pub use cell::{Cell, Color, ColorKind, Extended, ExtendedTable, Flags, TextSize};
-pub use graphics::{Graphics, Image, PLACEHOLDER, PlaceholderCell, Placement, placeholder_cell};
+pub use graphics::{Graphics, Image, PLACEHOLDER, PlaceholderCell, Placement, placeholder_cell, placeholder_diacritic};
 pub use grid::{Grid, LineSize, Row, RowRef};
 pub use palette::Palette;
 pub use parser::{Params, Parser, Perform};

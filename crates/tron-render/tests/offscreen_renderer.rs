@@ -71,6 +71,7 @@ fn offscreen_terminal_renderer_composites_viewport_texture() -> Result<(), Box<d
         offset_y: 0,
         z: 1,
         alt_screen: false,
+        virtual_placement: false,
         uv: [0.0, 0.0, 1.0, 1.0],
     }]));
 

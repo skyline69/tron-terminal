@@ -308,6 +308,11 @@ pub fn index(c: char) -> Option<u32> {
     DIACRITICS.binary_search_by_key(&u32::from(c), |&(cp, _)| cp).ok().map(|i| DIACRITICS[i].1)
 }
 
+/// The combining diacritic encoding `index` (`0..297`) in Kitty Unicode placeholder mode.
+pub fn char_for(index: u32) -> Option<char> {
+    DIACRITICS.iter().find_map(|&(cp, idx)| (idx == index).then(|| char::from_u32(cp)).flatten())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -315,5 +320,8 @@ mod tests {
         assert_eq!(super::index('\u{305}'), Some(0));
         assert_eq!(super::index('\u{30D}'), Some(1));
         assert_eq!(super::index('a'), None);
+        assert_eq!(super::char_for(0), Some('\u{305}'));
+        assert_eq!(super::char_for(1), Some('\u{30D}'));
+        assert_eq!(super::char_for(999), None);
     }
 }

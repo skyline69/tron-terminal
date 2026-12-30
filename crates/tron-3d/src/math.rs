@@ -197,3 +197,189 @@ impl OrbitCamera {
         ]
     }
 }
+
+/// Multiplies a column-major 4×4 matrix by a 4-component vector.
+#[inline]
+pub fn mat4_transform_vec4(m: Mat4, v: [f32; 4]) -> [f32; 4] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0] * v[3],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3],
+        m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+/// Transforms a direction vector (ignoring translation) by the upper-left 3×3 of `m`.
+#[inline]
+pub fn mat4_transform_dir(m: Mat4, d: Vec3) -> Vec3 {
+    [
+        m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2],
+        m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2],
+        m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2],
+    ]
+}
+
+/// Computes the inverse of a column-major 4×4 matrix, or `None` if singular.
+pub fn mat4_inverse(m: Mat4) -> Option<Mat4> {
+    let a = [
+        m[0][0], m[0][1], m[0][2], m[0][3], m[1][0], m[1][1], m[1][2], m[1][3], m[2][0], m[2][1], m[2][2], m[2][3],
+        m[3][0], m[3][1], m[3][2], m[3][3],
+    ];
+    let s0 = a[0] * a[5] - a[1] * a[4];
+    let s1 = a[0] * a[6] - a[2] * a[4];
+    let s2 = a[0] * a[7] - a[3] * a[4];
+    let s3 = a[1] * a[6] - a[2] * a[5];
+    let s4 = a[1] * a[7] - a[3] * a[5];
+    let s5 = a[2] * a[7] - a[3] * a[6];
+
+    let c5 = a[10] * a[15] - a[11] * a[14];
+    let c4 = a[9] * a[15] - a[11] * a[13];
+    let c3 = a[9] * a[14] - a[10] * a[13];
+    let c2 = a[8] * a[15] - a[11] * a[12];
+    let c1 = a[8] * a[14] - a[10] * a[12];
+    let c0 = a[8] * a[13] - a[9] * a[12];
+
+    let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    if det.abs() < 1e-12 || !det.is_finite() {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some([
+        [
+            (a[5] * c5 - a[6] * c4 + a[7] * c3) * inv_det,
+            (-a[1] * c5 + a[2] * c4 - a[3] * c3) * inv_det,
+            (a[13] * s5 - a[14] * s4 + a[15] * s3) * inv_det,
+            (-a[9] * s5 + a[10] * s4 - a[11] * s3) * inv_det,
+        ],
+        [
+            (-a[4] * c5 + a[6] * c2 - a[7] * c1) * inv_det,
+            (a[0] * c5 - a[2] * c2 + a[3] * c1) * inv_det,
+            (-a[12] * s5 + a[14] * s2 - a[15] * s1) * inv_det,
+            (a[8] * s5 - a[10] * s2 + a[11] * s1) * inv_det,
+        ],
+        [
+            (a[4] * c4 - a[5] * c2 + a[7] * c0) * inv_det,
+            (-a[0] * c4 + a[1] * c2 - a[3] * c0) * inv_det,
+            (a[12] * s4 - a[13] * s2 + a[15] * s0) * inv_det,
+            (-a[8] * s4 + a[9] * s2 - a[11] * s0) * inv_det,
+        ],
+        [
+            (-a[4] * c3 + a[5] * c1 - a[6] * c0) * inv_det,
+            (a[0] * c3 - a[1] * c1 + a[2] * c0) * inv_det,
+            (-a[12] * s3 + a[13] * s1 - a[14] * s0) * inv_det,
+            (a[8] * s3 - a[9] * s1 + a[10] * s0) * inv_det,
+        ],
+    ])
+}
+
+/// Unprojects normalized device coordinates (`ndc_x` in `-1..1`, `ndc_y` in `-1..1`)
+/// through an inverse view-projection matrix into a world-space ray `(origin, unit_dir)`.
+pub fn unproject_ray(inv_view_proj: Mat4, ndc_x: f32, ndc_y: f32) -> Option<(Vec3, Vec3)> {
+    let near4 = mat4_transform_vec4(inv_view_proj, [ndc_x, ndc_y, 0.0, 1.0]);
+    let far4 = mat4_transform_vec4(inv_view_proj, [ndc_x, ndc_y, 1.0, 1.0]);
+    if near4[3].abs() < 1e-8 || far4[3].abs() < 1e-8 {
+        return None;
+    }
+    let near = [near4[0] / near4[3], near4[1] / near4[3], near4[2] / near4[3]];
+    let far = [far4[0] / far4[3], far4[1] / far4[3], far4[2] / far4[3]];
+    let dir = vec3_normalize(vec3_sub(far, near));
+    Some((near, dir))
+}
+
+/// Slab ray-AABB intersection; returns entry distance `>= 0` if the ray hits the box.
+pub fn ray_aabb_intersect(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    for axis in 0..3 {
+        if dir[axis].abs() < 1e-8 {
+            if origin[axis] < min[axis] || origin[axis] > max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir[axis];
+            let mut t0 = (min[axis] - origin[axis]) * inv;
+            let mut t1 = (max[axis] - origin[axis]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Möller–Trumbore ray-triangle intersection. Returns positive hit distance `t`
+/// and geometric normal when hit (double-sided so picking works on thin shells too).
+pub fn ray_triangle_intersect(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<(f32, Vec3)> {
+    const EPS: f32 = 1e-7;
+    let e1 = vec3_sub(v1, v0);
+    let e2 = vec3_sub(v2, v0);
+    let h = vec3_cross(dir, e2);
+    let a = vec3_dot(e1, h);
+    if a.abs() < EPS {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = vec3_sub(origin, v0);
+    let u = f * vec3_dot(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = vec3_cross(s, e1);
+    let v = f * vec3_dot(dir, q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * vec3_dot(e2, q);
+    if t > EPS {
+        let mut normal = vec3_normalize(vec3_cross(e1, e2));
+        if vec3_dot(normal, dir) > 0.0 {
+            normal = vec3_scale(normal, -1.0);
+        }
+        Some((t, normal))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mat4_inverse_roundtrips_perspective_and_trs() {
+        let m = mat4_from_trs([1.5, -2.0, 3.25], [0.1, 0.4, -0.2, 0.88], [1.2, 0.8, 1.5]);
+        let inv = mat4_inverse(m).unwrap_or(MAT4_IDENTITY);
+        let prod = mat4_mul(m, inv);
+        for (c, col) in prod.iter().enumerate() {
+            for (r, &val) in col.iter().enumerate() {
+                let expected = if c == r { 1.0 } else { 0.0 };
+                assert!((val - expected).abs() < 1e-4, "mismatch at ({c},{r}): {val}");
+            }
+        }
+    }
+
+    #[test]
+    fn ray_triangle_hits_front_and_misses_outside() {
+        let hit = ray_triangle_intersect(
+            [0.2, 0.2, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!(hit.is_some_and(|(t, n)| (t - 2.0).abs() < 1e-5 && n[2] > 0.99));
+        let miss = ray_triangle_intersect(
+            [1.5, 1.5, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!(miss.is_none());
+    }
+}

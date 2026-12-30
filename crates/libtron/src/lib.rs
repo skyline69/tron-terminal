@@ -19,7 +19,7 @@ pub use tron_core::{
     NotifyWhen, PLACEHOLDER, Palette, Params, Parser, Perform, PlaceholderCell, Placement, Point, ProgramState,
     ProgramStatus, Progress, Row, RowRef, Scene3d, Scene3dAsset, Scene3dPlacement, SearchCase, SearchMatch,
     SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, ShadingMode, Snapshot, Stats, TermEvent,
-    Terminal, TextSize, ViewportBackground, ViewportCursor, input, mouse, placeholder_cell,
+    Terminal, TextSize, ViewportBackground, ViewportCursor, input, mouse, placeholder_cell, placeholder_diacritic,
 };
 
 #[cfg(feature = "pty")]
@@ -55,7 +55,9 @@ pub use tron_3d as scene3d;
 
 #[cfg(feature = "3d")]
 pub use tron_3d::{
-    DeleteSelector, HitViewport, OrbitCamera, PlaceOptions, Scene3dRenderer, UpdateOptions, ViewportSink,
+    CamEvent, DeleteSelector, HitViewport, OrbitCamera, PickEvent, PickResult, PlaceOptions, Scene3dRenderer, T3Event,
+    UpdateOptions, ViewportSink, encode_cam_event, encode_pick_event, parse_t3_event, placeholder_cell_str,
+    placeholder_fg_rgb, placeholder_ul_rgb,
 };
 
 #[cfg(feature = "winit")]

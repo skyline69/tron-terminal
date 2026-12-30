@@ -41,6 +41,12 @@ clap = { workspace = true, optional = true }
 
 [dev-dependencies]
 pollster.workspace = true
+ratatui.workspace = true
+rustix.workspace = true
+
+[[example]]
+name = "inspector_tui"
+required-features = ["decode"]
 
 [[bin]]
 name = "t3d"

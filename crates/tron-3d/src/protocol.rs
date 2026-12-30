@@ -8,7 +8,11 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use tron_core::{CameraSpec, InteractionMode, ShadingMode, ViewportBackground, ViewportCursor};
+use tron_core::{
+    CameraSpec, InteractionMode, PLACEHOLDER, ShadingMode, ViewportBackground, ViewportCursor, placeholder_diacritic,
+};
+
+use crate::math::OrbitCamera;
 
 /// Maximum encoded base64 payload bytes per chunk in `t=d` inline transfers.
 const INLINE_CHUNK_B64: usize = 4096;
@@ -36,6 +40,8 @@ pub struct PlaceOptions {
     pub cursor: ViewportCursor,
     pub drag_cursor: ViewportCursor,
     pub camera: CameraSpec,
+    /// Enable 3D raycast pick event reporting (`pick=1`).
+    pub pick: bool,
     /// Response suppression: `0` = all, `1` = errors only, `2` = silent.
     pub quiet: u8,
 }
@@ -278,6 +284,9 @@ fn append_place_options(header: &mut String, opts: &PlaceOptions) {
     if opts.camera != CameraSpec::Auto {
         let _ = write!(header, ",cam={}", format_camera(opts.camera));
     }
+    if opts.pick {
+        header.push_str(",pick=1");
+    }
     if opts.quiet > 0 {
         let _ = write!(header, ",q={}", opts.quiet);
     }
@@ -309,5 +318,200 @@ fn format_camera(cam: CameraSpec) -> String {
                 target[0], target[1], target[2]
             )
         }
+    }
+}
+
+/// Foreground RGB encoding `asset_id`'s low 24 bits for Kitty `U+10EEEE` placeholder cells.
+pub fn placeholder_fg_rgb(asset_id: u32) -> (u8, u8, u8) {
+    (((asset_id >> 16) & 0xff) as u8, ((asset_id >> 8) & 0xff) as u8, (asset_id & 0xff) as u8)
+}
+
+/// Underline RGB encoding `placement_id`'s low 24 bits for Kitty `U+10EEEE` placeholder cells.
+pub fn placeholder_ul_rgb(placement_id: u32) -> (u8, u8, u8) {
+    (((placement_id >> 16) & 0xff) as u8, ((placement_id >> 8) & 0xff) as u8, (placement_id & 0xff) as u8)
+}
+
+/// Formats one Kitty Unicode placeholder cell (`U+10EEEE` + row/col/optional MSB diacritics)
+/// suitable for writing into a `ratatui::buffer::Cell` or raw terminal output.
+pub fn placeholder_cell_str(asset_id: u32, row: u32, col: u32) -> Option<String> {
+    let row_d = placeholder_diacritic(row)?;
+    let col_d = placeholder_diacritic(col)?;
+    let mut s = String::with_capacity(12);
+    s.push(PLACEHOLDER);
+    s.push(row_d);
+    s.push(col_d);
+    let msb = asset_id >> 24;
+    if msb > 0 {
+        s.push(placeholder_diacritic(msb)?);
+    }
+    Some(s)
+}
+
+/// 3D raycast pick event emitted by the terminal (`ESC _ T3e=pick,... ESC \`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickEvent {
+    pub asset_id: u32,
+    pub placement_id: u32,
+    pub button: u8,
+    pub node_index: usize,
+    pub node_name: Option<String>,
+    pub world_pos: [f32; 3],
+    pub world_normal: [f32; 3],
+}
+
+/// Camera change event emitted by the terminal (`ESC _ T3e=cam,... ESC \`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CamEvent {
+    pub asset_id: u32,
+    pub placement_id: u32,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub distance: f32,
+    pub target: [f32; 3],
+    pub fov_deg: f32,
+}
+
+/// Structured event received from the terminal on stdin (`ESC _ T3e=... ESC \`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum T3Event {
+    Pick(PickEvent),
+    Cam(CamEvent),
+}
+
+/// Encodes a `T3` pick event (`e=pick`) to write back to the application PTY.
+pub fn encode_pick_event(event: &PickEvent) -> Vec<u8> {
+    let node_b64 = event.node_name.as_deref().map(|n| BASE64.encode(n.as_bytes())).unwrap_or_default();
+    format!(
+        "\x1b_T3e=pick,i={},p={},btn={},idx={},node={},pos={:.4}:{:.4}:{:.4},n={:.4}:{:.4}:{:.4}\x1b\\",
+        event.asset_id,
+        event.placement_id,
+        event.button,
+        event.node_index,
+        node_b64,
+        event.world_pos[0],
+        event.world_pos[1],
+        event.world_pos[2],
+        event.world_normal[0],
+        event.world_normal[1],
+        event.world_normal[2],
+    )
+    .into_bytes()
+}
+
+/// Encodes a `T3` camera event (`e=cam`) to write back to the application PTY.
+pub fn encode_cam_event(asset_id: u32, placement_id: u32, cam: &OrbitCamera) -> Vec<u8> {
+    format!(
+        "\x1b_T3e=cam,i={asset_id},p={placement_id},cam={:.3}:{:.3}:{:.4}:{:.4}:{:.4}:{:.4}:{:.2}\x1b\\",
+        cam.yaw.to_degrees(),
+        cam.pitch.to_degrees(),
+        cam.distance,
+        cam.target[0],
+        cam.target[1],
+        cam.target[2],
+        cam.fov_y.to_degrees(),
+    )
+    .into_bytes()
+}
+
+/// Parses a `T3` event APC body (everything after `ESC _ T3` and before `ESC \`).
+pub fn parse_t3_event(payload: &[u8]) -> Option<T3Event> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let header = text.split(';').next()?;
+    let mut kind: Option<&str> = None;
+    let mut asset_id: u32 = 0;
+    let mut placement_id: u32 = 0;
+    let mut button: u8 = 0;
+    let mut node_index: usize = 0;
+    let mut node_name: Option<String> = None;
+    let mut world_pos = [0.0f32; 3];
+    let mut world_normal = [0.0f32, 1.0, 0.0];
+    let mut cam_spec: Option<[f32; 7]> = None;
+
+    for pair in header.split(',') {
+        let (k, v) = pair.split_once('=')?;
+        match k {
+            "e" => kind = Some(v),
+            "i" => asset_id = v.parse().ok()?,
+            "p" => placement_id = v.parse().ok()?,
+            "btn" => button = v.parse().ok()?,
+            "idx" => node_index = v.parse().ok()?,
+            "node" if !v.is_empty() => {
+                let bytes = BASE64.decode(v).ok()?;
+                node_name = String::from_utf8(bytes).ok();
+            }
+            "pos" => {
+                let mut it = v.split(':').filter_map(|s| s.parse::<f32>().ok());
+                world_pos = [it.next()?, it.next()?, it.next()?];
+            }
+            "n" => {
+                let mut it = v.split(':').filter_map(|s| s.parse::<f32>().ok());
+                world_normal = [it.next()?, it.next()?, it.next()?];
+            }
+            "cam" => {
+                let mut it = v.split(':').filter_map(|s| s.parse::<f32>().ok());
+                cam_spec = Some([it.next()?, it.next()?, it.next()?, it.next()?, it.next()?, it.next()?, it.next()?]);
+            }
+            _ => {}
+        }
+    }
+
+    match kind? {
+        "pick" => Some(T3Event::Pick(PickEvent {
+            asset_id,
+            placement_id,
+            button,
+            node_index,
+            node_name,
+            world_pos,
+            world_normal,
+        })),
+        "cam" => {
+            let c = cam_spec?;
+            Some(T3Event::Cam(CamEvent {
+                asset_id,
+                placement_id,
+                yaw_deg: c[0],
+                pitch_deg: c[1],
+                distance: c[2],
+                target: [c[3], c[4], c[5]],
+                fov_deg: c[6],
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_and_cam_events_roundtrip() {
+        let pick = PickEvent {
+            asset_id: 2,
+            placement_id: 1,
+            button: 0,
+            node_index: 3,
+            node_name: Some("Beacon_A".into()),
+            world_pos: [1.25, -0.5, 0.75],
+            world_normal: [0.0, 1.0, 0.0],
+        };
+        let encoded = encode_pick_event(&pick);
+        let inner = encoded.strip_prefix(b"\x1b_T3").and_then(|s| s.strip_suffix(b"\x1b\\")).unwrap_or(&[]);
+        assert_eq!(parse_t3_event(inner), Some(T3Event::Pick(pick)));
+
+        let cam = OrbitCamera::fit_sphere([0.0, 0.5, 0.0], 1.5);
+        let encoded_cam = encode_cam_event(4, 2, &cam);
+        let inner_cam = encoded_cam.strip_prefix(b"\x1b_T3").and_then(|s| s.strip_suffix(b"\x1b\\")).unwrap_or(&[]);
+        let parsed = parse_t3_event(inner_cam);
+        assert!(matches!(parsed, Some(T3Event::Cam(c)) if c.asset_id == 4 && c.placement_id == 2));
+    }
+
+    #[test]
+    fn placeholder_cell_encodes_row_col_and_msb() {
+        let cell = placeholder_cell_str(1, 0, 1);
+        assert!(cell.is_some_and(|s| s.starts_with(PLACEHOLDER) && s.chars().count() == 3));
+        let high_id = placeholder_cell_str((2u32 << 24) | 7, 3, 4);
+        assert!(high_id.is_some_and(|s| s.chars().count() == 4));
     }
 }

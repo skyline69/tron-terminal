@@ -861,6 +861,251 @@ fn pack_single_mesh_glb(
     glb
 }
 
+/// Generates a multi-node 3D scene (`TorusKnot`, `OrbitRing`, `Beacon_A`, `Beacon_B`)
+/// for testing 3D raycast picking and the `ratatui` hybrid 3D inspector.
+pub fn build_inspector_demo_glb() -> Vec<u8> {
+    let knot = build_torus_knot_mesh();
+    let ring = build_ring_mesh(1.95, 0.06, 72, 12, [0.25, 0.92, 1.0, 1.0]);
+    let beacon_a = build_octahedron_mesh(0.26, [1.0, 0.35, 0.78, 1.0]);
+    let beacon_b = build_octahedron_mesh(0.26, [1.0, 0.82, 0.25, 1.0]);
+
+    let meshes = [
+        ("TorusKnot", knot, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], 0.35, 0.26),
+        ("OrbitRing", ring, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], 0.65, 0.22),
+        ("Beacon_A", beacon_a, [1.95, 0.22, 0.0], [1.0, 1.0, 1.0, 1.0], 0.45, 0.20),
+        ("Beacon_B", beacon_b, [-1.95, -0.22, 0.0], [1.0, 1.0, 1.0, 1.0], 0.45, 0.20),
+    ];
+
+    let mut bin = Vec::new();
+    let mut buffer_views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut gltf_meshes = Vec::new();
+    let mut gltf_materials = Vec::new();
+    let mut gltf_nodes = Vec::new();
+
+    for (idx, (name, (positions, normals, colors, indices), translation, base_color, metallic, roughness)) in
+        meshes.into_iter().enumerate()
+    {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &positions {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        let pos_off = bin.len();
+        for p in &positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_off;
+
+        let norm_off = bin.len();
+        for n in &normals {
+            for c in n {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let norm_len = bin.len() - norm_off;
+
+        let col_off = bin.len();
+        for c in &colors {
+            for ch in c {
+                bin.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+        let col_len = bin.len() - col_off;
+
+        let idx_off = bin.len();
+        for &i in &indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_off;
+
+        let bv_base = buffer_views.len();
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "target": 34962 }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len, "target": 34962 }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": col_off, "byteLength": col_len, "target": 34962 }));
+        buffer_views
+            .push(serde_json::json!({ "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": 34963 }));
+
+        let acc_base = accessors.len();
+        accessors.push(serde_json::json!({ "bufferView": bv_base, "componentType": 5126, "count": positions.len(), "type": "VEC3", "min": min, "max": max }));
+        accessors.push(serde_json::json!({ "bufferView": bv_base + 1, "componentType": 5126, "count": normals.len(), "type": "VEC3" }));
+        accessors.push(serde_json::json!({ "bufferView": bv_base + 2, "componentType": 5126, "count": colors.len(), "type": "VEC4" }));
+        accessors.push(serde_json::json!({ "bufferView": bv_base + 3, "componentType": 5125, "count": indices.len(), "type": "SCALAR" }));
+
+        gltf_materials.push(serde_json::json!({
+            "name": name,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": base_color,
+                "metallicFactor": metallic,
+                "roughnessFactor": roughness
+            }
+        }));
+        gltf_meshes.push(serde_json::json!({
+            "name": name,
+            "primitives": [{
+                "attributes": { "POSITION": acc_base, "NORMAL": acc_base + 1, "COLOR_0": acc_base + 2 },
+                "indices": acc_base + 3,
+                "material": idx
+            }]
+        }));
+        gltf_nodes.push(serde_json::json!({
+            "name": name,
+            "mesh": idx,
+            "translation": translation
+        }));
+    }
+
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let root_indices: Vec<usize> = (0..gltf_nodes.len()).collect();
+    let json = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "tron-3d" },
+        "scene": 0,
+        "scenes": [{ "nodes": root_indices }],
+        "nodes": gltf_nodes,
+        "materials": gltf_materials,
+        "meshes": gltf_meshes,
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": buffer_views,
+        "accessors": accessors
+    });
+
+    let mut json_bytes = serde_json::to_vec(&json).unwrap_or_default();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = (12 + 8 + json_bytes.len() + 8 + bin.len()) as u32;
+    let mut glb = Vec::with_capacity(total_len as usize);
+    glb.extend_from_slice(GLB_MAGIC);
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&total_len.to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+type RawMesh = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 4]>, Vec<u32>);
+
+fn build_torus_knot_mesh() -> RawMesh {
+    const SEGMENTS: usize = 96;
+    const SIDES: usize = 20;
+    const TUBE_RADIUS: f32 = 0.26;
+    let knot_pos = |t: f32| -> Vec3 {
+        let p = 2.0 * t;
+        let q = 3.0 * t;
+        let r = 0.95 + 0.34 * q.cos();
+        [r * p.cos(), r * p.sin(), 0.38 * q.sin()]
+    };
+    let mut positions = Vec::with_capacity(SEGMENTS * SIDES);
+    let mut normals = Vec::with_capacity(SEGMENTS * SIDES);
+    let mut colors = Vec::with_capacity(SEGMENTS * SIDES);
+    for i in 0..SEGMENTS {
+        let t = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let center = knot_pos(t);
+        let tangent = vec3_normalize(vec3_sub(knot_pos(t + 0.002), knot_pos(t - 0.002)));
+        let binormal = vec3_normalize(vec3_cross(tangent, vec3_normalize(center)));
+        let frame_n = vec3_cross(binormal, tangent);
+        let wave = (t * 2.0).sin() * 0.5 + 0.5;
+        let color = [0.18 + 0.78 * wave, 0.85 - 0.52 * wave, 1.0 - 0.12 * wave, 1.0];
+        for j in 0..SIDES {
+            let v = (j as f32 / SIDES as f32) * std::f32::consts::TAU;
+            let n = vec3_normalize([
+                frame_n[0] * v.cos() + binormal[0] * v.sin(),
+                frame_n[1] * v.cos() + binormal[1] * v.sin(),
+                frame_n[2] * v.cos() + binormal[2] * v.sin(),
+            ]);
+            positions.push([
+                center[0] + n[0] * TUBE_RADIUS,
+                center[1] + n[1] * TUBE_RADIUS,
+                center[2] + n[2] * TUBE_RADIUS,
+            ]);
+            normals.push(n);
+            colors.push(color);
+        }
+    }
+    let mut indices = Vec::with_capacity(SEGMENTS * SIDES * 6);
+    for i in 0..SEGMENTS {
+        let ni = (i + 1) % SEGMENTS;
+        for j in 0..SIDES {
+            let nj = (j + 1) % SIDES;
+            let (a, b, c, d) =
+                ((i * SIDES + j) as u32, (ni * SIDES + j) as u32, (ni * SIDES + nj) as u32, (i * SIDES + nj) as u32);
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    (positions, normals, colors, indices)
+}
+
+fn build_ring_mesh(major: f32, minor: f32, segs: usize, sides: usize, color: [f32; 4]) -> RawMesh {
+    let mut positions = Vec::with_capacity(segs * sides);
+    let mut normals = Vec::with_capacity(segs * sides);
+    let mut colors = Vec::with_capacity(segs * sides);
+    for i in 0..segs {
+        let u = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let (cu, su) = (u.cos(), u.sin());
+        for j in 0..sides {
+            let v = (j as f32 / sides as f32) * std::f32::consts::TAU;
+            let (cv, sv) = (v.cos(), v.sin());
+            let r = major + minor * cv;
+            positions.push([r * cu, minor * sv, r * su]);
+            normals.push(vec3_normalize([cv * cu, sv, cv * su]));
+            colors.push(color);
+        }
+    }
+    let mut indices = Vec::with_capacity(segs * sides * 6);
+    for i in 0..segs {
+        let ni = (i + 1) % segs;
+        for j in 0..sides {
+            let nj = (j + 1) % sides;
+            let (a, b, c, d) =
+                ((i * sides + j) as u32, (ni * sides + j) as u32, (ni * sides + nj) as u32, (i * sides + nj) as u32);
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    (positions, normals, colors, indices)
+}
+
+fn build_octahedron_mesh(radius: f32, color: [f32; 4]) -> RawMesh {
+    let pts = [
+        [0.0, radius, 0.0],
+        [radius, 0.0, 0.0],
+        [0.0, 0.0, radius],
+        [-radius, 0.0, 0.0],
+        [0.0, 0.0, -radius],
+        [0.0, -radius, 0.0],
+    ];
+    const FACES: [[usize; 3]; 8] =
+        [[0, 2, 1], [0, 3, 2], [0, 4, 3], [0, 1, 4], [5, 1, 2], [5, 2, 3], [5, 3, 4], [5, 4, 1]];
+    let mut positions = Vec::with_capacity(24);
+    let mut normals = Vec::with_capacity(24);
+    let mut colors = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(24);
+    for [a, b, c] in FACES {
+        let base = positions.len() as u32;
+        let (va, vb, vc) = (pts[a], pts[b], pts[c]);
+        let n = vec3_normalize(vec3_cross(vec3_sub(vb, va), vec3_sub(vc, va)));
+        positions.extend_from_slice(&[va, vb, vc]);
+        normals.extend_from_slice(&[n, n, n]);
+        colors.extend_from_slice(&[color, color, color]);
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    (positions, normals, colors, indices)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
