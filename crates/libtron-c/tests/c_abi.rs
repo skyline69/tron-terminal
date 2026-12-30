@@ -27,7 +27,7 @@ fn bytes_to_vec(bytes: TronBytes) -> Vec<u8> {
 }
 
 #[test]
-fn c_abi_full_lifecycle_cells_t3_and_encoders() {
+fn c_abi_full_lifecycle_cells_g3_and_encoders() {
     assert_eq!(tron_abi_version(), TRON_ABI_VERSION);
 
     // Null-safety checks across APIs.
@@ -56,7 +56,7 @@ fn c_abi_full_lifecycle_cells_t3_and_encoders() {
         assert_eq!(tron_terminal_set_cell_pixels(term, 8, 16), TronStatus::Ok);
         assert_eq!(tron_terminal_set_scene3d_limits(term, 32 * 1024 * 1024, false, true), TronStatus::Ok);
 
-        let stream = b"\x1b]2;C-ABI Title\x07\x1b[1;38;2;12;200;250mTron\x1b[0m\x1b_T3a=q,i=5\x1b\\";
+        let stream = b"\x1b]2;C-ABI Title\x07\x1b[1;38;2;12;200;250mTron\x1b[0m\x1b_G3a=q,i=5\x1b\\";
         assert_eq!(tron_terminal_advance(term, stream.as_ptr(), stream.len()), TronStatus::Ok);
 
         let mut title_raw = TronBytes { ptr: ptr::null_mut(), len: 0, cap: 0 };
@@ -66,13 +66,13 @@ fn c_abi_full_lifecycle_cells_t3_and_encoders() {
         let mut resp_raw = TronBytes { ptr: ptr::null_mut(), len: 0, cap: 0 };
         assert_eq!(tron_terminal_take_responses(term, &mut resp_raw), TronStatus::Ok);
         let resp = String::from_utf8_lossy(&bytes_to_vec(resp_raw)).into_owned();
-        assert!(resp.contains("ext=1"), "expected ext=1 in T3 query reply, got {resp:?}");
+        assert!(resp.contains("ext=1"), "expected ext=1 in G3 query reply, got {resp:?}");
 
-        // Place a real `.glb` 3D scene via T3 protocol and verify C-ABI placement inspection.
+        // Place a real `.glb` 3D scene via G3 protocol and verify C-ABI placement inspection.
         let glb = build_demo_glb();
         let opts = PlaceOptions { cols: 24, rows: 10, pick: true, ..PlaceOptions::default() };
-        let t3_seq = encode_transmit_and_place_inline(7, 2, &glb, true, &opts);
-        assert_eq!(tron_terminal_advance(term, t3_seq.as_ptr(), t3_seq.len()), TronStatus::Ok);
+        let g3_seq = encode_transmit_and_place_inline(7, 2, &glb, true, &opts);
+        assert_eq!(tron_terminal_advance(term, g3_seq.as_ptr(), g3_seq.len()), TronStatus::Ok);
 
         assert_eq!(tron_terminal_snapshot(term, snap), TronStatus::Ok);
         assert_eq!(tron_snapshot_cols(snap), 60);

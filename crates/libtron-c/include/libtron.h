@@ -123,7 +123,7 @@ typedef struct TronCursor {
     bool blinking;
 } TronCursor;
 
-/* Snapshot view of an active Tron 3D (`T3`) viewport placement. */
+/* Snapshot view of an active Graphics 3D (`G3`) viewport placement. */
 typedef struct TronScene3dPlacement {
     uint32_t asset_id;
     uint32_t placement_id;
@@ -151,16 +151,16 @@ TronTerminal *tron_terminal_new(size_t cols, size_t rows, size_t scrollback);
 /* Destroys a terminal handle created by `tron_terminal_new`. */
 void tron_terminal_free(TronTerminal *term);
 
-/* Feeds raw VT / UTF-8 / Kitty / T3 bytes into the terminal parser. */
+/* Feeds raw VT / UTF-8 / Kitty / G3 bytes into the terminal parser. */
 TronStatus tron_terminal_advance(TronTerminal *term, const uint8_t *bytes, size_t len);
 
 /* Resizes the terminal grid (reflowing scrollback automatically). */
 TronStatus tron_terminal_resize(TronTerminal *term, size_t cols, size_t rows);
 
-/* Sets physical cell pixel dimensions used for Kitty graphics & T3 viewports. */
+/* Sets physical cell pixel dimensions used for Kitty graphics & G3 viewports. */
 TronStatus tron_terminal_set_cell_pixels(TronTerminal *term, uint32_t width, uint32_t height);
 
-/* Configures Tron 3D (`T3`) memory quota and local transfer permissions. */
+/* Configures Graphics 3D (`G3`) memory quota and local transfer permissions. */
 TronStatus tron_terminal_set_scene3d_limits(
     TronTerminal *term,
     size_t quota_bytes,
@@ -168,7 +168,7 @@ TronStatus tron_terminal_set_scene3d_limits(
     bool allow_external
 );
 
-/* Drains queued terminal response bytes (e.g. DA1, T3 `a=q`) into `*out`. */
+/* Drains queued terminal response bytes (e.g. DA1, G3 `a=q`) into `*out`. */
 TronStatus tron_terminal_take_responses(TronTerminal *term, TronBytes *out);
 
 /* Copies the current window title (UTF-8, not NUL-terminated) into `*out`. */
@@ -204,10 +204,10 @@ TronStatus tron_snapshot_cell(const TronSnapshot *snap, size_t row, size_t col, 
 /* Extracts trimmed UTF-8 text of viewport `row` into `*out`. */
 TronStatus tron_snapshot_row_text(const TronSnapshot *snap, size_t row, TronBytes *out);
 
-/* Returns the number of active Tron 3D (`T3`) viewport placements in `snap`. */
+/* Returns the number of active Graphics 3D (`G3`) viewport placements in `snap`. */
 size_t tron_snapshot_scene3d_count(const TronSnapshot *snap);
 
-/* Reads `T3` placement `index` from `snap` into `*out`. */
+/* Reads `G3` placement `index` from `snap` into `*out`. */
 TronStatus tron_snapshot_scene3d_placement(
     const TronSnapshot *snap,
     size_t index,

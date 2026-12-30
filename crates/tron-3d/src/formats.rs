@@ -584,7 +584,7 @@ fn read_f32x3_le(b: &[u8]) -> [f32; 3] {
 }
 
 /// Generates a colorful 3D double-helix spiral galaxy point cloud in binary PLY format
-/// for `t3d demo --format ply` and GPU tests.
+/// for `g3d demo --format ply` and GPU tests.
 pub fn build_demo_ply_cloud() -> Vec<u8> {
     const COUNT: usize = 6000;
     let header = format!(
@@ -612,7 +612,7 @@ pub fn build_demo_ply_cloud() -> Vec<u8> {
     out
 }
 
-/// Generates a binary STL octahedron for `t3d demo --format stl` and tests.
+/// Generates a binary STL octahedron for `g3d demo --format stl` and tests.
 pub fn build_demo_stl() -> Vec<u8> {
     let pts: [Vec3; 6] =
         [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]];

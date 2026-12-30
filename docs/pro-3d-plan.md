@@ -1,7 +1,12 @@
 # Tron Professional 3D Platform Plan (v0.7+ Roadmap)
 
 > **Status:** Planning Specification (Post-v0.6 Baseline)
-> **Scope:** Turning Tron's v0.6 3D foundation (`tron-core`, `tron-3d`, `tron-render`, `libtron`, `libtron-c`, `libtron-wasm`, `$TRON_SURFACE_SOCK`) into a fast, reliable, full-featured professional 3D workstation platform inside the terminal.
+> **Scope:** Turning Tron's v0.6 Graphics 3D (`G3`) foundation (`tron-core`, `tron-3d`, `tron-render`, `libtron`, `libtron-c`, `libtron-wasm`, `$TRON_SURFACE_SOCK`) into a fast, reliable, full-featured professional 3D workstation platform inside the terminal, paired with `g3d` as a standalone CLI/TUI/ecosystem repository.
+
+### Repository Boundary (`tron-terminal` vs. `g3d`)
+
+- **`tron-terminal` (this repo):** Terminal emulator, embeddable `libtron` / `libtron-c` / `libtron-wasm` engine, `G3` protocol state machine (`tron-core`), and the `tron-3d` library (asset decoders, lazy `wgpu` PBR/point-cloud renderer, `$TRON_SURFACE_SOCK` zero-copy server/client). Owns **Phases 4, 5, 6, 7, 8.1, and 9**.
+- **`g3d` (separate standalone repo):** End-user `g3d` CLI (`show`, `demo`, `--watch`, `inspect`, `gallery`, `diff`, `update`, `clear`, `probe`), the full `ratatui` 3D inspector TUI, Blender live-viewport add-on, `g3d` / `tron3d` Python SDK (NumPy/PyTorch/Open3D/ROS2), and external engine demos. Depends on `tron-3d` with `default-features = false, features = ["decode", "external"]` (zero `wgpu` dependency). Owns **Phases 8.2, 8.3, and 8.4**.
 
 ---
 
@@ -38,7 +43,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 | **Picking & Manipulation** | Linear triangle raycast (`pick=1`) | BVH-accelerated mesh + point-cloud picking, node outline highlight, interactive 3D Translate/Rotate/Scale gizmos (`e=xform`) |
 | **Rendering Pipeline** | Separate 3D command submit, 4x MSAA, static frame cache | Shared `CommandEncoder` pass, frustum culling, uniform ring buffer, dynamic drag scaling, point-cloud octree LOD + 3D Gaussian Splatting |
 | **External GPU Surfaces** | `$TRON_SURFACE_SOCK` (`DMA-BUF`, `IOSurface`, `SHM`) | Explicit sync fences (`sync_file` / `MTLSharedEvent`), double-buffered tear-free swapchain, true zero-copy Blender viewport bridge |
-| **Ecosystem & Tooling** | `t3d` CLI, `ratatui` example, Blender `.glb` live script, C99 & WASM crates | `tron3d` Python SDK (PyTorch/NumPy/Open3D/ROS2), `t3d --watch`, `t3d gallery`, `t3d diff`, Bevy/wgpu adapters |
+| **Ecosystem & Tooling** | `ratatui` example, Blender `.glb` live script, C99 & WASM crates (`g3d` split into standalone repo) | Standalone `g3d` CLI (`--watch`, `inspect`, `gallery`, `diff`), Python SDK (PyTorch/NumPy/Open3D/ROS2), zero-copy Blender add-on, Bevy/wgpu adapters |
 | **Quality Assurance** | 4 GPU tests + 1 fuzz target | Automated Khronos `glTF-Sample-Assets` visual SSIM suite + full protocol & decoder fuzzing |
 
 ---
@@ -65,8 +70,8 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 #### 4.2 Image-Based Lighting (IBL) & Tone Mapping (`crates/tron-3d/src/scene3d.wgsl`, `crates/tron-3d/src/ibl.rs`)
 - Add a lazy `IblRig` initialized once on first PBR scene (zero startup cost):
   - Generate a compact 2D BRDF integration LUT (`128x128` `Rg16Float`) via compute shader on startup of the 3D subsystem.
-  - Ship 3 built-in procedural HDR studio environments (`studio`, `outdoor`, `neutral`, selectable via `env=` in `T3` protocol) prefiltered into a diffuse irradiance cubemap (`32x32x6`) and mip-chained specular prefiltered cubemap (`128x128x6`).
-  - Allow loading user `.hdr` (Radiance RGBE) environment maps via `a=l,f=hdr` or `t3d show --env studio.hdr`.
+  - Ship 3 built-in procedural HDR studio environments (`studio`, `outdoor`, `neutral`, selectable via `env=` in `G3` protocol) prefiltered into a diffuse irradiance cubemap (`32x32x6`) and mip-chained specular prefiltered cubemap (`128x128x6`).
+  - Allow loading user `.hdr` (Radiance RGBE) environment maps via `a=l,f=hdr` or `g3d show --env studio.hdr`.
 - Upgrade fragment shading in `scene3d.wgsl`:
   - Tangent-space normal mapping with handedness (`tangent.w`) and two-sided normal flip.
   - Split-sum GGX IBL specular + diffuse irradiance + AO + emissive.
@@ -110,7 +115,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 #### 5.3 Non-Blocking Async Decode & Upload (`crates/tron-3d/src/loader.rs`)
 - Move CPU parsing (`decode_asset`), tangent generation, BVH construction, and texture decoding off the UI thread onto a bounded worker pool (`1-2` background threads, spawned lazily on first asset).
 - While an asset is decoding:
-  - `Scene3dRenderer` displays a lightweight animated loading wireframe/spinner or keeps the previous generation visible during live reloads (zero flicker on `t3d --watch`).
+  - `Scene3dRenderer` displays a lightweight animated loading wireframe/spinner or keeps the previous generation visible during live reloads (zero flicker on `g3d --watch`).
   - Once ready, the worker invokes the host redraw wake callback (the same `WakeProxy` mechanism used by `$TRON_SURFACE_SOCK`), and the GPU thread uploads buffers cleanly across frames (chunking multi-megabyte uploads if needed to stay under 4 ms/frame).
 
 ---
@@ -143,7 +148,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
   - Optional point-to-point 3D ruler mode (`tool=measure`) displaying Euclidean distance + `dX/dY/dZ` in scene units.
 - **Interactive Transform Gizmos (`gizmo=translate|rotate|scale`):**
   - Rendered on top of the selected node's pivot (depth-cleared mini-pass) with ray-cylinder / ray-torus handle hit testing.
-  - Dragging a handle constrains movement to that axis/plane and streams live `ESC _ T3e=xform,i=...,node=...,t=...,r=...,s=... ESC \` events to the host TUI or Blender bridge.
+  - Dragging a handle constrains movement to that axis/plane and streams live `ESC _ G3e=xform,i=...,node=...,t=...,r=...,s=... ESC \` events to the host TUI or Blender bridge.
 
 ---
 
@@ -169,35 +174,36 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 
 ---
 
-### Phase 8: Production External GPU Bridges & Ecosystem SDKs
+### Phase 8: Production External GPU Bridges & Standalone `g3d` Ecosystem
 
-**Goal:** Make Tron the fastest, lowest-friction 3D terminal across Blender, Python ML/robotics, and native game engines.
+**Goal:** Harden Tron's zero-copy surface host (`tron-terminal`) and ship the standalone `g3d` CLI, Blender add-on, and Python SDK (`g3d` repo) for zero-friction workflows across Blender, ML/robotics, and native game engines.
 
-#### 8.1 Zero-Copy Surface Synchronization Hardening (`crates/tron-3d/src/external.rs`)
+#### 8.1 Zero-Copy Surface Synchronization Hardening (`tron-terminal`: `crates/tron-3d/src/external.rs`)
 - Add explicit producer/consumer sync support to `$TRON_SURFACE_SOCK`:
   - **Linux:** Accept an optional `DMA-BUF` implicit/explicit sync-file fd (`sync_fd` via `SCM_RIGHTS`) on `present`, wait or import as a Vulkan timeline/binary semaphore, and support double/triple-buffered handle swaps (`swapchain` op) so producers never overwrite a buffer mid-scanout.
   - **macOS:** Support double-buffered `IOSurfaceID` ring swaps + optional `MTLSharedEvent` signaling for tear-free 120 Hz Metal compositing.
 - Add `ext_caps` query over `$TRON_SURFACE_SOCK` so clients can ask Tron which Vulkan/Metal modifiers, pixel formats, and max dimensions the active GPU supports before allocating VRAM.
 
-#### 8.2 True Live Zero-Copy Blender Add-on (`examples/blender/tron_bridge/`)
-- Upgrade [examples/blender/tron_live_preview.py](file:///home/skyline/Programming/tron-terminal/examples/blender/tron_live_preview.py) into an installable Blender 4.x+ add-on supporting two modes:
-  1. **Native `T3` `.glb` Sync (local or SSH):** Debounced incremental scene/transform sync (`a=u` for transform-only edits at 60 Hz, `.glb` re-export only on topology/material edits).
-  2. **Zero-Copy Viewport Mode (local Linux/macOS):** Renders Blender's offscreen GPU viewport (`gpu.types.GPUOffScreen` / Eevee / Workbench) directly into a shared `DMA-BUF` / `IOSurface` / `SHM` buffer over `$TRON_SURFACE_SOCK`, forwarding Tron's `e=cam`, `e=pick`, and `e=xform` events straight back into Blender's active scene!
+#### 8.2 True Live Zero-Copy Blender Add-on (`g3d` repo: `blender/`)
+- Evolve [examples/blender/tron_live_preview.py](file:///home/skyline/Programming/tron-terminal/examples/blender/tron_live_preview.py) into an installable Blender 4.x+ add-on supporting two modes:
+  1. **Native `G3` `.glb` Sync (local or SSH):** Debounced incremental scene/transform sync (`a=u` for transform-only edits at 60 Hz, `.glb` re-export only on topology/material edits).
+  2. **Zero-Copy Viewport Mode (local Linux/macOS):** Renders Blender's offscreen GPU viewport (`gpu.types.GPUOffScreen` / Eevee / Workbench) directly into a shared `DMA-BUF` / `IOSurface` / `SHM` buffer over `$TRON_SURFACE_SOCK`, forwarding `G3` `e=cam`, `e=pick`, and `e=xform` events straight back into Blender's active scene!
 
-#### 8.3 `tron3d` Python SDK (`bindings/python/tron3d/`)
-- Publishable, zero-heavy-dependency Python package (`uv` / `pyproject.toml`) speaking `T3` + `$TRON_SURFACE_SOCK`:
-  - `tron3d.show(path, ...)` for `.glb`/`.stl`/`.ply`/`.obj`/`.pcd`
-  - `tron3d.show_mesh(vertices, faces, colors=None)` directly from NumPy / PyTorch / Trimesh
-  - `tron3d.show_points(xyz, rgb=None)` directly from NumPy / PyTorch / Open3D (encodes fast binary `.ply` in memory)
-  - `tron3d.Surface(width, height)` context manager streaming live frames from PyTorch/CUDA/OpenCV/Matplotlib via `$TRON_SURFACE_SOCK` with zero PTY traffic
+#### 8.3 Python SDK (`g3d` repo: `python/`)
+- Publishable, zero-heavy-dependency Python package (`uv` / `pyproject.toml`) speaking `G3` + `$TRON_SURFACE_SOCK`:
+  - `g3d.show(path, ...)` for `.glb`/`.stl`/`.ply`/`.obj`/`.pcd`
+  - `g3d.show_mesh(vertices, faces, colors=None)` directly from NumPy / PyTorch / Trimesh
+  - `g3d.show_points(xyz, rgb=None)` directly from NumPy / PyTorch / Open3D (encodes fast binary `.ply` in memory)
+  - `g3d.Surface(width, height)` context manager streaming live frames from PyTorch/CUDA/OpenCV/Matplotlib via `$TRON_SURFACE_SOCK` with zero PTY traffic
   - Async/sync event listener for `e=pick`, `e=cam`, and `e=xform`
 
-#### 8.4 `t3d` Pro CLI & Native Engine Adapters
-- Expand [crates/tron-3d/src/bin/t3d.rs](file:///home/skyline/Programming/tron-terminal/crates/tron-3d/src/bin/t3d.rs):
-  - `t3d show --watch <file>`: watches file + sibling `.mtl`/`.bin`/textures and hot-reloads in place while preserving the user's current camera angle!
-  - `t3d inspect <file>`: full interactive TUI (`U=1` viewport + hierarchy + material/texture inspector + animation timeline scrubber + bounds/triangle/memory stats + grid/ortho/shadow toggles).
-  - `t3d gallery <dir>`: browsable TUI grid/list of 3D assets in a directory with instant live preview.
-  - `t3d diff <a.glb> <b.glb>`: synchronized dual-viewport (or overlay wireframe) geometry comparison with locked cameras.
+#### 8.4 Standalone `g3d` CLI & Native Engine Adapters (`g3d` repo)
+- Build the dedicated `g3d` CLI binary depending on `tron-3d` (`default-features = false, features = ["decode", "external"]`):
+  - `g3d demo [--format glb|stl|ply] [--anim]`: instant procedural 3D test models.
+  - `g3d show --watch <file>`: watches file + sibling `.mtl`/`.bin`/textures and hot-reloads in place while preserving the user's current camera angle!
+  - `g3d inspect <file>`: full interactive `ratatui` TUI (`U=1` viewport + hierarchy + material/texture inspector + animation timeline scrubber + bounds/triangle/memory stats + grid/ortho/shadow toggles).
+  - `g3d gallery <dir>`: browsable TUI grid/list of 3D assets in a directory with instant live preview.
+  - `g3d diff <a.glb> <b.glb>`: synchronized dual-viewport (or overlay wireframe) geometry comparison with locked cameras.
 - Add small example adapters for **Bevy** (headless render target -> `$TRON_SURFACE_SOCK`) and **C/C++** (`libtron-c` + `$TRON_SURFACE_SOCK` C header helper).
 
 ---
@@ -219,7 +225,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 - Extend `fuzz/fuzz_targets/scene3d.rs` and add dedicated fuzz targets for:
   - `.obj` / `.mtl` / `.pcd` / `EXT_meshopt_compression` decoders
   - `$TRON_SURFACE_SOCK` binary framing + JSON request parser + malformed fd handling
-  - `T3` `a=u` JSON mutation payloads (deeply nested JSON, NaN/Inf floats, invalid node refs)
+  - `G3` `a=u` JSON mutation payloads (deeply nested JSON, NaN/Inf floats, invalid node refs)
 - Enforce strict memory and resource caps across every new format (max joints, max morph targets, max textures, max decompressed meshopt bytes, max shadow/IBL VRAM).
 
 #### 9.3 Automated Performance Gates (`xtask`)
@@ -229,8 +235,8 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
   - `bench 3d-decode`: `.glb` / `.stl` / `.ply` / `.obj` throughput
 - Run `cargo xtask bench startup` and `cargo xtask bench headless` on every release PR to prove 3D additions keep cold startup and text rendering completely untouched.
 
-#### 9.4 `T3` Protocol v1.0 Freeze
-- Finalize `T3` v1 specification (`v=1` in `a=q` capability reply with explicit feature tokens: `pbr=2`, `skin=1`, `morph=1`, `ortho=1`, `gizmo=1`, `clip=1`, `ext=1`, `pick=1`).
+#### 9.4 `G3` Protocol v1.0 Freeze
+- Finalize `G3` v1 specification (`v=1` in `a=q` capability reply with explicit feature tokens: `pbr=2`, `skin=1`, `morph=1`, `ortho=1`, `gizmo=1`, `clip=1`, `ext=1`, `pick=1`).
 - Maintain strict backwards compatibility with `v=0` clients and unknown-key ignoring for forward compatibility.
 
 ---
@@ -246,9 +252,9 @@ Phase 4 (Full PBR + IBL + Shadows + Alpha)
    │               │
    │               └──► Phase 7 (Single-Submit Frame Graph + LOD + 3DGS)
    │
-   └──► Phase 8 (Hardened Zero-Copy Sync + Blender Bridge + Python SDK + t3d Pro)
+   └──► Phase 8 (Hardened Zero-Copy Sync + Standalone `g3d` CLI / Blender Bridge / Python SDK)
            │
-           └──► Phase 9 (Khronos Visual Suite + Fuzzing + T3 v1.0 Freeze)
+           └──► Phase 9 (Khronos Visual Suite + Fuzzing + G3 v1.0 Freeze)
 ```
 
 ### Pick-Your-Track Priority Guide
@@ -259,5 +265,5 @@ If you want maximum real-world impact fastest for a specific audience, prioritiz
 |---|---|
 | **Gamedev / Blender Look-Dev** | Phase 4 (PBR/IBL/Shadows/Alpha) -> Phase 5.1 (Skinning/Morphs) -> Phase 8.2 (Live Zero-Copy Blender Bridge) -> Phase 9.1 (Khronos Suite) |
 | **CAD / Mechanical / 3D Printing** | Phase 6.1-6.2 (Ortho, Numpad Views, Grid, Clip Planes, Measurements) -> Phase 5.2 (`.obj` + Async Loader) -> Phase 6.3 (BVH Pick + Outlines) |
-| **ML / Robotics / LiDAR / 3DGS** | Phase 8.3 (`tron3d` Python SDK) -> Phase 5.2-5.3 (`.pcd` + Async Loader) -> Phase 7.3 (Point-Cloud LOD + 3D Gaussian Splatting) |
-| **Custom TUI / IDE / Platform** | Phase 6.3 (Interactive 3D Gizmos + `e=xform`) -> Phase 7.1-7.2 (Single-Submit + Resize Bucketing) -> Phase 8.4 (`t3d inspect/watch/gallery`) |
+| **ML / Robotics / LiDAR / 3DGS** | Phase 8.3 (`g3d` Python SDK) -> Phase 5.2-5.3 (`.pcd` + Async Loader) -> Phase 7.3 (Point-Cloud LOD + 3D Gaussian Splatting) |
+| **Custom TUI / IDE / Platform** | Phase 6.3 (Interactive 3D Gizmos + `e=xform`) -> Phase 7.1-7.2 (Single-Submit + Resize Bucketing) -> Phase 8.4 (`g3d inspect/watch/gallery`) |

@@ -1,4 +1,4 @@
-//! End-to-end GPU test for the Tron 3D (`T3`) pipeline:
+//! End-to-end GPU test for the Graphics 3D (`G3`) pipeline:
 //! `tron_3d::encode_transmit_and_place_inline(build_demo_glb())`
 //! -> `tron_core::Parser` / `Terminal`
 //! -> `Snapshot`
@@ -63,7 +63,7 @@ fn render_readback(
 }
 
 #[test]
-fn t3_glb_renders_into_terminal_viewport_and_orbits_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+fn g3_glb_renders_into_terminal_viewport_and_orbits_cleanly() -> Result<(), Box<dyn std::error::Error>> {
     let Ok(mut fonts) = FontSystem::new("monospace", 12.0, 1.0) else {
         eprintln!("skipped: no monospace font");
         return Ok(());
@@ -82,7 +82,7 @@ fn t3_glb_renders_into_terminal_viewport_and_orbits_cleanly() -> Result<(), Box<
     term.set_cell_pixels(metrics.width, metrics.height);
     let mut parser = Parser::new();
 
-    // Hide cursor and place the procedural torus knot `.glb` inline via T3 protocol.
+    // Hide cursor and place the procedural torus knot `.glb` inline via G3 protocol.
     parser.advance(&mut term, b"\x1b[?25l");
     let glb = build_demo_glb();
     let opts = PlaceOptions {
@@ -319,7 +319,7 @@ fn stl_mesh_ply_point_cloud_animation_msaa_and_inertia_render_cleanly() -> Resul
     let mut scene3d = Scene3dRenderer::new(gpu.clone());
     assert!(scene3d.msaa_sample_count().is_none(), "3D pipelines must stay lazy until first scene");
 
-    // 1. Render a binary `.stl` mesh through T3.
+    // 1. Render a binary `.stl` mesh through G3.
     let mut term = Terminal::new(cols, rows, 100);
     term.set_cell_pixels(metrics.width, metrics.height);
     let mut parser = Parser::new();
@@ -336,7 +336,7 @@ fn stl_mesh_ply_point_cloud_animation_msaa_and_inertia_render_cleanly() -> Resul
     let stl_frame = render_readback(&gpu, &mut renderer, width, height)?;
     assert!(count_lit(&stl_frame, snap.palette.background) > 300, "expected lit STL pixels");
 
-    // 2. Render a `.ply` point cloud through T3 (instanced circular point splats).
+    // 2. Render a `.ply` point cloud through G3 (instanced circular point splats).
     parser.advance(&mut term, b"\x1b[2J\x1b[H");
     let ply = build_demo_ply_cloud();
     let seq = encode_transmit_and_place_inline_format(11, 0, AssetFormat::Ply, &ply, true, &opts);

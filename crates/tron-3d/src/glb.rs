@@ -926,7 +926,7 @@ struct GltfBufferView {
 }
 
 /// Generates a smooth-shaded, neon-gradient parametric (2, 3) torus knot `.glb`
-/// for instant testing (`t3d demo`) and GPU integration tests.
+/// for instant testing (`g3d demo`) and GPU integration tests.
 pub fn build_demo_glb() -> Vec<u8> {
     const SEGMENTS: usize = 128;
     const SIDES: usize = 24;

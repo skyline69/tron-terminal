@@ -1,13 +1,13 @@
-//! `tron-3d`: Tron 3D (`T3`) wire-protocol encoder, binary glTF 2.0 / STL / PLY
+//! `tron-3d`: Graphics 3D (`G3`) wire-protocol encoder, binary glTF 2.0 / STL / PLY
 //! decoders, orbit camera math, and lazy `wgpu` 3D viewport renderer.
 //!
 //! Feature flags:
 //! - Default (`decode`, `render`): full decoder + GPU viewport renderer.
 //! - `default-features = false`: zero-GPU wire protocol encoder + camera math
-//!   for CLIs and TUIs (`ratatui`, scripts).
+//!   for CLIs and TUIs (`g3d`, `ratatui`, scripts).
 //! - `decode`: binary glTF 2.0 (`.glb`), `.stl`, and `.ply` parsers + procedural demos.
-//! - `render`: lazy `wgpu` 3D viewport renderer (`Scene3dRenderer`).
-//! - `cli`: builds the `t3d` command-line tool.
+//! - `external`: local zero-copy GPU surface IPC client (`$TRON_SURFACE_SOCK`).
+//! - `render`: lazy `wgpu` 3D viewport renderer (`Scene3dRenderer`) and surface server.
 
 pub mod math;
 pub mod protocol;
@@ -26,11 +26,11 @@ pub mod render;
 
 pub use math::OrbitCamera;
 pub use protocol::{
-    CamEvent, DeleteSelector, PickEvent, PlaceOptions, T3Event, UpdateOptions, encode_cam_event, encode_delete,
+    CamEvent, DeleteSelector, G3Event, PickEvent, PlaceOptions, UpdateOptions, encode_cam_event, encode_delete,
     encode_load_external, encode_load_file, encode_load_inline, encode_load_inline_format, encode_pick_event,
     encode_place, encode_query, encode_transmit_and_place_external, encode_transmit_and_place_file,
     encode_transmit_and_place_inline, encode_transmit_and_place_inline_format, encode_update, format_from_path,
-    parse_t3_event, placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
+    parse_g3_event, placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
 };
 
 #[cfg(all(unix, feature = "external"))]

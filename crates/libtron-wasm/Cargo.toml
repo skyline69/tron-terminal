@@ -1,6 +1,6 @@
 [package]
 name = "libtron-wasm"
-description = "WebAssembly & WebGPU-ready bindings for libtron and Tron 3D (T3)"
+description = "WebAssembly & WebGPU-ready bindings for libtron and Graphics 3D (G3)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -35,7 +35,7 @@ pub enum Layer {
 /// Namespace distinguishing different producers of [`ViewportTexture`] slots.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ViewportNamespace {
-    /// Rendered by `tron-3d` (`T3` protocol).
+    /// Rendered by `tron-3d` (`G3` protocol).
     Scene3d,
     /// Imported external zero-copy GPU surface (`DMA-BUF` / `IOSurface`).
     External,

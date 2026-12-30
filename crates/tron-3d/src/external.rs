@@ -3,7 +3,7 @@
 //! Enables local native processes (Blender Cycles/Eevee bridges, Bevy, Godot,
 //! CUDA/PyTorch visualizers) to share GPU textures directly with Tron over a
 //! private Unix domain socket (`0o600`), then position/layer/clip them in-band
-//! via `ESC _ T3a=T,i=<id>,f=ext,t=e;<b64-handle> ESC \`.
+//! via `ESC _ G3a=T,i=<id>,f=ext,t=e;<b64-handle> ESC \`.
 //!
 //! Supported backing transports:
 //! - **Linux `DMA-BUF`**: zero-copy GPU memory fd over `SCM_RIGHTS`, imported via
@@ -148,7 +148,7 @@ impl SurfaceClient {
         Ok(Self { stream, token: token.into() })
     }
 
-    /// Registers a Linux `DMA-BUF` file descriptor and returns its opaque handle for `T3` `f=ext,t=e`.
+    /// Registers a Linux `DMA-BUF` file descriptor and returns its opaque handle for `G3` `f=ext,t=e`.
     #[allow(clippy::too_many_arguments)]
     pub fn register_dmabuf(
         &mut self,
@@ -176,7 +176,7 @@ impl SurfaceClient {
         resp.handle.ok_or_else(|| ExternalSurfaceError::Protocol("missing handle in response".into()))
     }
 
-    /// Registers a macOS `IOSurfaceID` and returns its opaque handle for `T3` `f=ext,t=e`.
+    /// Registers a macOS `IOSurfaceID` and returns its opaque handle for `G3` `f=ext,t=e`.
     pub fn register_iosurface(
         &mut self,
         iosurface_id: u32,

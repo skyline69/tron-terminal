@@ -1,4 +1,4 @@
-# Tron 3D (`T3`) Protocol — v0 Specification
+# Graphics 3D (`G3`) Protocol - v0 Specification
 
 > **Status:** Phase 0 Draft (`v=0` experimental)
 > **Scope:** An in-band terminal protocol for GPU-native 3D scenes and interactive viewports, designed to sit beside Kitty Graphics (`ESC _ G`) in `tron-core` and render lazily via `tron-3d` + `tron-render`.
@@ -7,10 +7,10 @@
 
 ## 1. Design Principles
 
-1. **Kitty-idiomatic ergonomics:** Uses APC framing (`ESC _ T3 ... ESC \`), comma-separated `key=value` controls, base64 payloads, chunked transfers (`m=1`), quiet flags (`q=`), and Kitty-compatible `z`-index & Unicode placeholder clipping.
+1. **Kitty-idiomatic ergonomics:** Uses APC framing (`ESC _ G3 ... ESC \`), comma-separated `key=value` controls, base64 payloads, chunked transfers (`m=1`), quiet flags (`q=`), and Kitty-compatible `z`-index & Unicode placeholder clipping.
 2. **Works everywhere a PTY goes:** In-band over local PTYs, SSH, and `tmux` (with `allow-passthrough on` / Unicode placeholders). Upload geometry once over SSH; orbit at 120 fps locally with zero network round-trips.
 3. **Declarative & safe by construction:** Transmits scene assets, transforms, cameras, and debug primitives — **never** untrusted executable GPU shaders over stdout. Every resource is bounded by strict quotas and fuzz-tested.
-4. **Zero cost when unused:** Terminals and embedders lazily allocate 3D GPU pipelines and depth textures only upon the first `T3` placement, keeping cold startup (~5 ms) and idle text frames (~194 ns) untouched.
+4. **Zero cost when unused:** Terminals and embedders lazily allocate 3D GPU pipelines and depth textures only upon the first `G3` placement, keeping cold startup (~5 ms) and idle text frames (~194 ns) untouched.
 5. **Two-tier future path:** v0 focuses on native glTF 2.0 (`.glb`) rendering + live updates in-band. The protocol reserves `t=e` (`f=ext`) so Phase 3 can attach local zero-copy GPU textures (`DMA-BUF` / `IOSurface` via `$TRON_SURFACE_SOCK`) to the exact same placement & layout model.
 
 ---
@@ -20,10 +20,10 @@
 Every command is an Application Program Command (APC):
 
 ```text
-ESC _ T3<control-data>[;<payload>] ESC \
+ESC _ G3<control-data>[;<payload>] ESC \
 ```
 
-- **Introducer:** `0x1B 0x5F` (`ESC _`) followed immediately by ASCII `T3` with **no whitespace** before `<control-data>` (or around `;`), matching Kitty Graphics (`\e_G...`).
+- **Introducer:** `0x1B 0x5F` (`ESC _`) followed immediately by ASCII `G3` with **no whitespace** before `<control-data>` (or around `;`), matching Kitty Graphics (`\e_G...`). Terminal parsers MUST match `G3` before `G` (Kitty control keys are always letters or `;`, never `3`).
 - **Terminator:** `0x1B 0x5C` (`ST`). (`BEL` is not a valid APC terminator.)
 - **Control data:** Comma-separated ASCII `key=value` pairs (e.g. `a=l,i=1,f=glb,t=f,q=1`).
   - Keys are case-sensitive ASCII identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -37,7 +37,7 @@ ESC _ T3<control-data>[;<payload>] ESC \
 ### Responses (Terminal → Application)
 
 ```text
-ESC _ T3<echo-keys>;<status> ESC \
+ESC _ G3<echo-keys>;<status> ESC \
 ```
 
 - `<echo-keys>` echoes the request's `a`, `i`, and/or `p` (when present) plus capability keys for `a=q`.
@@ -52,16 +52,16 @@ ESC _ T3<echo-keys>;<status> ESC \
 
 ## 3. Capability Discovery (`a=q`)
 
-An application SHOULD detect support before emitting 3D payloads by sending `a=q` immediately followed by a Primary Device Attributes request (`CSI c` / `ESC [ c`). If the terminal replies to `DA1` without first replying to `T3`, the terminal does not support `T3` and the app falls back immediately with zero timeout delay.
+An application SHOULD detect support before emitting 3D payloads by sending `a=q` immediately followed by a Primary Device Attributes request (`CSI c` / `ESC [ c`). If the terminal replies to `DA1` without first replying to `G3`, the terminal does not support `G3` and the app falls back immediately with zero timeout delay.
 
 **Request:**
 ```text
-ESC _ T3a=q,i=1 ESC \ ESC [ c
+ESC _ G3a=q,i=1 ESC \ ESC [ c
 ```
 
 **Response (v0):**
 ```text
-ESC _ T3a=q,i=1,v=0,fmt=glb,ext=0,pick=0,max_mem=268435456;OK ESC \
+ESC _ G3a=q,i=1,v=0,fmt=glb+stl+ply+ext,ext=1,pick=1,max_mem=268435456;OK ESC \
 ```
 
 | Response Key | Meaning |
@@ -129,7 +129,7 @@ ESC _ T3a=q,i=1,v=0,fmt=glb,ext=0,pick=0,max_mem=268435456;OK ESC \
 **Unicode Placeholder Namespace (`U=1`):**
 `tron-core` already decodes `U+10EEEE` + combining diacritics in `crates/tron-core/src/graphics.rs` (`placeholder_cell`). To work through `tmux` and `ratatui` with zero multiplexer changes:
 - Virtual 3D placements use the **same `U+10EEEE` cell encoding** (`fg` = asset ID low 24 bits, optional 3rd diacritic = MSB, `underline_color` = placement ID).
-- Auto-allocated 3D asset IDs avoid colliding with active 2D Kitty image IDs; when resolving a placeholder cell, `tron-render` looks up 2D images first and falls back to 3D virtual placements (or vice versa if `T3` explicitly reserved the ID).
+- Auto-allocated 3D asset IDs avoid colliding with active 2D Kitty image IDs; when resolving a placeholder cell, `tron-render` looks up 2D images first and falls back to 3D virtual placements (or vice versa if `G3` explicitly reserved the ID).
 
 ### 4.3 Update Live Scene (`a=u`)
 
@@ -208,11 +208,11 @@ When enabled, the terminal emits APC event frames on stdin:
 
 - **Pick event:**
   ```text
-  ESC _ T3e=pick,i=1,p=1,btn=0,node=<b64-node-name>,pos=1.25,-0.50,0.10,n=0.0,1.0,0.0 ESC \
+  ESC _ G3e=pick,i=1,p=1,btn=0,idx=0,node=<b64-node-name>,pos=1.25:-0.50:0.10,n=0.0:1.0:0.0 ESC \
   ```
 - **Camera update (throttled to <= 60 Hz):**
   ```text
-  ESC _ T3e=cam,i=1,p=1,cam=42.5,18.0,3.20,0.0,0.5,0.0,45.0 ESC \
+  ESC _ G3e=cam,i=1,p=1,cam=42.5:18.0:3.20:0.0:0.5:0.0:45.0 ESC \
   ```
 
 ---
@@ -260,7 +260,7 @@ v0 does not implement out-of-band GPU texture sharing, but reserves the exact pr
 
 1. Local `tron` windows optionally expose `$TRON_SURFACE_SOCK` (Unix domain socket) and `$TRON_SURFACE_TOKEN` (per-window random capability token, never forwarded over SSH).
 2. A local engine (Blender Cycles/Eevee bridge, Bevy, Godot, CUDA/PyTorch) authenticates on `$TRON_SURFACE_SOCK`, transfers a `DMA-BUF` fd (`SCM_RIGHTS` on Linux) or `IOSurfaceID` (macOS) + pixel format/size/sync fence, and receives an opaque handle ID.
-3. The app registers it in-band with `ESC _ T3a=l,i=1,f=ext,t=e;<b64-handle> ESC \` and positions/layers/clips it using ordinary `a=p` (including `U=1` Unicode placeholders in TUIs!).
+3. The app registers it in-band with `ESC _ G3a=l,i=1,f=ext,t=e;<b64-handle> ESC \` and positions/layers/clips it using ordinary `a=p` (including `U=1` Unicode placeholders in TUIs!).
 4. `tron-render` composites the imported `wgpu::TextureView` through the same `ViewportTexture` slot used by `tron-3d`.
 
 ---
@@ -269,22 +269,22 @@ v0 does not implement out-of-band GPU texture sharing, but reserves the exact pr
 
 ### 1. Capability check
 ```sh
-printf '\e_T3a=q,i=1\e\\\e[c'
+printf '\e_G3a=q,i=1\e\\\e[c'
 ```
 
 ### 2. Display a local `.glb` inline in scrollback (48×20 cells, transparent background)
 ```sh
 path_b64=$(printf '%s' '/tmp/suzanne.glb' | base64 -w0)
-printf '\e_T3a=T,i=1,f=glb,t=f,c=48,r=20,s=pbr,bg=transparent,in=local;%s\e\\' "$path_b64"
+printf '\e_G3a=T,i=1,f=glb,t=f,c=48,r=20,s=pbr,bg=transparent,in=local;%s\e\\' "$path_b64"
 ```
 
 ### 3. Stream a live transform update (e.g. from Blender `bpy` or a simulation)
 ```sh
 upd_b64=$(printf '%s' '{"transforms":{"Suzanne":{"r":[0,0.3827,0,0.9239]}}}' | base64 -w0)
-printf '\e_T3a=u,i=1,p=0,q=1;%s\e\\' "$upd_b64"
+printf '\e_G3a=u,i=1,p=0,q=1;%s\e\\' "$upd_b64"
 ```
 
 ### 4. Clean up
 ```sh
-printf '\e_T3a=d,d=i,i=1,q=1\e\\'
+printf '\e_G3a=d,d=i,i=1,q=1\e\\'
 ```

@@ -1,7 +1,7 @@
-//! Tron 3D (`T3`) protocol v0 state: APC parsing, asset storage, quotas,
+//! Graphics 3D (`G3`) protocol v0 state: APC parsing, asset storage, quotas,
 //! cell-anchored viewport placements, live updates, and scrollback lifecycle.
 //!
-//! Framing: `ESC _ T3<key=value,...>[;<base64-payload>] ESC \`
+//! Framing: `ESC _ G3<key=value,...>[;<base64-payload>] ESC \`
 //!
 //! Keeps `tron-core` dependency-free of 3D mesh decoders and GPU APIs: this
 //! module validates wire envelopes, binary glTF 2.0 headers, and memory quotas,
@@ -166,7 +166,7 @@ struct ChunkedTransfer {
     data: Vec<u8>,
 }
 
-/// Terminal-side `T3` protocol store and state machine.
+/// Terminal-side `G3` protocol store and state machine.
 pub struct Scene3d {
     assets: HashMap<u32, Scene3dAsset>,
     /// Insertion/replacement order for LRU eviction when the quota is exceeded.
@@ -226,7 +226,7 @@ impl Scene3d {
         self.generation
     }
 
-    /// Processes a `T3` APC payload (everything after `ESC _ T3` and before `ST`).
+    /// Processes a `G3` APC payload (everything after `ESC _ G3` and before `ST`).
     pub fn handle(&mut self, payload: &[u8], ctx: &Context) -> Outcome {
         let (header, body) = match payload.iter().position(|&b| b == b';') {
             Some(pos) => (&payload[..pos], &payload[pos + 1..]),
@@ -283,7 +283,7 @@ impl Scene3d {
         if control.quiet >= 2 {
             return Outcome::default();
         }
-        let mut resp = String::from("\x1b_T3a=q");
+        let mut resp = String::from("\x1b_G3a=q");
         if control.id > 0 {
             resp.push_str(&format!(",i={}", control.id));
         }
@@ -931,7 +931,7 @@ fn error_outcome(action: u8, id: u32, placement: u32, quiet: u32, message: &str)
 }
 
 fn format_response(action: u8, id: u32, placement: u32, status: &str) -> Vec<u8> {
-    let mut out = String::from("\x1b_T3");
+    let mut out = String::from("\x1b_G3");
     let mut sep = false;
     if action != 0 {
         out.push_str("a=");
@@ -1240,7 +1240,7 @@ mod tests {
         assert_eq!(s.generation(), 0);
         assert!(out.cursor_advance.is_none());
         let resp = String::from_utf8(out.response.unwrap_or_default()).unwrap_or_default();
-        assert!(resp.starts_with("\x1b_T3a=q,i=7,v=0,fmt=glb+stl+ply,ext=0,pick=1,max_mem="));
+        assert!(resp.starts_with("\x1b_G3a=q,i=7,v=0,fmt=glb+stl+ply,ext=0,pick=1,max_mem="));
         assert!(resp.ends_with(";OK\x1b\\"));
     }
 
@@ -1260,7 +1260,7 @@ mod tests {
         // Final chunk (m=0)
         let second = format!("m=0;{}", &b64[mid..]);
         let o2 = s.handle(second.as_bytes(), &ctx());
-        assert_eq!(o2.response.as_deref(), Some(&b"\x1b_T3a=T,i=3;OK\x1b\\"[..]));
+        assert_eq!(o2.response.as_deref(), Some(&b"\x1b_G3a=T,i=3;OK\x1b\\"[..]));
         assert_eq!(o2.cursor_advance, Some((24, 12)));
         assert_eq!(s.assets().len(), 1);
         assert_eq!(s.placements().len(), 1);
@@ -1271,7 +1271,7 @@ mod tests {
         let upd_json = BASE64.encode(r#"{"transforms":{"Cube":{"t":[1,2,3]}}}"#);
         let upd = format!("a=u,i=3,s=wireframe,cur=crosshair,cur_drag=move,cam=45:20:3.5:0:0:0:50;{upd_json}");
         let o3 = s.handle(upd.as_bytes(), &ctx());
-        assert_eq!(o3.response.as_deref(), Some(&b"\x1b_T3a=u,i=3;OK\x1b\\"[..]));
+        assert_eq!(o3.response.as_deref(), Some(&b"\x1b_G3a=u,i=3;OK\x1b\\"[..]));
         assert_eq!(s.placements()[0].shading, ShadingMode::Wireframe);
         assert_eq!(s.placements()[0].cursor, ViewportCursor::Named("crosshair".into()));
         assert_eq!(s.placements()[0].drag_cursor, ViewportCursor::Named("move".into()));
@@ -1280,7 +1280,7 @@ mod tests {
 
         // Delete asset (`a=d,d=i`)
         let o4 = s.handle(b"a=d,d=i,i=3", &ctx());
-        assert_eq!(o4.response.as_deref(), Some(&b"\x1b_T3a=d,i=3;OK\x1b\\"[..]));
+        assert_eq!(o4.response.as_deref(), Some(&b"\x1b_G3a=d,i=3;OK\x1b\\"[..]));
         assert!(s.placements().is_empty());
         assert!(s.assets().is_empty());
     }
@@ -1323,7 +1323,7 @@ mod tests {
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&glb, 6);
         let req = format!("a=T,i=5,f=glb,o=z,c=16,r=8;{}", BASE64.encode(&compressed));
         let out = s.handle(req.as_bytes(), &ctx());
-        assert_eq!(out.response.as_deref(), Some(&b"\x1b_T3a=T,i=5;OK\x1b\\"[..]));
+        assert_eq!(out.response.as_deref(), Some(&b"\x1b_G3a=T,i=5;OK\x1b\\"[..]));
         assert_eq!(s.assets().get(&5).map(|a| a.bytes.as_ref()), Some(glb.as_slice()));
     }
 
@@ -1341,7 +1341,7 @@ mod tests {
         assert!(q_resp.contains("fmt=glb+stl+ply+ext,ext=1"), "expected ext=1 capability, got {q_resp:?}");
 
         let ok = s.handle(ext.as_bytes(), &ctx());
-        assert_eq!(ok.response.as_deref(), Some(&b"\x1b_T3a=T,i=9;OK\x1b\\"[..]));
+        assert_eq!(ok.response.as_deref(), Some(&b"\x1b_G3a=T,i=9;OK\x1b\\"[..]));
         assert_eq!(s.assets().get(&9).and_then(Scene3dAsset::external_handle), Some("ext_1"));
     }
 }

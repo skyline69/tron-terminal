@@ -5022,12 +5022,13 @@ impl Perform for Terminal {
         self.stats.apc += 1;
         self.last_char = None;
         self.last_grapheme_extra.clear();
-        let outcome = if let Some(payload) = data.strip_prefix(b"G") {
-            let ctx = self.graphics_context();
-            self.graphics.handle(payload, &ctx)
-        } else if let Some(payload) = data.strip_prefix(b"T3") {
+        // Match `G3` before Kitty's `G` (Kitty control keys are ASCII letters or `;`, never `3`).
+        let outcome = if let Some(payload) = data.strip_prefix(b"G3") {
             let ctx = self.graphics_context();
             self.scene3d.handle(payload, &ctx)
+        } else if let Some(payload) = data.strip_prefix(b"G") {
+            let ctx = self.graphics_context();
+            self.graphics.handle(payload, &ctx)
         } else {
             return;
         };

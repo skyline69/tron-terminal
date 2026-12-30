@@ -1,5 +1,5 @@
 //! Demonstrates Phase 3.3 zero-PTY local GPU surface streaming into a running Tron
-//! window via `$TRON_SURFACE_SOCK` + `$TRON_SURFACE_TOKEN` and `T3` `f=ext,t=e`.
+//! window via `$TRON_SURFACE_SOCK` + `$TRON_SURFACE_TOKEN` and `G3` `f=ext,t=e`.
 //!
 //! Run inside Tron:
 //! ```sh
@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(io::Error::from)?;
     let handle = client.register_shm(fd.as_fd(), W, H, ExternalPixelFormat::Rgba8, STRIDE, 0)?;
 
-    // Place once in-band via T3 (`f=ext,t=e`). Every subsequent frame streams over
+    // Place once in-band via G3 (`f=ext,t=e`). Every subsequent frame streams over
     // shared memory with zero PTY bytes!
     let opts =
         PlaceOptions { cols: 44, rows: 16, interaction: InteractionMode::None, quiet: 1, ..PlaceOptions::default() };

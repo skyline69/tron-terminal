@@ -1,4 +1,4 @@
-//! Lazy `wgpu` 3D viewport renderer bridging `tron-core`'s `T3` state to
+//! Lazy `wgpu` 3D viewport renderer bridging `tron-core`'s `G3` state to
 //! `tron-render`'s [`ViewportTexture`] slots.
 //!
 //! Allocates **zero** GPU pipelines, buffers, or depth textures until the first
@@ -831,7 +831,7 @@ struct VirtualBoundsKey {
 /// Lazy GPU 3D viewport engine.
 ///
 /// Constructing [`Scene3dRenderer::new`] performs zero GPU allocations. Pipelines
-/// and buffers are created on demand when the first visible `T3` placement appears.
+/// and buffers are created on demand when the first visible `G3` placement appears.
 pub struct Scene3dRenderer {
     gpu: Gpu,
     pipelines: Option<Gpu3dPipelines>,

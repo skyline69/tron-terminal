@@ -204,7 +204,7 @@ pub unsafe extern "C" fn tron_terminal_resize(term: *mut TronTerminal, cols: usi
     })
 }
 
-/// Sets cell pixel dimensions used for Kitty graphics & `T3` viewports.
+/// Sets cell pixel dimensions used for Kitty graphics & `G3` viewports.
 ///
 /// # Safety
 /// `term` must be a valid [`TronTerminal`] pointer.
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn tron_terminal_set_cell_pixels(term: *mut TronTerminal, 
     })
 }
 
-/// Configures `T3` 3D memory quota and local file / external surface permissions.
+/// Configures `G3` 3D memory quota and local file / external surface permissions.
 ///
 /// # Safety
 /// `term` must be a valid [`TronTerminal`] pointer.
@@ -507,7 +507,7 @@ pub unsafe extern "C" fn tron_snapshot_row_text(
     })
 }
 
-/// Returns the number of active Tron 3D (`T3`) viewport placements in `snap`.
+/// Returns the number of active Graphics 3D (`G3`) viewport placements in `snap`.
 ///
 /// # Safety
 /// `snap` must be NULL or a valid [`TronSnapshot`] pointer.
@@ -521,7 +521,7 @@ pub unsafe extern "C" fn tron_snapshot_scene3d_count(snap: *const TronSnapshot) 
     .unwrap_or(0)
 }
 
-/// Reads `T3` placement `index` from `snap` into `*out`.
+/// Reads `G3` placement `index` from `snap` into `*out`.
 ///
 /// # Safety
 /// `snap` and `out` must be valid pointers.

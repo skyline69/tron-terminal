@@ -2,7 +2,7 @@
 //!
 //! Exposes Tron's VT parser, cell grid, incremental damage tracking, flat
 //! GPU-uploadable cell buffer (`packed_cells()`), keyboard/mouse encoders, and
-//! Tron 3D (`T3`) viewport metadata for browser WebGPU terminals.
+//! Graphics 3D (`G3`) viewport metadata for browser WebGPU terminals.
 
 use libtron::input::{Key, KeyEvent, KeyLocation, KeyModes, KeyState, Mods, NamedKey, PhysicalKey};
 use libtron::{
@@ -10,7 +10,7 @@ use libtron::{
     mouse,
 };
 use serde::Serialize;
-use tron_3d::{T3Event, parse_t3_event};
+use tron_3d::{G3Event, parse_g3_event};
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]
@@ -31,7 +31,7 @@ struct JsScene3dPlacement {
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-enum JsT3Event {
+enum JsG3Event {
     Pick {
         asset_id: u32,
         placement_id: u32,
@@ -70,7 +70,7 @@ impl WasmTerminal {
         Self { term, parser: Parser::new(), snapshot }
     }
 
-    /// Feeds raw VT / UTF-8 / Kitty / T3 bytes into the parser.
+    /// Feeds raw VT / UTF-8 / Kitty / G3 bytes into the parser.
     pub fn advance(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
     }
@@ -80,7 +80,7 @@ impl WasmTerminal {
         self.term.resize(cols.max(1), rows.max(1));
     }
 
-    /// Sets physical cell pixel dimensions used for Kitty graphics & `T3` placements.
+    /// Sets physical cell pixel dimensions used for Kitty graphics & `G3` placements.
     pub fn set_cell_pixels(&mut self, width: u32, height: u32) {
         self.term.set_cell_pixels(width, height);
     }
@@ -90,7 +90,7 @@ impl WasmTerminal {
         self.term.snapshot(&mut self.snapshot);
     }
 
-    /// Drains queued terminal response bytes (`DA1`, `T3a=q`, etc.).
+    /// Drains queued terminal response bytes (`DA1`, `G3a=q`, etc.).
     pub fn take_responses(&mut self) -> Vec<u8> {
         self.term.take_responses().unwrap_or_default()
     }
@@ -187,7 +187,7 @@ impl WasmTerminal {
         buf
     }
 
-    /// Serializes active Tron 3D (`T3`) viewport placements as JSON for browser WebGPU rendering.
+    /// Serializes active Graphics 3D (`G3`) viewport placements as JSON for browser WebGPU rendering.
     pub fn scene3d_placements_json(&self) -> String {
         let items: Vec<JsScene3dPlacement> = self
             .snapshot
@@ -288,11 +288,11 @@ impl WasmTerminal {
     }
 }
 
-/// Parses an inbound `T3` APC event (`e=pick` or `e=cam`) into JSON for JS/TS apps.
+/// Parses an inbound `G3` APC event (`e=pick` or `e=cam`) into JSON for JS/TS apps.
 #[wasm_bindgen]
-pub fn parse_t3_event_json(bytes: &[u8]) -> Option<String> {
-    let ev = match parse_t3_event(bytes)? {
-        T3Event::Pick(p) => JsT3Event::Pick {
+pub fn parse_g3_event_json(bytes: &[u8]) -> Option<String> {
+    let ev = match parse_g3_event(bytes)? {
+        G3Event::Pick(p) => JsG3Event::Pick {
             asset_id: p.asset_id,
             placement_id: p.placement_id,
             button: p.button,
@@ -301,7 +301,7 @@ pub fn parse_t3_event_json(bytes: &[u8]) -> Option<String> {
             world_pos: p.world_pos,
             world_normal: p.world_normal,
         },
-        T3Event::Cam(c) => JsT3Event::Cam {
+        G3Event::Cam(c) => JsG3Event::Cam {
             asset_id: c.asset_id,
             placement_id: c.placement_id,
             yaw_deg: c.yaw_deg,

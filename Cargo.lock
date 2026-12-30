@@ -4687,7 +4687,6 @@ version = "0.5.5"
 dependencies = [
  "base64 0.23.1",
  "bytemuck",
- "clap",
  "foldhash",
  "log",
  "miniz_oxide 0.9.1",

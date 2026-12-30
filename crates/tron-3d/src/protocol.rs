@@ -1,7 +1,7 @@
-//! Wire-protocol encoder for the Tron 3D (`T3`) v0 protocol.
+//! Wire-protocol encoder for the Graphics 3D (`G3`) v0 protocol.
 //!
-//! Zero GPU dependencies: CLIs, TUIs (`ratatui`), and scripts can depend on
-//! `tron-3d` with `default-features = false` to emit `ESC _ T3 ... ESC \` sequences.
+//! Zero GPU dependencies: CLIs (`g3d`), TUIs (`ratatui`), and scripts can depend on
+//! `tron-3d` with `default-features = false` to emit `ESC _ G3 ... ESC \` sequences.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -67,9 +67,9 @@ pub enum DeleteSelector {
 }
 
 /// Encodes a capability probe (`a=q`) followed by `DA1` (`ESC [ c`) so terminals
-/// that do not implement `T3` respond immediately to `DA1` without hanging.
+/// that do not implement `G3` respond immediately to `DA1` without hanging.
 pub fn encode_query(id: u32) -> Vec<u8> {
-    if id > 0 { format!("\x1b_T3a=q,i={id}\x1b\\\x1b[c").into_bytes() } else { b"\x1b_T3a=q\x1b\\\x1b[c".to_vec() }
+    if id > 0 { format!("\x1b_G3a=q,i={id}\x1b\\\x1b[c").into_bytes() } else { b"\x1b_G3a=q\x1b\\\x1b[c".to_vec() }
 }
 
 /// Infers [`AssetFormat`] from a file path extension (defaults to [`AssetFormat::Glb`]).
@@ -97,7 +97,7 @@ pub fn encode_load_external(asset_id: u32, handle: &str, quiet: u8) -> Vec<u8> {
     if quiet > 0 {
         let _ = write!(header, ",q={quiet}");
     }
-    format!("\x1b_T3{header};{encoded}\x1b\\").into_bytes()
+    format!("\x1b_G3{header};{encoded}\x1b\\").into_bytes()
 }
 
 /// Encodes a combined external local GPU surface registration and placement (`a=T,f=ext,t=e;<b64-handle>`).
@@ -116,7 +116,7 @@ pub fn encode_transmit_and_place_external(
         let _ = write!(header, ",p={placement_id}");
     }
     append_place_options(&mut header, opts);
-    format!("\x1b_T3{header};{encoded}\x1b\\").into_bytes()
+    format!("\x1b_G3{header};{encoded}\x1b\\").into_bytes()
 }
 
 /// Encodes a `t=f` file load (`a=l`) for a local `.glb`/`.stl`/`.ply` path.
@@ -127,7 +127,7 @@ pub fn encode_load_file(asset_id: u32, path: &Path, quiet: u8) -> Vec<u8> {
     if quiet > 0 {
         let _ = write!(header, ",q={quiet}");
     }
-    format!("\x1b_T3{header};{encoded_path}\x1b\\").into_bytes()
+    format!("\x1b_G3{header};{encoded_path}\x1b\\").into_bytes()
 }
 
 /// Encodes a `t=d` inline chunked load (`a=l`) for `.glb` bytes (works over SSH).
@@ -161,7 +161,7 @@ pub fn encode_place(asset_id: u32, placement_id: u32, opts: &PlaceOptions) -> Ve
         let _ = write!(header, ",p={placement_id}");
     }
     append_place_options(&mut header, opts);
-    format!("\x1b_T3{header}\x1b\\").into_bytes()
+    format!("\x1b_G3{header}\x1b\\").into_bytes()
 }
 
 /// Encodes a combined transmit-and-place (`a=T`) using a local file path (`t=f`).
@@ -176,7 +176,7 @@ pub fn encode_transmit_and_place_file(asset_id: u32, placement_id: u32, path: &P
         let _ = write!(header, ",p={placement_id}");
     }
     append_place_options(&mut header, opts);
-    format!("\x1b_T3{header};{encoded_path}\x1b\\").into_bytes()
+    format!("\x1b_G3{header};{encoded_path}\x1b\\").into_bytes()
 }
 
 /// Encodes a combined transmit-and-place (`a=T`) using chunked inline base64 (`t=d`) for `.glb`.
@@ -263,9 +263,9 @@ pub fn encode_update(asset_id: u32, opts: &UpdateOptions<'_>) -> Vec<u8> {
     match opts.json_payload {
         Some(json) => {
             let b64 = BASE64.encode(json.as_bytes());
-            format!("\x1b_T3{header};{b64}\x1b\\").into_bytes()
+            format!("\x1b_G3{header};{b64}\x1b\\").into_bytes()
         }
-        None => format!("\x1b_T3{header}\x1b\\").into_bytes(),
+        None => format!("\x1b_G3{header}\x1b\\").into_bytes(),
     }
 }
 
@@ -289,14 +289,14 @@ pub fn encode_delete(selector: DeleteSelector, quiet: u8) -> Vec<u8> {
     if quiet > 0 {
         let _ = write!(header, ",q={quiet}");
     }
-    format!("\x1b_T3{header}\x1b\\").into_bytes()
+    format!("\x1b_G3{header}\x1b\\").into_bytes()
 }
 
 fn encode_chunked_payload(first_header: &str, data: &[u8], compress: bool, quiet: u8) -> Vec<u8> {
     let payload_bytes = if compress { miniz_oxide::deflate::compress_to_vec_zlib(data, 6) } else { data.to_vec() };
     let b64 = BASE64.encode(&payload_bytes);
     if b64.len() <= INLINE_CHUNK_B64 {
-        return format!("\x1b_T3{first_header};{b64}\x1b\\").into_bytes();
+        return format!("\x1b_G3{first_header};{b64}\x1b\\").into_bytes();
     }
     let mut out = Vec::with_capacity(b64.len() + 256);
     let mut offset = 0usize;
@@ -305,7 +305,7 @@ fn encode_chunked_payload(first_header: &str, data: &[u8], compress: bool, quiet
         let end = (offset + INLINE_CHUNK_B64).min(b64.len());
         let more = u8::from(end < b64.len());
         let chunk = &b64[offset..end];
-        out.extend_from_slice(b"\x1b_T3");
+        out.extend_from_slice(b"\x1b_G3");
         if first {
             out.extend_from_slice(first_header.as_bytes());
             out.extend_from_slice(b",m=");
@@ -447,7 +447,7 @@ pub fn placeholder_cell_str(asset_id: u32, row: u32, col: u32) -> Option<String>
     Some(s)
 }
 
-/// 3D raycast pick event emitted by the terminal (`ESC _ T3e=pick,... ESC \`).
+/// 3D raycast pick event emitted by the terminal (`ESC _ G3e=pick,... ESC \`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickEvent {
     pub asset_id: u32,
@@ -459,7 +459,7 @@ pub struct PickEvent {
     pub world_normal: [f32; 3],
 }
 
-/// Camera change event emitted by the terminal (`ESC _ T3e=cam,... ESC \`).
+/// Camera change event emitted by the terminal (`ESC _ G3e=cam,... ESC \`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CamEvent {
     pub asset_id: u32,
@@ -471,18 +471,18 @@ pub struct CamEvent {
     pub fov_deg: f32,
 }
 
-/// Structured event received from the terminal on stdin (`ESC _ T3e=... ESC \`).
+/// Structured event received from the terminal on stdin (`ESC _ G3e=... ESC \`).
 #[derive(Clone, Debug, PartialEq)]
-pub enum T3Event {
+pub enum G3Event {
     Pick(PickEvent),
     Cam(CamEvent),
 }
 
-/// Encodes a `T3` pick event (`e=pick`) to write back to the application PTY.
+/// Encodes a `G3` pick event (`e=pick`) to write back to the application PTY.
 pub fn encode_pick_event(event: &PickEvent) -> Vec<u8> {
     let node_b64 = event.node_name.as_deref().map(|n| BASE64.encode(n.as_bytes())).unwrap_or_default();
     format!(
-        "\x1b_T3e=pick,i={},p={},btn={},idx={},node={},pos={:.4}:{:.4}:{:.4},n={:.4}:{:.4}:{:.4}\x1b\\",
+        "\x1b_G3e=pick,i={},p={},btn={},idx={},node={},pos={:.4}:{:.4}:{:.4},n={:.4}:{:.4}:{:.4}\x1b\\",
         event.asset_id,
         event.placement_id,
         event.button,
@@ -498,10 +498,10 @@ pub fn encode_pick_event(event: &PickEvent) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Encodes a `T3` camera event (`e=cam`) to write back to the application PTY.
+/// Encodes a `G3` camera event (`e=cam`) to write back to the application PTY.
 pub fn encode_cam_event(asset_id: u32, placement_id: u32, cam: &OrbitCamera) -> Vec<u8> {
     format!(
-        "\x1b_T3e=cam,i={asset_id},p={placement_id},cam={:.3}:{:.3}:{:.4}:{:.4}:{:.4}:{:.4}:{:.2}\x1b\\",
+        "\x1b_G3e=cam,i={asset_id},p={placement_id},cam={:.3}:{:.3}:{:.4}:{:.4}:{:.4}:{:.4}:{:.2}\x1b\\",
         cam.yaw.to_degrees(),
         cam.pitch.to_degrees(),
         cam.distance,
@@ -513,8 +513,8 @@ pub fn encode_cam_event(asset_id: u32, placement_id: u32, cam: &OrbitCamera) -> 
     .into_bytes()
 }
 
-/// Parses a `T3` event APC body (everything after `ESC _ T3` and before `ESC \`).
-pub fn parse_t3_event(payload: &[u8]) -> Option<T3Event> {
+/// Parses a `G3` event APC body (everything after `ESC _ G3` and before `ESC \`).
+pub fn parse_g3_event(payload: &[u8]) -> Option<G3Event> {
     let text = std::str::from_utf8(payload).ok()?;
     let header = text.split(';').next()?;
     let mut kind: Option<&str> = None;
@@ -556,7 +556,7 @@ pub fn parse_t3_event(payload: &[u8]) -> Option<T3Event> {
     }
 
     match kind? {
-        "pick" => Some(T3Event::Pick(PickEvent {
+        "pick" => Some(G3Event::Pick(PickEvent {
             asset_id,
             placement_id,
             button,
@@ -567,7 +567,7 @@ pub fn parse_t3_event(payload: &[u8]) -> Option<T3Event> {
         })),
         "cam" => {
             let c = cam_spec?;
-            Some(T3Event::Cam(CamEvent {
+            Some(G3Event::Cam(CamEvent {
                 asset_id,
                 placement_id,
                 yaw_deg: c[0],
@@ -597,14 +597,14 @@ mod tests {
             world_normal: [0.0, 1.0, 0.0],
         };
         let encoded = encode_pick_event(&pick);
-        let inner = encoded.strip_prefix(b"\x1b_T3").and_then(|s| s.strip_suffix(b"\x1b\\")).unwrap_or(&[]);
-        assert_eq!(parse_t3_event(inner), Some(T3Event::Pick(pick)));
+        let inner = encoded.strip_prefix(b"\x1b_G3").and_then(|s| s.strip_suffix(b"\x1b\\")).unwrap_or(&[]);
+        assert_eq!(parse_g3_event(inner), Some(G3Event::Pick(pick)));
 
         let cam = OrbitCamera::fit_sphere([0.0, 0.5, 0.0], 1.5);
         let encoded_cam = encode_cam_event(4, 2, &cam);
-        let inner_cam = encoded_cam.strip_prefix(b"\x1b_T3").and_then(|s| s.strip_suffix(b"\x1b\\")).unwrap_or(&[]);
-        let parsed = parse_t3_event(inner_cam);
-        assert!(matches!(parsed, Some(T3Event::Cam(c)) if c.asset_id == 4 && c.placement_id == 2));
+        let inner_cam = encoded_cam.strip_prefix(b"\x1b_G3").and_then(|s| s.strip_suffix(b"\x1b\\")).unwrap_or(&[]);
+        let parsed = parse_g3_event(inner_cam);
+        assert!(matches!(parsed, Some(G3Event::Cam(c)) if c.asset_id == 4 && c.placement_id == 2));
     }
 
     #[test]

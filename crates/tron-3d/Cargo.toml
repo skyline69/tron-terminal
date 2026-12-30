@@ -1,6 +1,6 @@
 [package]
 name = "tron-3d"
-description = "Tron 3D (T3) protocol encoder, binary glTF 2.0 decoder, and lazy wgpu 3D viewport renderer"
+description = "Graphics 3D (G3) protocol encoder, binary glTF/STL/PLY decoder, and lazy wgpu 3D viewport renderer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,6 @@ default = ["decode", "render"]
 decode = ["dep:serde", "dep:serde_json", "dep:png", "dep:zune-jpeg"]
 external = ["dep:serde", "dep:serde_json", "dep:parking_lot", "dep:rustix"]
 render = ["decode", "external", "dep:tron-render", "dep:tron-font", "dep:wgpu", "dep:bytemuck", "dep:foldhash", "dep:log", "dep:objc2-io-surface", "dep:objc2-metal"]
-cli = ["decode", "dep:clap"]
 
 [dependencies]
 tron-core.workspace = true
@@ -38,8 +37,6 @@ wgpu = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 foldhash = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
-
-clap = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
@@ -64,8 +61,3 @@ required-features = ["external"]
 [[test]]
 name = "render_glb"
 required-features = ["render"]
-
-[[bin]]
-name = "t3d"
-path = "src/bin/t3d.rs"
-required-features = ["cli"]

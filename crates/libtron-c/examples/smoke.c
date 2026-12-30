@@ -15,7 +15,7 @@ int main(void) {
     assert(tron_terminal_set_cell_pixels(term, 8, 16) == TRON_OK);
     assert(tron_terminal_set_scene3d_limits(term, 16 * 1024 * 1024, false, true) == TRON_OK);
 
-    const char *seq = "\x1b]2;Tron C-ABI\x07\x1b[1;38;2;40;220;255mHello C99!\x1b[0m\x1b_T3a=q,i=1\x1b\\";
+    const char *seq = "\x1b]2;Tron C-ABI\x07\x1b[1;38;2;40;220;255mHello C99!\x1b[0m\x1b_G3a=q,i=1\x1b\\";
     assert(tron_terminal_advance(term, (const uint8_t *)seq, strlen(seq)) == TRON_OK);
 
     TronBytes title = {0};

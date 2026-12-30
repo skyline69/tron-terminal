@@ -1,6 +1,6 @@
-//! Hybrid `ratatui` + Tron 3D (`T3`) interactive scene inspector.
+//! Hybrid `ratatui` + Graphics 3D (`G3`) interactive scene inspector.
 //!
-//! Demonstrates the full bidirectional `T3` TUI platform:
+//! Demonstrates the full bidirectional `G3` TUI platform:
 //! - `U=1` Kitty Unicode placeholder cells clipping a live 120 fps GPU 3D viewport
 //!   inside a `ratatui` center pane
 //! - `pick=1` 3D raycast clicking: click any mesh in 3D to select it in the left scene tree
@@ -29,8 +29,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Widget};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 use tron_3d::{
-    CamEvent, DeleteSelector, PickEvent, PlaceOptions, T3Event, UpdateOptions, build_inspector_demo_glb, decode_glb,
-    encode_delete, encode_place, encode_transmit_and_place_inline, encode_update, parse_t3_event, placeholder_cell_str,
+    CamEvent, DeleteSelector, G3Event, PickEvent, PlaceOptions, UpdateOptions, build_inspector_demo_glb, decode_glb,
+    encode_delete, encode_place, encode_transmit_and_place_inline, encode_update, parse_g3_event, placeholder_cell_str,
     placeholder_fg_rgb,
 };
 use tron_core::{InteractionMode, PLACEHOLDER, ShadingMode, ViewportBackground, ViewportCursor};
@@ -419,22 +419,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             pending.extend_from_slice(&buf[..n]);
 
-            // Drain any complete `ESC _ T3 ... ESC \` events or key presses.
+            // Drain any complete `ESC _ G3 ... ESC \` events or key presses.
             while !pending.is_empty() {
-                if pending.starts_with(b"\x1b_T3") {
+                if pending.starts_with(b"\x1b_G3") {
                     if let Some(st) = pending.windows(2).position(|win| win == b"\x1b\\") {
                         let body = pending[4..st].to_vec();
                         pending.drain(..st + 2);
-                        if let Some(ev) = parse_t3_event(&body) {
+                        if let Some(ev) = parse_g3_event(&body) {
                             match ev {
-                                T3Event::Pick(pick) => {
+                                G3Event::Pick(pick) => {
                                     if let Some(pos) = app.nodes.iter().position(|n| n.index == pick.node_index) {
                                         app.selected = pos;
                                     }
                                     app.last_pick = Some(pick);
                                     dirty = true;
                                 }
-                                T3Event::Cam(cam) => {
+                                G3Event::Cam(cam) => {
                                     app.last_cam = Some(cam);
                                     dirty = true;
                                 }
