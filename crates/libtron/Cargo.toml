@@ -1,0 +1,40 @@
+[package]
+name = "libtron"
+description = "Embeddable GPU-accelerated terminal emulation engine built on tron"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["terminal", "terminal-emulator", "vt100", "wgpu", "embeddable"]
+categories = ["command-line-utilities", "gui", "rendering"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+pty = ["dep:tron-pty", "dep:parking_lot", "dep:thiserror", "dep:log"]
+font = ["dep:tron-font"]
+render = ["font", "dep:tron-render", "dep:wgpu"]
+winit = ["dep:winit"]
+
+[dependencies]
+tron-core.workspace = true
+tron-pty = { workspace = true, optional = true }
+tron-font = { workspace = true, optional = true }
+tron-render = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+
+[dev-dependencies]
+pollster.workspace = true
+png.workspace = true
+
+[[example]]
+name = "embed"
+required-features = ["pty", "render"]

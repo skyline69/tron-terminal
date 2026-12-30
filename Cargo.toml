@@ -13,6 +13,7 @@ authors = ["Ö. Efe D."]
 repository = "https://github.com/skyline69/tron-terminal"
 
 [workspace.dependencies]
+libtron = { path = "crates/libtron" }
 tron-core = { path = "crates/tron-core" }
 tron-pty = { path = "crates/tron-pty" }
 tron-font = { path = "crates/tron-font" }

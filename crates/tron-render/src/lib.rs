@@ -8,6 +8,10 @@
 //! Cell instances are cached per row and rebuilt only for damaged rows. Each row
 //! has its own slot in the GPU buffer and only changed rows are written; the
 //! slots form a ring, so a scroll moves the ring's start, not the instances.
+//!
+//! [`TerminalRenderer`] is surface-agnostic and renders directly into any caller
+//! [`wgpu::TextureView`]. [`SurfaceRenderer`] (also aliased as [`Renderer`])
+//! wraps [`TerminalRenderer`] with OS swapchain presentation for desktop windows.
 
 mod atlas;
 #[cfg(feature = "bench")]
@@ -31,7 +35,9 @@ use compile::Compiler;
 use images::{ImagePipeline, Layer};
 use post::{Layouts, PostChain, PostUniforms};
 
-pub use images::{BackgroundImageData, BackgroundImageFit};
+pub use images::{
+    BackgroundImageData, BackgroundImageFit, ViewportKey, ViewportNamespace, ViewportPlacement, ViewportTexture,
+};
 pub use post::PostShader;
 
 /// Effects shown only while tron's startup screen runs.
@@ -40,7 +46,7 @@ const STARTUP_SHADER: &str = include_str!("startup.wgsl");
 const USER_CHAIN: usize = 0;
 const STARTUP_CHAIN: usize = 1;
 
-/// What [`Renderer::poll_shaders`] installed.
+/// What [`TerminalRenderer::poll_shaders`] / [`SurfaceRenderer::poll_shaders`] installed.
 #[derive(Debug, Default)]
 pub struct InstalledShaders {
     /// A shader chain changed, so the window needs a redraw.
@@ -184,6 +190,20 @@ pub struct Gpu {
     prebuilt: Option<(cells::PrebuiltCells, Layouts)>,
 }
 
+impl Clone for Gpu {
+    fn clone(&self) -> Self {
+        Self {
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            pipeline_cache: self.pipeline_cache.clone(),
+            device_lost: self.device_lost.clone(),
+            prebuilt: None,
+        }
+    }
+}
+
 /// Hints macOS to schedule the current thread on efficiency or performance cores.
 #[cfg(target_os = "macos")]
 pub(crate) fn set_thread_qos(qos_class: u32) {
@@ -301,9 +321,20 @@ impl Drop for PipelineCacheFile {
 }
 
 impl Gpu {
-    /// The handles another pipeline, such as the inspector's, draws with.
+    /// The handles another pipeline, such as the inspector's or `tron-3d`, draws with.
     pub fn handles(&self) -> (&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue) {
         (&self.instance, &self.adapter, &self.device, &self.queue)
+    }
+
+    /// Wraps a `wgpu` instance/adapter/device/queue owned by an embedding
+    /// application (e.g. an `egui`, Bevy, or multi-pane host).
+    pub fn from_external(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
+        Self { instance, adapter, device, queue, pipeline_cache: None, device_lost: None, prebuilt: None }
     }
 
     /// Opens the GPU. This is the slowest part of startup, so it can run on a
@@ -402,88 +433,6 @@ pub struct RenderStats {
     pub device_lost: bool,
 }
 
-pub struct Renderer {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    srgb_output: bool,
-    cells: CellPipeline,
-    /// Space above the top padding covered by window decorations, such as a
-    /// transparent macOS title bar. The cells' padding includes it at the top only.
-    top_inset: f32,
-    /// Configured physical padding without `top_inset` or grid centering offset.
-    base_padding: [f32; 2],
-    /// Split remainder pixels evenly across opposite edges around the cell grid.
-    center_grid: bool,
-    /// Temporary snap override after submit/reset keys.
-    cursor_snap_forced: bool,
-    /// What the terminal was last drawn into a shader chain's input texture with,
-    /// see [`TerminalKey`]. `None` when it was drawn to the surface.
-    drawn_terminal: Option<TerminalKey>,
-    /// What the frame on screen was presented with. `None` when it is unknown, like
-    /// after the surface was configured, which discards the presented contents.
-    presented: Option<PresentedKey>,
-    /// True on compositors that retain the last committed buffer (macOS Core Animation,
-    /// Linux Wayland), allowing unchanged frames to skip presenting.
-    keeps_presented_frame: bool,
-    /// True when the surface supports `COPY_DST` for direct history blits.
-    surface_copy_dst: bool,
-    /// Lazily initialized on first Kitty/Sixel/background image use to speed up cold startup.
-    images: Option<ImagePipeline>,
-    post: PostChain,
-    /// The startup screen's own chain, after the user's shaders.
-    startup: PostChain,
-    startup_scene: u32,
-    startup_params: [f32; 4],
-    startup_frame: u32,
-    theme: Theme,
-    background: [u8; 3],
-    focused: bool,
-    started: Instant,
-    post_frame: u32,
-    /// Cursor rectangle of the last rendered frame and the one before its last change.
-    cursor: [f32; 4],
-    previous_cursor: [f32; 4],
-    /// Seconds since `started` when the cursor rectangle last changed.
-    cursor_change_time: f32,
-    /// Whether a frame drawn once cursor shaders finished animating is presented:
-    /// the effect's last image, which stays until the cursor moves again.
-    cursor_settled: bool,
-    /// Value of `time` when the surface or cell size last changed.
-    resized_at: f32,
-    pipeline_cache: Option<PipelineCacheFile>,
-    capture: Option<PathBuf>,
-    device_lost: Arc<AtomicBool>,
-    /// Alpha modes the surface supports.
-    alpha_modes: Vec<wgpu::CompositeAlphaMode>,
-    /// Present modes the surface supports.
-    present_modes: Vec<wgpu::PresentMode>,
-    /// `[window] vsync`: wait for the display's refresh when presenting.
-    vsync: bool,
-    compiler: Compiler,
-    /// The GPU has not finished the last submitted frame.
-    gpu_busy: Arc<AtomicBool>,
-    /// Last `CAMetalLayer.isOpaque` value set dynamically for effective opacity.
-    #[cfg(target_os = "macos")]
-    layer_opaque: Option<bool>,
-    /// The startup screen's shader was requested.
-    startup_enabled: bool,
-    progress: Progress,
-}
-
-/// Runs `f` with the Metal layer behind a surface.
-#[cfg(target_os = "macos")]
-fn metal_layer(surface: &wgpu::Surface<'_>, f: impl FnOnce(&objc2_quartz_core::CAMetalLayer)) {
-    // SAFETY: the layer is only configured here, never released or replaced.
-    match unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
-        Some(surface) => f(&surface.render_layer().lock()),
-        None => log::debug!("surface has no Metal layer"),
-    }
-}
-
 /// Everything besides the uploaded cells that the terminal drawn into a shader
 /// chain's input texture depends on. While it stays the same, the texture is reused.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -510,113 +459,88 @@ struct PresentedKey {
     background_image: u64,
 }
 
-/// Whether the window keeps showing the last presented frame until the next one.
-/// Core Animation and Wayland compositors keep committed buffers; uncomposited
-/// X11 servers do not and ask for a redraw when an uncovered window shows again.
-fn keeps_presented_frame() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        true
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::env::var_os("WAYLAND_DISPLAY").is_some()
-    }
+struct StagedFrame {
+    viewport: [f32; 2],
+    clear: wgpu::Color,
+    alpha: f32,
+    progress: f32,
+    progress_state: u32,
+    bg_gen: u64,
+    images_changed: bool,
+    pending_change: bool,
 }
 
-/// Mailbox where available: frames are paced by tron, never blocking on vsync.
-#[cfg(not(target_os = "macos"))]
-fn unsynced_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
-    if modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::Fifo }
-}
-
-/// Metal has no Mailbox. With Fifo, getting the next drawable blocks the main
-/// thread until the display's next refresh, which stalls input and live resizing
-/// by up to a frame. Immediate turns display sync off; windows still go through
-/// the compositor, so frames do not tear, and tron paces them to the display.
-#[cfg(target_os = "macos")]
-fn unsynced_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
-    if modes.contains(&wgpu::PresentMode::Immediate) { wgpu::PresentMode::Immediate } else { wgpu::PresentMode::Fifo }
-}
-
-/// `vsync`: Fifo, which every surface supports. Presenting then waits for the
-/// display's next refresh, which caps the frame rate to it and never tears, at
-/// the cost of blocking the main thread while it waits.
-fn present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
-    match vsync {
-        true if modes.contains(&wgpu::PresentMode::Fifo) => wgpu::PresentMode::Fifo,
-        _ => unsynced_mode(modes),
-    }
-}
-
-fn centered_padding(
+/// Surface-agnostic GPU terminal renderer.
+///
+/// Renders terminal cells, Kitty/Sixel images, [`ViewportTexture`] slots, and
+/// optional WGSL post-processing shaders into any caller-owned [`wgpu::TextureView`].
+pub struct TerminalRenderer {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
-    metrics: CellMetrics,
-    base_padding: [f32; 2],
+    srgb_output: bool,
+    cells: CellPipeline,
+    /// Space above the top padding covered by window decorations, such as a
+    /// transparent macOS title bar. The cells' padding includes it at the top only.
     top_inset: f32,
-    center: bool,
-) -> [f32; 2] {
-    if !center {
-        return [base_padding[0], base_padding[1] + top_inset];
-    }
-    let usable_w = (width as f32 - 2.0 * base_padding[0]).max(0.0);
-    let usable_h = (height as f32 - 2.0 * base_padding[1] - top_inset).max(0.0);
-    let cols = ((usable_w / metrics.width as f32) as usize).max(1);
-    let rows = ((usable_h / metrics.height as f32) as usize).max(1);
-    let extra_x = ((usable_w - cols as f32 * metrics.width as f32) * 0.5).max(0.0).floor();
-    let extra_y = ((usable_h - rows as f32 * metrics.height as f32) * 0.5).max(0.0).floor();
-    [base_padding[0] + extra_x, base_padding[1] + top_inset + extra_y]
+    /// Configured physical padding without `top_inset` or grid centering offset.
+    base_padding: [f32; 2],
+    /// Split remainder pixels evenly across opposite edges around the cell grid.
+    center_grid: bool,
+    /// Temporary snap override after submit/reset keys.
+    cursor_snap_forced: bool,
+    /// What the terminal was last drawn into a shader chain's input texture with,
+    /// see [`TerminalKey`]. `None` when it was drawn to the surface.
+    drawn_terminal: Option<TerminalKey>,
+    /// Lazily initialized on first Kitty/Sixel/background/viewport image use to speed up cold startup.
+    images: Option<ImagePipeline>,
+    post: PostChain,
+    /// The startup screen's own chain, after the user's shaders.
+    startup: PostChain,
+    startup_scene: u32,
+    startup_params: [f32; 4],
+    startup_frame: u32,
+    theme: Theme,
+    background: [u8; 3],
+    focused: bool,
+    started: Instant,
+    post_frame: u32,
+    /// Cursor rectangle of the last rendered frame and the one before its last change.
+    cursor: [f32; 4],
+    previous_cursor: [f32; 4],
+    /// Seconds since `started` when the cursor rectangle last changed.
+    cursor_change_time: f32,
+    /// Whether a frame drawn once cursor shaders finished animating is presented:
+    /// the effect's last image, which stays until the cursor moves again.
+    cursor_settled: bool,
+    /// Value of `time` when the target or cell size last changed.
+    resized_at: f32,
+    pipeline_cache: Option<PipelineCacheFile>,
+    device_lost: Arc<AtomicBool>,
+    compiler: Compiler,
+    /// The startup screen's shader was requested.
+    startup_enabled: bool,
+    progress: Progress,
 }
 
-/// Premultiplied output whenever possible, so opacity can change at runtime.
-#[cfg(not(target_os = "macos"))]
-fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], _opacity: f32) -> wgpu::CompositeAlphaMode {
-    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::Opaque]
-        .into_iter()
-        .find(|mode| modes.contains(mode))
-        .unwrap_or(modes[0])
-}
-
-/// Metal offers Opaque and PostMultiplied. PostMultiplied only marks the layer
-/// non-opaque, and Core Animation composites it as premultiplied, which matches
-/// the output. The window server has to blend non-opaque layers, so it is only
-/// used while the background is translucent.
-#[cfg(target_os = "macos")]
-fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], opacity: f32) -> wgpu::CompositeAlphaMode {
-    if opacity < 1.0 && modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
-        wgpu::CompositeAlphaMode::PostMultiplied
-    } else {
-        wgpu::CompositeAlphaMode::Opaque
-    }
-}
-
-impl Renderer {
-    /// Creates a renderer for a window. `padding` is in physical pixels.
-    pub async fn new(
-        target: impl Into<wgpu::SurfaceTarget<'static>> + wgpu::wgt::WgpuHasDisplayHandle + Clone,
-        width: u32,
-        height: u32,
-        metrics: CellMetrics,
-        padding: [f32; 2],
-        theme: Theme,
-    ) -> Result<Self, RenderError> {
-        let gpu = Gpu::for_window(target.clone()).await?;
-        Self::with_gpu(gpu, target, width, height, metrics, padding, theme)
-    }
-
-    /// Creates a renderer from a GPU initialized earlier, typically on a
-    /// background thread while the window was being created.
-    pub fn with_gpu(
+impl TerminalRenderer {
+    /// Creates a surface-agnostic renderer targeting textures of `format`.
+    /// `padding` is in physical pixels.
+    pub fn new(
         gpu: Gpu,
-        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         metrics: CellMetrics,
         padding: [f32; 2],
         theme: Theme,
-    ) -> Result<Self, RenderError> {
+    ) -> Self {
         let started = Instant::now();
+        let (width, height) = (width.max(1), height.max(1));
         let Gpu { instance, adapter, device, queue, mut pipeline_cache, device_lost, prebuilt } = gpu;
         let cache = pipeline_cache.as_ref().map(|c| &c.cache);
         let device_lost = device_lost.unwrap_or_else(|| {
@@ -628,43 +552,8 @@ impl Renderer {
             });
             lost
         });
-        let surface = instance.create_surface(target)?;
-        if !adapter.is_surface_supported(&surface) {
-            return Err(RenderError::Unsupported);
-        }
-        let caps = surface.get_capabilities(&adapter);
-        // 8-bit non-sRGB output blends text in gamma space like most terminals,
-        // which keeps glyph weight consistent across displays.
-        let preferred = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm];
-        let format = preferred
-            .into_iter()
-            .find(|f| caps.formats.contains(f))
-            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
-            .or_else(|| caps.formats.first().copied())
-            .ok_or(RenderError::Unsupported)?;
-        log::info!("surface format {format:?}, available {:?}", caps.formats);
-        let mut config =
-            surface.get_default_config(&adapter, width.max(1), height.max(1)).ok_or(RenderError::Unsupported)?;
-        config.format = format;
-        config.view_formats.clear();
-        let surface_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
-        if surface_copy_dst {
-            config.usage |= wgpu::TextureUsages::COPY_DST;
-        }
-        config.present_mode = present_mode(&caps.present_modes, false);
-        config.alpha_mode = alpha_mode(&caps.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
-        config.desired_maximum_frame_latency = 1;
-        surface.configure(&device, &config);
-        // While a window resizes, a frame of the old size stays at the top left
-        // instead of being stretched over the new size.
-        #[cfg(target_os = "macos")]
-        metal_layer(&surface, |layer| {
-            // SAFETY: a constant string defined by Core Animation.
-            layer.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityTopLeft });
-        });
-        log::debug!("gpu init: surface configured after {:?}", started.elapsed());
 
-        let effective = centered_padding(config.width, config.height, metrics, padding, 0.0, true);
+        let effective = centered_padding(width, height, metrics, padding, 0.0, true);
         let (cells, layouts) = match prebuilt {
             Some((pre_cells, pre_layouts)) if pre_cells.format == format => {
                 (CellPipeline::from_prebuilt(&device, pre_cells, metrics, effective), pre_layouts)
@@ -682,22 +571,20 @@ impl Renderer {
             cache.save();
         }
 
-        Ok(Self {
+        Self {
             top_inset: 0.0,
             base_padding: padding,
             center_grid: true,
             cursor_snap_forced: false,
             drawn_terminal: None,
-            presented: None,
-            keeps_presented_frame: keeps_presented_frame(),
-            surface_copy_dst,
             srgb_output: format.is_srgb(),
             instance,
             adapter,
-            surface,
             device,
             queue,
-            config,
+            format,
+            width,
+            height,
             cells,
             images: None,
             post,
@@ -716,29 +603,14 @@ impl Renderer {
             cursor_settled: true,
             resized_at: -1.0e6,
             pipeline_cache,
-            capture: None,
             device_lost,
-            alpha_modes: caps.alpha_modes,
-            present_modes: caps.present_modes,
-            vsync: false,
             compiler,
-            gpu_busy: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "macos")]
-            layer_opaque: None,
             startup_enabled: false,
             progress: Progress::Hidden,
-        })
+        }
     }
 
-    /// Whether the surface can show a translucent background.
-    pub fn supports_transparency(&self) -> bool {
-        alpha_mode(&self.alpha_modes, 0.0) != wgpu::CompositeAlphaMode::Opaque
-    }
-
-    /// True after the GPU device was lost. The renderer must be recreated.
-    /// This renderer's GPU, for the renderer of another window. Windows share one
-    /// instance and device: a second Vulkan instance torn down while the first
-    /// lives crashes some drivers, and one device is lighter.
+    /// Returns a shareable handle to this renderer's GPU device.
     pub fn gpu(&self) -> Gpu {
         Gpu {
             instance: self.instance.clone(),
@@ -751,24 +623,52 @@ impl Renderer {
         }
     }
 
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     fn ensure_images(&mut self) -> &mut ImagePipeline {
         let device = &self.device;
-        let format = self.config.format;
+        let format = self.format;
         let cache = self.pipeline_cache.as_ref().map(|c| &c.cache);
         self.images.get_or_insert_with(|| ImagePipeline::new(device, format, cache))
     }
 
-    /// True when the GPU has not yet completed the last submitted frame.
-    pub fn is_gpu_busy(&self) -> bool {
-        if !self.gpu_busy.load(Ordering::Acquire) {
+    /// Binds or removes an offscreen/external GPU texture (e.g. from `tron-3d`
+    /// or `DMA-BUF`/`IOSurface`) for a [`ViewportKey`] slot.
+    pub fn set_viewport_texture(&mut self, key: ViewportKey, texture: Option<ViewportTexture>) -> bool {
+        if texture.is_none() && self.images.is_none() {
             return false;
         }
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        self.gpu_busy.load(Ordering::Acquire)
+        let device = self.device.clone();
+        let changed = self.ensure_images().set_viewport_texture(&device, key, texture);
+        if changed {
+            self.drawn_terminal = None;
+        }
+        changed
     }
 
-    /// A reading of the renderer and the GPU for the inspector.
+    /// Updates the cell-anchored placements for offscreen/external GPU textures.
+    pub fn set_viewport_placements(&mut self, placements: Vec<ViewportPlacement>) -> bool {
+        if placements.is_empty() && self.images.is_none() {
+            return false;
+        }
+        let changed = self.ensure_images().set_viewport_placements(placements);
+        if changed {
+            self.drawn_terminal = None;
+        }
+        changed
+    }
+
     pub fn stats(&self) -> RenderStats {
+        self.stats_with_surface("Offscreen", "PreMultiplied")
+    }
+
+    fn stats_with_surface(&self, present_mode: &str, alpha_mode: &str) -> RenderStats {
         let info = self.adapter.get_info();
         RenderStats {
             backend: info.backend.to_string(),
@@ -777,10 +677,10 @@ impl Renderer {
                 true => info.driver.clone(),
                 false => format!("{} ({})", info.driver, info.driver_info),
             },
-            format: format!("{:?}", self.config.format),
-            present_mode: format!("{:?}", self.config.present_mode),
-            alpha_mode: format!("{:?}", self.config.alpha_mode),
-            surface: (self.config.width, self.config.height),
+            format: format!("{:?}", self.format),
+            present_mode: present_mode.to_owned(),
+            alpha_mode: alpha_mode.to_owned(),
+            surface: (self.width, self.height),
             quads: self.cells.instances(),
             image_quads: self.images.as_ref().map_or(0, ImagePipeline::instances),
             atlases: self.cells.atlases(),
@@ -876,7 +776,6 @@ impl Renderer {
         self.progress = progress;
     }
 
-    /// The progress as the shaders' uniforms hold it: the fraction and the state.
     fn progress_uniforms(&self) -> (f32, u32) {
         let (state, value) = match self.progress {
             Progress::Hidden => (0, None),
@@ -888,7 +787,6 @@ impl Renderer {
         (f32::from(value.unwrap_or(0)) / 100.0, state)
     }
 
-    /// Milliseconds since the renderer started, for fading glyphs in.
     fn clock_ms(&self) -> u32 {
         // Wraps after 49 days; fades compare clock values with wrapping subtraction.
         self.started.elapsed().as_millis() as u32
@@ -936,97 +834,48 @@ impl Renderer {
         let queue = self.queue.clone();
         let srgb = self.srgb_output;
         self.ensure_images().set_background(&device, &queue, image, srgb);
-        self.presented = None;
         self.drawn_terminal = None;
     }
 
-    /// Allows reading presented frames back. Returns false when the surface does not support it.
-    pub fn enable_capture(&mut self) -> bool {
-        self.config.usage |= wgpu::TextureUsages::COPY_SRC;
-        self.configure_surface();
-        true
-    }
-
-    /// Saves the next presented frame as a PNG file.
-    pub fn capture_next_frame(&mut self, path: PathBuf) {
-        self.capture = Some(path);
-    }
-
-    /// Releases transient GPU render targets and CPU row/shape caches while the
-    /// window is occluded, reclaiming VRAM and heap RAM for background windows.
+    /// Releases transient GPU render targets and CPU row/shape caches while
+    /// hidden, reclaiming VRAM and heap RAM.
     pub fn set_occluded(&mut self, occluded: bool) {
         if occluded {
             self.post.release_targets();
             self.startup.release_targets();
             self.cells.trim_caches();
             self.drawn_terminal = None;
-            self.presented = None;
         }
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// Resizes the logical render target in physical pixels. Returns whether the size changed.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         let (width, height) = (width.max(1), height.max(1));
-        if width == self.config.width && height == self.config.height {
-            return;
+        if width == self.width && height == self.height {
+            return false;
         }
         let old_grid = self.grid_size();
         self.resized_at = self.started.elapsed().as_secs_f32();
-        self.config.width = width;
-        self.config.height = height;
-        self.configure_surface();
+        self.width = width;
+        self.height = height;
         self.cells.set_padding(self.effective_padding(self.cells.metrics()));
         // Sub-cell pixel changes move the grid via `u.grid` without rebuilding rows or
-        // wiping `row_cache`; post/startup targets resize lazily on the next `render()`.
+        // wiping `row_cache`; post/startup targets resize lazily on the next render.
         if self.grid_size() != old_grid {
             self.cells.invalidate();
         }
+        true
     }
 
     fn effective_padding(&self, metrics: CellMetrics) -> [f32; 2] {
-        centered_padding(
-            self.config.width,
-            self.config.height,
-            metrics,
-            self.base_padding,
-            self.top_inset,
-            self.center_grid,
-        )
+        centered_padding(self.width, self.height, metrics, self.base_padding, self.top_inset, self.center_grid)
     }
 
-    fn configure_surface(&mut self) {
-        self.surface.configure(&self.device, &self.config);
-        self.presented = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.layer_opaque = None;
-        }
-    }
-
-    /// Updates `CAMetalLayer.opaque` without reconfiguring the surface so
-    /// WindowServer uses the fast opaque compositor path whenever the current
-    /// focused/unfocused opacity is 1.0.
-    fn sync_layer_opacity(&mut self, alpha: f32) {
-        #[cfg(target_os = "macos")]
-        {
-            let opaque = alpha >= 1.0;
-            if self.layer_opaque != Some(opaque) {
-                metal_layer(&self.surface, |layer| layer.setOpaque(opaque));
-                self.layer_opaque = Some(opaque);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = alpha;
-    }
-
-    pub fn size(&self) -> (u32, u32) {
-        (self.config.width, self.config.height)
-    }
-
-    /// Grid size in cells that fits the surface.
+    /// Grid size in cells that fits the current render target.
     pub fn grid_size(&self) -> (usize, usize) {
         let m = self.cells.metrics();
-        let usable_w = (self.config.width as f32 - 2.0 * self.base_padding[0]).max(0.0);
-        let usable_h = (self.config.height as f32 - 2.0 * self.base_padding[1] - self.top_inset).max(0.0);
+        let usable_w = (self.width as f32 - 2.0 * self.base_padding[0]).max(0.0);
+        let usable_h = (self.height as f32 - 2.0 * self.base_padding[1] - self.top_inset).max(0.0);
         (((usable_w / m.width as f32) as usize).max(1), ((usable_h / m.height as f32) as usize).max(1))
     }
 
@@ -1072,30 +921,13 @@ impl Renderer {
         &self.theme
     }
 
-    /// Turns display sync on or off. Off, tron paces frames itself and presenting
-    /// never blocks; on, the surface waits for the display's next refresh.
-    pub fn set_vsync(&mut self, vsync: bool) {
-        if vsync == self.vsync {
-            return;
-        }
-        self.vsync = vsync;
-        let mode = present_mode(&self.present_modes, vsync);
-        if mode != self.config.present_mode {
-            self.config.present_mode = mode;
-            self.configure_surface();
-            log::debug!("present mode {mode:?}");
-        }
-    }
-
-    pub fn set_theme(&mut self, theme: Theme) {
+    pub fn set_theme(&mut self, theme: Theme) -> bool {
         if theme != self.theme {
-            let alpha_mode = alpha_mode(&self.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
-            if alpha_mode != self.config.alpha_mode {
-                self.config.alpha_mode = alpha_mode;
-                self.configure_surface();
-            }
             self.theme = theme;
             self.cells.invalidate();
+            true
+        } else {
+            false
         }
     }
 
@@ -1103,7 +935,7 @@ impl Renderer {
     /// background; see [`Self::poll_shaders`]. The current chain keeps drawing
     /// until then. `animation`: `Some(true)` always redraw, `Some(false)` never, `None` auto.
     pub fn set_shaders(&mut self, shaders: &[PostShader], animation: Option<bool>) {
-        self.post.resize(&self.device, self.config.width, self.config.height);
+        self.post.resize(&self.device, self.width, self.height);
         self.post.request(&self.device, &self.compiler, USER_CHAIN, shaders, animation);
     }
 
@@ -1118,7 +950,7 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        self.startup.resize(&self.device, self.config.width, self.config.height);
+        self.startup.resize(&self.device, self.width, self.height);
         self.startup.request(&self.device, &self.compiler, STARTUP_CHAIN, &shaders, Some(true));
         enabled
     }
@@ -1196,7 +1028,7 @@ impl Renderer {
 
     /// Builds the frame from a terminal snapshot.
     pub fn prepare(&mut self, snapshot: &Snapshot, fonts: &mut FontSystem, focused: bool) {
-        let viewport = [self.config.width as f32, self.config.height as f32];
+        let viewport = [self.width as f32, self.height as f32];
         self.focused = focused;
         self.background = snapshot.palette.background;
         self.cells.set_clock(self.clock_ms());
@@ -1223,15 +1055,8 @@ impl Renderer {
         }
     }
 
-    /// Presents the prepared frame. `pre_present` runs immediately before
-    /// presenting to the surface, when a frame is actually committed (used by
-    /// winit on Wayland to request the compositor's next frame callback).
-    /// Returns false when no frame was presented, because the GPU is still
-    /// drawing the previous one or the surface is not ready; call again
-    /// shortly. A frame identical to the one on screen is not presented again,
-    /// and counts as presented.
-    pub fn render(&mut self, pre_present: impl FnOnce()) -> bool {
-        let viewport = [self.config.width as f32, self.config.height as f32];
+    fn stage_frame(&mut self) -> StagedFrame {
+        let viewport = [self.width as f32, self.height as f32];
         self.cells.set_clock(self.clock_ms());
         let cells_dirty = self.cells.has_pending_upload();
         let images_changed =
@@ -1240,7 +1065,6 @@ impl Renderer {
 
         let background = cells::to_rgba(self.background, self.srgb_output);
         let alpha = if self.focused { self.theme.opacity } else { self.theme.unfocused_opacity }.clamp(0.0, 1.0);
-        self.sync_layer_opacity(alpha);
         let clear = wgpu::Color {
             r: f64::from(background[0] * alpha),
             g: f64::from(background[1] * alpha),
@@ -1249,79 +1073,40 @@ impl Renderer {
         };
         let (progress, progress_state) = self.progress_uniforms();
         let bg_gen = self.images.as_ref().map_or(0, ImagePipeline::background_generation);
-        let presented = PresentedKey {
-            size: (self.config.width, self.config.height),
-            chains: (self.post.targets_revision(), self.startup.targets_revision()),
-            clear: [clear.r, clear.g, clear.b, clear.a].map(f64::to_bits),
-            focused: self.focused,
-            progress: [progress.to_bits(), progress_state],
-            background_image: bg_gen,
-        };
-        // Programs like btop rewrite the screen with what it already shows. Every
-        // present makes the window server composite the window again, which costs
-        // far more GPU time than drawing the terminal.
-        if self.keeps_presented_frame
-            && !pending_change
-            && self.capture.is_none()
-            && !self.is_animated()
-            && self.presented == Some(presented)
-        {
-            return true;
-        }
-        // An unfinished frame holds a drawable, and waiting for the next one would
-        // block the event loop for as long as a heavy shader takes. Skip instead.
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        let frame = if self.gpu_busy.load(Ordering::Acquire) {
-            None
-        } else {
-            match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame) => Some((frame, false)),
-                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some((frame, true)),
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    self.configure_surface();
-                    None
-                }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    log::error!("surface validation error");
-                    None
-                }
-            }
-        };
-        let Some((frame, reconfigure)) = frame else {
-            // Only invalidate cached terminal/presented state when new content was uploaded.
-            if images_changed {
-                self.presented = None;
-                self.drawn_terminal = None;
-            }
-            return false;
-        };
-        let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.post.resize(&self.device, self.config.width, self.config.height);
-        self.startup.resize(&self.device, self.config.width, self.config.height);
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        StagedFrame { viewport, clear, alpha, progress, progress_state, bg_gen, images_changed, pending_change }
+    }
+
+    fn encode_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        copy_dst_texture: Option<&wgpu::Texture>,
+        staged: &StagedFrame,
+    ) {
+        self.post.resize(&self.device, self.width, self.height);
+        self.startup.resize(&self.device, self.width, self.height);
         let cells_changed = self.cells.upload(&self.device, &self.queue);
-        let content_changed = cells_changed || images_changed;
+        let content_changed = cells_changed || staged.images_changed;
         // A shader chain keeps the rendered terminal in its input texture. When only an
         // animation moved, the shaders run on it again instead of every glyph being drawn.
         let chain = [&self.post, &self.startup].into_iter().find(|chain| chain.is_active());
         let key = chain.filter(|chain| chain.keeps_input()).map(|_| TerminalKey {
-            size: (self.config.width, self.config.height),
+            size: (self.width, self.height),
             chains: (self.post.targets_revision(), self.startup.targets_revision()),
-            clear: [clear.r, clear.g, clear.b, clear.a].map(f64::to_bits),
-            background_image: bg_gen,
+            clear: [staged.clear.r, staged.clear.g, staged.clear.b, staged.clear.a].map(f64::to_bits),
+            background_image: staged.bg_gen,
         });
         let reuse = key.is_some() && key == self.drawn_terminal && !content_changed;
         self.drawn_terminal = key;
         if !reuse {
-            let target = self.post.input_view().or(self.startup.input_view()).unwrap_or(&surface_view);
+            let target = self.post.input_view().or(self.startup.input_view()).unwrap_or(target_view);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("terminal"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(staged.clear), store: wgpu::StoreOp::Store },
                 })],
                 ..Default::default()
             });
@@ -1356,43 +1141,646 @@ impl Renderer {
         if self.post.is_active() || self.startup.is_active() {
             let m = self.cells.metrics();
             let mut uniforms = PostUniforms {
-                resolution: viewport,
+                resolution: staged.viewport,
                 time,
                 frame: self.post_frame,
                 cursor,
                 cell_size: [m.width as f32, m.height as f32],
                 focused: if self.focused { 1.0 } else { 0.0 },
                 _padding: 0.0,
-                background: [clear.r as f32, clear.g as f32, clear.b as f32, clear.a as f32],
+                background: [
+                    staged.clear.r as f32,
+                    staged.clear.g as f32,
+                    staged.clear.b as f32,
+                    staged.clear.a as f32,
+                ],
                 previous_cursor: self.previous_cursor,
                 cursor_change_time: self.cursor_change_time,
                 scene: 0,
-                progress,
-                progress_state,
+                progress: staged.progress,
+                progress_state: staged.progress_state,
                 params: [0.0; 4],
             };
             if self.post.is_active() {
-                let to_surface = !self.startup.is_active();
-                let output = self.startup.input_view().unwrap_or(&surface_view);
-                let copy_dst = (to_surface && self.surface_copy_dst).then_some(&frame.texture);
-                self.post.run(&self.queue, &mut encoder, output, copy_dst, &uniforms, reuse);
+                let to_target = !self.startup.is_active();
+                let output = self.startup.input_view().unwrap_or(target_view);
+                let copy_dst = to_target.then_some(copy_dst_texture).flatten();
+                self.post.run(&self.queue, encoder, output, copy_dst, &uniforms, reuse);
                 self.post_frame = self.post_frame.wrapping_add(1);
             }
             if self.startup.is_active() {
                 let startup_reuse = !self.post.is_active() && reuse;
-                let copy_dst = self.surface_copy_dst.then_some(&frame.texture);
                 uniforms.frame = self.startup_frame;
                 uniforms.scene = self.startup_scene;
                 uniforms.params = self.startup_params;
-                self.startup.run(&self.queue, &mut encoder, &surface_view, copy_dst, &uniforms, startup_reuse);
+                self.startup.run(&self.queue, encoder, target_view, copy_dst_texture, &uniforms, startup_reuse);
                 self.startup_frame = self.startup_frame.wrapping_add(1);
             }
         }
+    }
+
+    /// Encodes the prepared terminal frame (plus any active post-processing chain)
+    /// into a caller-provided [`wgpu::TextureView`].
+    ///
+    /// Pass `copy_dst_texture` if the target texture has `COPY_DST` usage and a
+    /// post-processing shader reads `previous(uv)` history directly from the target.
+    pub fn render_to_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        copy_dst_texture: Option<&wgpu::Texture>,
+    ) {
+        let staged = self.stage_frame();
+        self.encode_frame(encoder, target, copy_dst_texture, &staged);
+    }
+}
+
+/// Swapchain-backed window renderer wrapping [`TerminalRenderer`].
+pub struct SurfaceRenderer {
+    inner: TerminalRenderer,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    /// What the frame on screen was presented with. `None` when it is unknown, like
+    /// after the surface was configured, which discards the presented contents.
+    presented: Option<PresentedKey>,
+    /// True on compositors that retain the last committed buffer (macOS Core Animation,
+    /// Linux Wayland), allowing unchanged frames to skip presenting.
+    keeps_presented_frame: bool,
+    /// True when the surface supports `COPY_DST` for direct history blits.
+    surface_copy_dst: bool,
+    capture: Option<PathBuf>,
+    /// Alpha modes the surface supports.
+    alpha_modes: Vec<wgpu::CompositeAlphaMode>,
+    /// Present modes the surface supports.
+    present_modes: Vec<wgpu::PresentMode>,
+    /// `[window] vsync`: wait for the display's refresh when presenting.
+    vsync: bool,
+    /// The GPU has not finished the last submitted frame.
+    gpu_busy: Arc<AtomicBool>,
+    /// Last `CAMetalLayer.isOpaque` value set dynamically for effective opacity.
+    #[cfg(target_os = "macos")]
+    layer_opaque: Option<bool>,
+}
+
+/// Backwards-compatible alias for [`SurfaceRenderer`].
+pub type Renderer = SurfaceRenderer;
+
+/// Runs `f` with the Metal layer behind a surface.
+#[cfg(target_os = "macos")]
+fn metal_layer(surface: &wgpu::Surface<'_>, f: impl FnOnce(&objc2_quartz_core::CAMetalLayer)) {
+    // SAFETY: the layer is only configured here, never released or replaced.
+    match unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+        Some(surface) => f(&surface.render_layer().lock()),
+        None => log::debug!("surface has no Metal layer"),
+    }
+}
+
+/// Whether the window keeps showing the last presented frame until the next one.
+/// Core Animation and Wayland compositors keep committed buffers; uncomposited
+/// X11 servers do not and ask for a redraw when an uncovered window shows again.
+fn keeps_presented_frame() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+}
+
+/// Mailbox where available: frames are paced by tron, never blocking on vsync.
+#[cfg(not(target_os = "macos"))]
+fn unsynced_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::Fifo }
+}
+
+/// Metal has no Mailbox. With Fifo, getting the next drawable blocks the main
+/// thread until the display's next refresh, which stalls input and live resizing
+/// by up to a frame. Immediate turns display sync off; windows still go through
+/// the compositor, so frames do not tear, and tron paces them to the display.
+#[cfg(target_os = "macos")]
+fn unsynced_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if modes.contains(&wgpu::PresentMode::Immediate) { wgpu::PresentMode::Immediate } else { wgpu::PresentMode::Fifo }
+}
+
+/// `vsync`: Fifo, which every surface supports. Presenting then waits for the
+/// display's next refresh, which caps the frame rate to it and never tears, at
+/// the cost of blocking the main thread while it waits.
+fn present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
+    match vsync {
+        true if modes.contains(&wgpu::PresentMode::Fifo) => wgpu::PresentMode::Fifo,
+        _ => unsynced_mode(modes),
+    }
+}
+
+fn centered_padding(
+    width: u32,
+    height: u32,
+    metrics: CellMetrics,
+    base_padding: [f32; 2],
+    top_inset: f32,
+    center: bool,
+) -> [f32; 2] {
+    if !center {
+        return [base_padding[0], base_padding[1] + top_inset];
+    }
+    let usable_w = (width as f32 - 2.0 * base_padding[0]).max(0.0);
+    let usable_h = (height as f32 - 2.0 * base_padding[1] - top_inset).max(0.0);
+    let cols = ((usable_w / metrics.width as f32) as usize).max(1);
+    let rows = ((usable_h / metrics.height as f32) as usize).max(1);
+    let extra_x = ((usable_w - cols as f32 * metrics.width as f32) * 0.5).max(0.0).floor();
+    let extra_y = ((usable_h - rows as f32 * metrics.height as f32) * 0.5).max(0.0).floor();
+    [base_padding[0] + extra_x, base_padding[1] + top_inset + extra_y]
+}
+
+/// Premultiplied output whenever possible, so opacity can change at runtime.
+#[cfg(not(target_os = "macos"))]
+fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], _opacity: f32) -> wgpu::CompositeAlphaMode {
+    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::Opaque]
+        .into_iter()
+        .find(|mode| modes.contains(mode))
+        .unwrap_or(modes[0])
+}
+
+/// Metal offers Opaque and PostMultiplied. PostMultiplied only marks the layer
+/// non-opaque, and Core Animation composites it as premultiplied, which matches
+/// the output. The window server has to blend non-opaque layers, so it is only
+/// used while the background is translucent.
+#[cfg(target_os = "macos")]
+fn alpha_mode(modes: &[wgpu::CompositeAlphaMode], opacity: f32) -> wgpu::CompositeAlphaMode {
+    if opacity < 1.0 && modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        wgpu::CompositeAlphaMode::Opaque
+    }
+}
+
+impl SurfaceRenderer {
+    /// Creates a renderer for a window. `padding` is in physical pixels.
+    pub async fn new(
+        target: impl Into<wgpu::SurfaceTarget<'static>> + wgpu::wgt::WgpuHasDisplayHandle + Clone,
+        width: u32,
+        height: u32,
+        metrics: CellMetrics,
+        padding: [f32; 2],
+        theme: Theme,
+    ) -> Result<Self, RenderError> {
+        let gpu = Gpu::for_window(target.clone()).await?;
+        Self::with_gpu(gpu, target, width, height, metrics, padding, theme)
+    }
+
+    /// Creates a renderer from a GPU initialized earlier, typically on a
+    /// background thread while the window was being created.
+    pub fn with_gpu(
+        gpu: Gpu,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        metrics: CellMetrics,
+        padding: [f32; 2],
+        theme: Theme,
+    ) -> Result<Self, RenderError> {
+        let started = Instant::now();
+        let surface = gpu.instance.create_surface(target)?;
+        if !gpu.adapter.is_surface_supported(&surface) {
+            return Err(RenderError::Unsupported);
+        }
+        let caps = surface.get_capabilities(&gpu.adapter);
+        // 8-bit non-sRGB output blends text in gamma space like most terminals,
+        // which keeps glyph weight consistent across displays.
+        let preferred = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm];
+        let format = preferred
+            .into_iter()
+            .find(|f| caps.formats.contains(f))
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+            .or_else(|| caps.formats.first().copied())
+            .ok_or(RenderError::Unsupported)?;
+        log::info!("surface format {format:?}, available {:?}", caps.formats);
+        let mut config =
+            surface.get_default_config(&gpu.adapter, width.max(1), height.max(1)).ok_or(RenderError::Unsupported)?;
+        config.format = format;
+        config.view_formats.clear();
+        let surface_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
+        if surface_copy_dst {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
+        config.present_mode = present_mode(&caps.present_modes, false);
+        config.alpha_mode = alpha_mode(&caps.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
+        config.desired_maximum_frame_latency = 1;
+        surface.configure(&gpu.device, &config);
+        // While a window resizes, a frame of the old size stays at the top left
+        // instead of being stretched over the new size.
+        #[cfg(target_os = "macos")]
+        metal_layer(&surface, |layer| {
+            // SAFETY: a constant string defined by Core Animation.
+            layer.setContentsGravity(unsafe { objc2_quartz_core::kCAGravityTopLeft });
+        });
+        log::debug!("gpu init: surface configured after {:?}", started.elapsed());
+
+        let inner = TerminalRenderer::new(gpu, format, config.width, config.height, metrics, padding, theme);
+
+        Ok(Self {
+            inner,
+            surface,
+            config,
+            presented: None,
+            keeps_presented_frame: keeps_presented_frame(),
+            surface_copy_dst,
+            capture: None,
+            alpha_modes: caps.alpha_modes,
+            present_modes: caps.present_modes,
+            vsync: false,
+            gpu_busy: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "macos")]
+            layer_opaque: None,
+        })
+    }
+
+    /// Borrows the underlying surface-agnostic [`TerminalRenderer`].
+    pub fn terminal(&self) -> &TerminalRenderer {
+        &self.inner
+    }
+
+    /// Whether the surface can show a translucent background.
+    pub fn supports_transparency(&self) -> bool {
+        alpha_mode(&self.alpha_modes, 0.0) != wgpu::CompositeAlphaMode::Opaque
+    }
+
+    /// This renderer's GPU, for the renderer of another window. Windows share one
+    /// instance and device: a second Vulkan instance torn down while the first
+    /// lives crashes some drivers, and one device is lighter.
+    pub fn gpu(&self) -> Gpu {
+        self.inner.gpu()
+    }
+
+    /// True when the GPU has not yet completed the last submitted frame.
+    pub fn is_gpu_busy(&self) -> bool {
+        if !self.gpu_busy.load(Ordering::Acquire) {
+            return false;
+        }
+        let _ = self.inner.device.poll(wgpu::PollType::Poll);
+        self.gpu_busy.load(Ordering::Acquire)
+    }
+
+    /// A reading of the renderer and the GPU for the inspector.
+    pub fn stats(&self) -> RenderStats {
+        self.inner
+            .stats_with_surface(&format!("{:?}", self.config.present_mode), &format!("{:?}", self.config.alpha_mode))
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        self.inner.is_device_lost()
+    }
+
+    pub fn cursor_rect(&self) -> [f32; 4] {
+        self.inner.cursor_rect()
+    }
+
+    pub fn set_cursor_hidden(&mut self, hidden: bool) {
+        self.inner.set_cursor_hidden(hidden);
+    }
+
+    pub fn set_cursor_alpha(&mut self, alpha: f32) {
+        self.inner.set_cursor_alpha(alpha);
+    }
+
+    pub fn set_cursor_style(&mut self, smooth_ms: u32, beam_width: f32, underline_height: f32) {
+        self.inner.set_cursor_style(smooth_ms, beam_width, underline_height);
+    }
+
+    pub fn set_cursor_snap_forced(&mut self, forced: bool) {
+        self.inner.set_cursor_snap_forced(forced);
+    }
+
+    pub fn set_center_grid(&mut self, enabled: bool) {
+        self.inner.set_center_grid(enabled);
+    }
+
+    pub fn content_origin(&self) -> [f32; 2] {
+        self.inner.content_origin()
+    }
+
+    pub fn set_link_highlight(&mut self, highlight: Option<LinkHighlight>) {
+        self.inner.set_link_highlight(highlight);
+    }
+
+    pub fn set_overlays(&mut self, overlays: Vec<Overlay>) {
+        self.inner.set_overlays(overlays);
+    }
+
+    pub fn set_bidi(&mut self, enabled: bool) {
+        self.inner.set_bidi(enabled);
+    }
+
+    pub fn set_flash(&mut self, strength: f32) {
+        self.inner.set_flash(strength);
+    }
+
+    pub fn set_scrollbar(&mut self, scrollbar: Option<Scrollbar>) {
+        self.inner.set_scrollbar(scrollbar);
+    }
+
+    pub fn set_glow_line(&mut self, line: Option<GlowLine>) {
+        self.inner.set_glow_line(line);
+    }
+
+    pub fn set_progress_bar(&mut self, streaks: &[Streak]) {
+        self.inner.set_progress_bar(streaks);
+    }
+
+    pub fn set_fade_in(&mut self, ms: u32, allowed: bool) {
+        self.inner.set_fade_in(ms, allowed);
+    }
+
+    pub fn set_progress(&mut self, progress: Progress) {
+        self.inner.set_progress(progress);
+    }
+
+    pub fn set_edge_fade(&mut self, top: f32, bottom: f32) {
+        self.inner.set_edge_fade(top, bottom);
+    }
+
+    pub fn set_exit_marks(&mut self, enabled: bool) {
+        self.inner.set_exit_marks(enabled);
+    }
+
+    pub fn set_command_dividers(&mut self, enabled: bool) {
+        self.inner.set_command_dividers(enabled);
+    }
+
+    pub fn set_command_highlight(&mut self, enabled: bool) {
+        self.inner.set_command_highlight(enabled);
+    }
+
+    pub fn set_search_highlights(
+        &mut self,
+        highlights: Vec<tron_core::SelectionRange>,
+        current: Option<tron_core::SelectionRange>,
+    ) {
+        self.inner.set_search_highlights(highlights, current);
+    }
+
+    pub fn trigger_jump_pulse(&mut self, line: i64, cols: Option<(usize, usize)>) {
+        self.inner.trigger_jump_pulse(line, cols);
+    }
+
+    pub fn set_secure_input(&mut self, active: bool, card: Option<(usize, usize, usize, usize)>) {
+        self.inner.set_secure_input(active, card);
+    }
+
+    pub fn set_viewport_texture(&mut self, key: ViewportKey, texture: Option<ViewportTexture>) -> bool {
+        let changed = self.inner.set_viewport_texture(key, texture);
+        if changed {
+            self.presented = None;
+        }
+        changed
+    }
+
+    pub fn set_viewport_placements(&mut self, placements: Vec<ViewportPlacement>) -> bool {
+        let changed = self.inner.set_viewport_placements(placements);
+        if changed {
+            self.presented = None;
+        }
+        changed
+    }
+
+    pub fn set_background_image(&mut self, image: Option<BackgroundImageData>) {
+        if image.is_none() && self.inner.images.is_none() {
+            return;
+        }
+        self.inner.set_background_image(image);
+        self.presented = None;
+    }
+
+    /// Allows reading presented frames back. Returns false when the surface does not support it.
+    pub fn enable_capture(&mut self) -> bool {
+        self.config.usage |= wgpu::TextureUsages::COPY_SRC;
+        self.configure_surface();
+        true
+    }
+
+    /// Saves the next presented frame as a PNG file.
+    pub fn capture_next_frame(&mut self, path: PathBuf) {
+        self.capture = Some(path);
+    }
+
+    /// Releases transient GPU render targets and CPU row/shape caches while the
+    /// window is occluded, reclaiming VRAM and heap RAM for background windows.
+    pub fn set_occluded(&mut self, occluded: bool) {
+        self.inner.set_occluded(occluded);
+        if occluded {
+            self.presented = None;
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if width == self.config.width && height == self.config.height {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.configure_surface();
+        self.inner.resize(width, height);
+    }
+
+    fn configure_surface(&mut self) {
+        self.surface.configure(&self.inner.device, &self.config);
+        self.presented = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.layer_opaque = None;
+        }
+    }
+
+    /// Updates `CAMetalLayer.opaque` without reconfiguring the surface so
+    /// WindowServer uses the fast opaque compositor path whenever the current
+    /// focused/unfocused opacity is 1.0.
+    fn sync_layer_opacity(&mut self, alpha: f32) {
+        #[cfg(target_os = "macos")]
+        {
+            let opaque = alpha >= 1.0;
+            if self.layer_opaque != Some(opaque) {
+                metal_layer(&self.surface, |layer| layer.setOpaque(opaque));
+                self.layer_opaque = Some(opaque);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = alpha;
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.inner.size()
+    }
+
+    pub fn grid_size(&self) -> (usize, usize) {
+        self.inner.grid_size()
+    }
+
+    pub fn set_padding(&mut self, padding: [f32; 2], top_inset: f32) {
+        self.inner.set_padding(padding, top_inset);
+    }
+
+    pub fn cell_at(&self, x: f64, y: f64) -> (usize, usize) {
+        self.inner.cell_at(x, y)
+    }
+
+    pub fn set_scroll_offset(&mut self, pixels: f32) {
+        self.inner.set_scroll_offset(pixels);
+    }
+
+    pub fn cell_height(&self) -> f32 {
+        self.inner.cell_height()
+    }
+
+    pub fn set_metrics(&mut self, metrics: CellMetrics, padding: [f32; 2]) {
+        self.inner.set_metrics(metrics, padding);
+    }
+
+    pub fn theme(&self) -> &Theme {
+        self.inner.theme()
+    }
+
+    pub fn set_vsync(&mut self, vsync: bool) {
+        if vsync == self.vsync {
+            return;
+        }
+        self.vsync = vsync;
+        let mode = present_mode(&self.present_modes, vsync);
+        if mode != self.config.present_mode {
+            self.config.present_mode = mode;
+            self.configure_surface();
+            log::debug!("present mode {mode:?}");
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        if theme != self.inner.theme {
+            let alpha_mode = alpha_mode(&self.alpha_modes, theme.opacity.min(theme.unfocused_opacity));
+            if alpha_mode != self.config.alpha_mode {
+                self.config.alpha_mode = alpha_mode;
+                self.configure_surface();
+            }
+            self.inner.set_theme(theme);
+        }
+    }
+
+    pub fn set_shaders(&mut self, shaders: &[PostShader], animation: Option<bool>) {
+        self.inner.set_shaders(shaders, animation);
+    }
+
+    pub fn set_startup_shader(&mut self, enabled: bool) -> bool {
+        self.inner.set_startup_shader(enabled)
+    }
+
+    pub fn set_shader_notify(&self, notify: impl Fn() + Send + 'static) {
+        self.inner.set_shader_notify(notify);
+    }
+
+    pub fn warm_shaders(&self, shaders: Vec<PostShader>) {
+        self.inner.warm_shaders(shaders);
+    }
+
+    pub fn poll_shaders(&mut self) -> InstalledShaders {
+        self.inner.poll_shaders()
+    }
+
+    pub fn set_startup_params(&mut self, scene: u32, params: [f32; 4]) {
+        self.inner.set_startup_params(scene, params);
+    }
+
+    pub fn startup_params(&self) -> (u32, [f32; 4]) {
+        self.inner.startup_params()
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.inner.is_animated()
+    }
+
+    pub fn has_ambient_animation(&self) -> bool {
+        self.inner.has_ambient_animation()
+    }
+
+    pub fn has_smooth_animation(&self) -> bool {
+        self.inner.has_smooth_animation()
+    }
+
+    pub fn next_blink_wake(&self, now: Instant) -> Option<Instant> {
+        self.inner.next_blink_wake(now)
+    }
+
+    pub fn prepare(&mut self, snapshot: &Snapshot, fonts: &mut FontSystem, focused: bool) {
+        self.inner.prepare(snapshot, fonts, focused);
+    }
+
+    /// Presents the prepared frame. `pre_present` runs immediately before
+    /// presenting to the surface, when a frame is actually committed (used by
+    /// winit on Wayland to request the compositor's next frame callback).
+    /// Returns false when no frame was presented, because the GPU is still
+    /// drawing the previous one or the surface is not ready; call again
+    /// shortly. A frame identical to the one on screen is not presented again,
+    /// and counts as presented.
+    pub fn render(&mut self, pre_present: impl FnOnce()) -> bool {
+        let staged = self.inner.stage_frame();
+        self.sync_layer_opacity(staged.alpha);
+        let presented = PresentedKey {
+            size: (self.config.width, self.config.height),
+            chains: (self.inner.post.targets_revision(), self.inner.startup.targets_revision()),
+            clear: [staged.clear.r, staged.clear.g, staged.clear.b, staged.clear.a].map(f64::to_bits),
+            focused: self.inner.focused,
+            progress: [staged.progress.to_bits(), staged.progress_state],
+            background_image: staged.bg_gen,
+        };
+        // Programs like btop rewrite the screen with what it already shows. Every
+        // present makes the window server composite the window again, which costs
+        // far more GPU time than drawing the terminal.
+        if self.keeps_presented_frame
+            && !staged.pending_change
+            && self.capture.is_none()
+            && !self.inner.is_animated()
+            && self.presented == Some(presented)
+        {
+            return true;
+        }
+        // An unfinished frame holds a drawable, and waiting for the next one would
+        // block the event loop for as long as a heavy shader takes. Skip instead.
+        let _ = self.inner.device.poll(wgpu::PollType::Poll);
+        let frame = if self.gpu_busy.load(Ordering::Acquire) {
+            None
+        } else {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame) => Some((frame, false)),
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some((frame, true)),
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => None,
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    self.configure_surface();
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    log::error!("surface validation error");
+                    None
+                }
+            }
+        };
+        let Some((frame, reconfigure)) = frame else {
+            // Only invalidate cached terminal/presented state when new content was uploaded.
+            if staged.images_changed {
+                self.presented = None;
+                self.inner.drawn_terminal = None;
+            }
+            return false;
+        };
+        let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder =
+            self.inner.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let copy_dst = self.surface_copy_dst.then_some(&frame.texture);
+        self.inner.encode_frame(&mut encoder, &surface_view, copy_dst, &staged);
         let capture = self.capture.take().map(|path| {
             let (width, height) = (self.config.width, self.config.height);
             let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let padded = (4 * width).div_ceil(align) * align;
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let buffer = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("capture"),
                 size: u64::from(padded) * u64::from(height),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -1412,10 +1800,10 @@ impl Renderer {
             );
             (path, buffer, padded)
         });
-        self.queue.submit([encoder.finish()]);
+        self.inner.queue.submit([encoder.finish()]);
         self.gpu_busy.store(true, Ordering::Release);
         let busy = self.gpu_busy.clone();
-        self.queue.on_submitted_work_done(move || busy.store(false, Ordering::Release));
+        self.inner.queue.on_submitted_work_done(move || busy.store(false, Ordering::Release));
         if let Some((path, buffer, padded)) = capture {
             match self.save_capture(&buffer, padded, &path) {
                 Ok(()) => log::info!("saved frame to {}", path.display()),
@@ -1423,7 +1811,7 @@ impl Renderer {
             }
         }
         pre_present();
-        self.queue.present(frame);
+        self.inner.queue.present(frame);
         self.presented = Some(presented);
         if reconfigure {
             self.configure_surface();
@@ -1438,7 +1826,7 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        self.inner.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
         receiver.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
         let format = self.config.format;

@@ -1,4 +1,6 @@
-//! Images: kitty graphics protocol placements, Unicode placeholders and Sixel.
+//! Images and offscreen/external GPU viewports: Kitty graphics protocol
+//! placements, Unicode placeholders, Sixel, and cell-anchored [`ViewportTexture`]
+//! slots (used by `tron-3d` and external GPU surfaces).
 
 use std::mem::size_of;
 
@@ -22,12 +24,60 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
     2 => Float32x4,
 ];
 
-/// Where images are drawn relative to cells.
+/// Where images and GPU viewports are drawn relative to cells.
 #[derive(Copy, Clone)]
 pub enum Layer {
     BelowBackground = 0,
     BelowText = 1,
     AboveText = 2,
+}
+
+/// Namespace distinguishing different producers of [`ViewportTexture`] slots.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ViewportNamespace {
+    /// Rendered by `tron-3d` (`T3` protocol).
+    Scene3d,
+    /// Imported external zero-copy GPU surface (`DMA-BUF` / `IOSurface`).
+    External,
+}
+
+/// Identifies a cell-anchored GPU viewport slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ViewportKey {
+    pub namespace: ViewportNamespace,
+    pub asset_id: u32,
+    pub placement_id: u32,
+}
+
+/// A cell-anchored rectangle for an offscreen or external GPU texture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewportPlacement {
+    pub key: ViewportKey,
+    /// Absolute line of the top edge (same coordinate space as `Snapshot::top_line`).
+    pub line: i64,
+    pub col: usize,
+    /// Size in terminal cells.
+    pub cols: u32,
+    pub rows: u32,
+    /// Sub-cell pixel offset inside the top-left cell.
+    pub offset_x: u32,
+    pub offset_y: u32,
+    /// Kitty-compatible z-index (`< BELOW_BACKGROUND_Z` below bg, `< 0` below text, `>= 0` above text).
+    pub z: i32,
+    /// True when this placement lives on the alternate screen.
+    pub alt_screen: bool,
+    /// Normalized UV rectangle `[u0, v0, u1, v1]` (typically `[0.0, 0.0, 1.0, 1.0]`).
+    pub uv: [f32; 4],
+}
+
+/// A GPU texture bound into a [`ViewportKey`] slot.
+///
+/// Textures are composited with premultiplied alpha blending.
+pub struct ViewportTexture {
+    pub view: wgpu::TextureView,
+    pub size: [u32; 2],
+    /// Monotonically increasing revision; unchanged `(generation, size)` skips bind-group rebuilds.
+    pub generation: u64,
 }
 
 /// How a background image is fitted to the viewport.
@@ -92,9 +142,22 @@ struct GpuImage {
     bind_group: wgpu::BindGroup,
 }
 
+struct GpuViewportTexture {
+    generation: u64,
+    size: [u32; 2],
+    bind_group: wgpu::BindGroup,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum QuadSource {
+    Image(u32),
+    Viewport(ViewportKey),
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct PreparedKey {
     graphics_generation: u64,
+    viewport_generation: u64,
     top_line: i64,
     alt_screen: bool,
     cell_size: [u32; 2],
@@ -109,18 +172,31 @@ pub struct ImagePipeline {
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
     textures: HashMap<u32, GpuImage>,
+    viewport_textures: HashMap<ViewportKey, GpuViewportTexture>,
+    viewport_placements: Vec<ViewportPlacement>,
+    viewport_generation: u64,
     instances: Vec<ImageInstance>,
     uploaded_instances: Vec<ImageInstance>,
     uploaded_viewport: Option<[f32; 2]>,
     uploaded_bg: Option<([f32; 2], u64)>,
     last_prepared: Option<PreparedKey>,
-    layers: [Vec<(u32, u32)>; 3],
+    layers: [Vec<(QuadSource, u32)>; 3],
     buffer: wgpu::Buffer,
     capacity: usize,
     scratch: Vec<u8>,
     background: Option<BackgroundImage>,
     background_generation: u64,
     textures_updated: bool,
+}
+
+fn layer_for_z(z: i32) -> Layer {
+    if z < BELOW_BACKGROUND_Z {
+        Layer::BelowBackground
+    } else if z < 0 {
+        Layer::BelowText
+    } else {
+        Layer::AboveText
+    }
 }
 
 impl ImagePipeline {
@@ -219,6 +295,9 @@ impl ImagePipeline {
             uniforms,
             sampler,
             textures: HashMap::default(),
+            viewport_textures: HashMap::default(),
+            viewport_placements: Vec::new(),
+            viewport_generation: 0,
             instances: Vec::new(),
             uploaded_instances: Vec::new(),
             uploaded_viewport: None,
@@ -236,6 +315,60 @@ impl ImagePipeline {
 
     pub fn background_generation(&self) -> u64 {
         self.background_generation
+    }
+
+    /// Binds or removes an offscreen/external GPU texture for `key`.
+    /// Returns true if the bound texture changed.
+    pub fn set_viewport_texture(
+        &mut self,
+        device: &wgpu::Device,
+        key: ViewportKey,
+        texture: Option<ViewportTexture>,
+    ) -> bool {
+        match texture {
+            Some(tex) => {
+                if self
+                    .viewport_textures
+                    .get(&key)
+                    .is_some_and(|g| g.generation == tex.generation && g.size == tex.size)
+                {
+                    return false;
+                }
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("viewport texture"),
+                    layout: &self.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&tex.view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    ],
+                });
+                self.viewport_textures
+                    .insert(key, GpuViewportTexture { generation: tex.generation, size: tex.size, bind_group });
+                self.viewport_generation = self.viewport_generation.wrapping_add(1);
+                self.textures_updated = true;
+                true
+            }
+            None => {
+                if self.viewport_textures.remove(&key).is_some() {
+                    self.viewport_generation = self.viewport_generation.wrapping_add(1);
+                    self.textures_updated = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Replaces the list of cell-anchored GPU viewport placements.
+    /// Returns true if placements changed.
+    pub fn set_viewport_placements(&mut self, placements: Vec<ViewportPlacement>) -> bool {
+        if self.viewport_placements == placements {
+            return false;
+        }
+        self.viewport_placements = placements;
+        self.viewport_generation = self.viewport_generation.wrapping_add(1);
+        true
     }
 
     pub fn set_background(
@@ -316,6 +449,7 @@ impl ImagePipeline {
         let any_damaged = has_virtual && snapshot.damaged.iter().any(|&d| d);
         let prep_key = PreparedKey {
             graphics_generation: snapshot.graphics_generation,
+            viewport_generation: self.viewport_generation,
             top_line: snapshot.top_line,
             alt_screen: snapshot.alt_screen,
             cell_size: [metrics.width, metrics.height],
@@ -332,56 +466,95 @@ impl ImagePipeline {
         }
         let images = &snapshot.images;
         self.textures.retain(|id, _| images.contains_key(id));
-        if snapshot.placements.is_empty() {
+        if snapshot.placements.is_empty() && self.viewport_placements.is_empty() {
             return;
         }
         let (cell_w, cell_h) = (metrics.width as f32, metrics.height as f32);
 
-        // Placements drawn at a grid position.
+        // Placements drawn at a grid position (both Kitty/Sixel 2D images and GPU viewports),
+        // ordered deterministically by z-index across both sources.
         let top = snapshot.top_line;
         let rows = snapshot.rows() as i64;
-        let mut placements: Vec<_> = snapshot
-            .placements
-            .iter()
-            .filter(|p| !p.virtual_placement && p.alt_screen == snapshot.alt_screen)
-            .filter(|p| p.line + i64::from(p.rows) > top && p.line < top + rows)
-            .collect();
-        placements.sort_by_key(|p| (p.z, p.image_id, p.placement_id));
-        for placement in placements {
-            let Some(image) = images.get(&placement.image_id) else { continue };
-            self.ensure_texture(device, queue, image, srgb);
-            let [sx, sy, sw, sh] = placement.source;
-            let (width, height) = if let Some([w, h]) = placement.pixel_size {
-                (w as f32, h as f32)
-            } else if placement.scaled {
-                (
-                    placement.cols as f32 * cell_w - placement.offset_x as f32,
-                    placement.rows as f32 * cell_h - placement.offset_y as f32,
-                )
-            } else {
-                (sw as f32, sh as f32)
-            };
-            let row = (placement.line - top) as f32;
-            let (iw, ih) = (image.width.max(1) as f32, image.height.max(1) as f32);
-            let layer = if placement.z < BELOW_BACKGROUND_Z {
-                Layer::BelowBackground
-            } else if placement.z < 0 {
-                Layer::BelowText
-            } else {
-                Layer::AboveText
-            };
-            self.push(
-                layer,
-                image.id,
-                ImageInstance {
-                    pos: [
-                        padding[0] + placement.col as f32 * cell_w + placement.offset_x as f32,
-                        padding[1] + row * cell_h + placement.offset_y as f32,
-                    ],
-                    size: [width, height],
-                    uv: [sx as f32 / iw, sy as f32 / ih, (sx + sw) as f32 / iw, (sy + sh) as f32 / ih],
-                },
-            );
+        enum GridQuad<'a> {
+            Image(&'a tron_core::Placement),
+            Viewport(usize),
+        }
+        let mut grid_quads: Vec<(i32, u8, u32, u32, GridQuad<'_>)> = Vec::new();
+        for p in &snapshot.placements {
+            if !p.virtual_placement
+                && p.alt_screen == snapshot.alt_screen
+                && p.line + i64::from(p.rows) > top
+                && p.line < top + rows
+            {
+                grid_quads.push((p.z, 0, p.image_id, p.placement_id, GridQuad::Image(p)));
+            }
+        }
+        for (idx, vp) in self.viewport_placements.iter().enumerate() {
+            if vp.alt_screen == snapshot.alt_screen
+                && vp.line + i64::from(vp.rows) > top
+                && vp.line < top + rows
+                && self.viewport_textures.contains_key(&vp.key)
+            {
+                grid_quads.push((vp.z, 1, vp.key.asset_id, vp.key.placement_id, GridQuad::Viewport(idx)));
+            }
+        }
+        grid_quads.sort_by_key(|&(z, kind, asset_id, placement_id, _)| (z, kind, asset_id, placement_id));
+        for (_, _, _, _, quad) in grid_quads {
+            match quad {
+                GridQuad::Image(placement) => {
+                    let Some(image) = images.get(&placement.image_id) else { continue };
+                    self.ensure_texture(device, queue, image, srgb);
+                    let [sx, sy, sw, sh] = placement.source;
+                    let (width, height) = if let Some([w, h]) = placement.pixel_size {
+                        (w as f32, h as f32)
+                    } else if placement.scaled {
+                        (
+                            placement.cols as f32 * cell_w - placement.offset_x as f32,
+                            placement.rows as f32 * cell_h - placement.offset_y as f32,
+                        )
+                    } else {
+                        (sw as f32, sh as f32)
+                    };
+                    let row = (placement.line - top) as f32;
+                    let (iw, ih) = (image.width.max(1) as f32, image.height.max(1) as f32);
+                    self.push(
+                        layer_for_z(placement.z),
+                        QuadSource::Image(image.id),
+                        ImageInstance {
+                            pos: [
+                                padding[0] + placement.col as f32 * cell_w + placement.offset_x as f32,
+                                padding[1] + row * cell_h + placement.offset_y as f32,
+                            ],
+                            size: [width, height],
+                            uv: [sx as f32 / iw, sy as f32 / ih, (sx + sw) as f32 / iw, (sy + sh) as f32 / ih],
+                        },
+                    );
+                }
+                GridQuad::Viewport(idx) => {
+                    let (line, col, cols, rows, offset_x, offset_y, z, key, uv) = {
+                        let vp = &self.viewport_placements[idx];
+                        (vp.line, vp.col, vp.cols, vp.rows, vp.offset_x, vp.offset_y, vp.z, vp.key, vp.uv)
+                    };
+                    let row = (line - top) as f32;
+                    let width = (cols as f32 * cell_w - offset_x as f32).max(0.0);
+                    let height = (rows as f32 * cell_h - offset_y as f32).max(0.0);
+                    if width <= 0.0 || height <= 0.0 {
+                        continue;
+                    }
+                    self.push(
+                        layer_for_z(z),
+                        QuadSource::Viewport(key),
+                        ImageInstance {
+                            pos: [
+                                padding[0] + col as f32 * cell_w + offset_x as f32,
+                                padding[1] + row * cell_h + offset_y as f32,
+                            ],
+                            size: [width, height],
+                            uv,
+                        },
+                    );
+                }
+            }
         }
 
         // Unicode placeholders: each cell shows one tile of a virtual placement.
@@ -434,7 +607,7 @@ impl ImagePipeline {
                 let v = |py: f32| (sy as f32 + (py - origin_y) / scale) / ih;
                 self.push(
                     Layer::AboveText,
-                    image.id,
+                    QuadSource::Image(image.id),
                     ImageInstance {
                         pos: [
                             padding[0] + x as f32 * cell_w + (x0 - cell_x),
@@ -448,8 +621,8 @@ impl ImagePipeline {
         }
     }
 
-    fn push(&mut self, layer: Layer, image: u32, instance: ImageInstance) {
-        self.layers[layer as usize].push((image, self.instances.len() as u32));
+    fn push(&mut self, layer: Layer, source: QuadSource, instance: ImageInstance) {
+        self.layers[layer as usize].push((source, self.instances.len() as u32));
         self.instances.push(instance);
     }
 
@@ -517,7 +690,7 @@ impl ImagePipeline {
         self.textures_updated = true;
     }
 
-    /// Image quads in the prepared frame.
+    /// Image and viewport quads in the prepared frame.
     pub fn instances(&self) -> usize {
         self.instances.len()
     }
@@ -575,15 +748,19 @@ impl ImagePipeline {
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         let mut start = 0;
-        // Consecutive instances of the same image share one draw call.
+        // Consecutive instances of the same image or viewport share one draw call.
         while start < items.len() {
-            let image = items[start].0;
+            let source = items[start].0;
             let mut end = start + 1;
-            while end < items.len() && items[end].0 == image && items[end].1 == items[end - 1].1 + 1 {
+            while end < items.len() && items[end].0 == source && items[end].1 == items[end - 1].1 + 1 {
                 end += 1;
             }
-            if let Some(gpu) = self.textures.get(&image) {
-                pass.set_bind_group(1, &gpu.bind_group, &[]);
+            let bind_group = match source {
+                QuadSource::Image(id) => self.textures.get(&id).map(|g| &g.bind_group),
+                QuadSource::Viewport(key) => self.viewport_textures.get(&key).map(|g| &g.bind_group),
+            };
+            if let Some(bind_group) = bind_group {
+                pass.set_bind_group(1, bind_group, &[]);
                 pass.draw(0..4, items[start].1..items[end - 1].1 + 1);
             }
             start = end;

@@ -5,12 +5,10 @@ mod cli;
 mod clipboard;
 mod harness;
 mod helpers;
-mod input;
 mod launcher;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
-mod mouse;
 mod panel;
 mod terminfo;
 mod tmux_control;
@@ -29,7 +27,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use libtron::winit_adapter::{input, mouse};
+use parking_lot::{Mutex, MutexGuard};
 use winit::application::ApplicationHandler;
 use winit::cursor::CursorIcon;
 use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
@@ -53,7 +52,7 @@ use tron_core::{
 };
 use tron_font::FontSystem;
 use tron_inspect::Inspector;
-use tron_pty::{Pty, SpawnOptions};
+use tron_pty::{Pty, PtyPipe, SpawnOptions, SyncHandoff};
 use tron_render::{
     BackgroundImageData, BackgroundImageFit, GlowLine, Gpu, LinkHighlight, Overlay, PostShader, Renderer, Scrollbar,
     Streak, Theme,
@@ -330,59 +329,6 @@ fn seed_terminal_config(term: &mut Terminal, config: &Config, paths: Option<&Pat
     term.set_ambiguous_width(config.font.ambiguous_width);
     let limit = config.images.memory_limit as usize * 1024 * 1024;
     term.graphics_mut().set_limits(limit, config.images.file_transfer);
-}
-
-/// State shared between the UI thread and the pty reader and parser threads.
-/// Coordinates a tear-free snapshot boundary when the UI needs a frame while
-/// the PTY parser is inside a continuous `?2026h ... ?2026l` stream (such as
-/// rapid tmux copy-mode scrolling).
-#[derive(Default)]
-struct SyncHandoff {
-    want_boundary: AtomicBool,
-    state: Mutex<SyncHandoffState>,
-    boundary_ready: Condvar,
-    snapshot_done: Condvar,
-}
-
-#[derive(Default)]
-struct SyncHandoffState {
-    paused: bool,
-    ui_waiting: bool,
-}
-
-impl SyncHandoff {
-    fn begin_wait(&self) {
-        let mut state = self.state.lock();
-        state.ui_waiting = true;
-        self.want_boundary.store(true, Ordering::Release);
-    }
-
-    fn wait_for_boundary(&self, timeout: Duration) {
-        let mut state = self.state.lock();
-        if !state.paused {
-            let _ = self.boundary_ready.wait_for(&mut state, timeout);
-        }
-    }
-
-    fn finish_wait(&self) {
-        let mut state = self.state.lock();
-        state.ui_waiting = false;
-        state.paused = false;
-        self.want_boundary.store(false, Ordering::Release);
-        self.snapshot_done.notify_one();
-    }
-
-    fn yield_at_boundary(&self, timeout: Duration) -> bool {
-        let mut state = self.state.lock();
-        if state.ui_waiting {
-            state.paused = true;
-            self.boundary_ready.notify_one();
-            let result = self.snapshot_done.wait_for(&mut state, timeout);
-            state.paused = false;
-            return !result.timed_out();
-        }
-        true
-    }
 }
 
 /// Pads an atomic field onto its own cache line so hot producer/consumer
@@ -1997,7 +1943,7 @@ impl App {
                 } else if session.search.is_some() || session.palette.is_some() {
                     return;
                 }
-                let mods = input::Mods::new(session.key_modifiers(&event), session.hyper, false);
+                let mods = input::mods_from_winit(session.key_modifiers(&event), session.hyper, false);
                 let encoded = if let Some(pane_term) = session.tmux_control.as_ref().and_then(|c| c.active_pane_term())
                 {
                     let key_modes = input::KeyModes {
@@ -5439,27 +5385,6 @@ fn spawn_writer(mut writer: File, shared: Arc<Shared>) -> io::Result<mpsc::Sende
     Ok(sender)
 }
 
-/// Bytes read from the pty that the parser has not taken yet.
-#[derive(Default)]
-struct Inbox {
-    bytes: Vec<u8>,
-    /// The pty closed; nothing more will arrive.
-    closed: bool,
-    /// True while `pty-parser` is blocked in `filled.wait*`, avoiding redundant futex wakes.
-    parser_waiting: bool,
-    /// True while `pty-reader` is blocked in `drained.wait`, avoiding redundant futex wakes.
-    reader_waiting: bool,
-}
-
-#[derive(Default)]
-struct Pipe {
-    inbox: Mutex<Inbox>,
-    /// Signalled when bytes arrive or the pty closes.
-    filled: Condvar,
-    /// Signalled when the parser took the bytes.
-    drained: Condvar,
-}
-
 /// Starts two threads: one reads the pty, the other parses what it read.
 ///
 /// The kernel holds only about 4 KiB of pty output, and the shell's writes wait
@@ -5548,7 +5473,7 @@ fn spawn_reader(
     proxy: WakeProxy,
     responses: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
-    let pipe = Arc::new(Pipe::default());
+    let pipe = Arc::new(PtyPipe::default());
     let parser_pipe = pipe.clone();
     let parser_shared = shared.clone();
     thread::Builder::new().name("pty-parser".into()).spawn(move || {
@@ -5557,25 +5482,7 @@ fn spawn_reader(
         let (pipe, shared) = (parser_pipe, parser_shared);
         let mut parser = Parser::new();
         let mut batch = Vec::new();
-        loop {
-            let wake_reader = {
-                let mut inbox = pipe.inbox.lock();
-                while inbox.bytes.is_empty() && !inbox.closed {
-                    inbox.parser_waiting = true;
-                    pipe.filled.wait(&mut inbox);
-                    inbox.parser_waiting = false;
-                }
-                if inbox.bytes.is_empty() {
-                    break;
-                }
-                std::mem::swap(&mut batch, &mut inbox.bytes);
-                let wake = inbox.reader_waiting;
-                inbox.reader_waiting = false;
-                wake
-            };
-            if wake_reader {
-                pipe.drained.notify_one();
-            }
+        while pipe.take(&mut batch) {
             // Interactive typing echoes (e.g. fish/zsh syntax highlighting or vim
             // cursor updates) wake immediately without waiting through PTY_COALESCE.
             let interactive_echo = shared.fast_wake.load(Ordering::Relaxed)
@@ -5594,7 +5501,7 @@ fn spawn_reader(
                         let reply = {
                             let mut term = shared.term.lock();
                             let was_sync = term.sync_blocked();
-                            if shared.sync.want_boundary.load(Ordering::Acquire) {
+                            if shared.sync.want_boundary() {
                                 if !was_sync && !yielded_before_parse {
                                     // Already at a clean boundary; let the UI snapshot once before
                                     // parsing any following `?2026h` in this chunk.
@@ -5661,25 +5568,8 @@ fn spawn_reader(
                     break;
                 }
                 let wait = PTY_COALESCE.min(deadline - now);
-                let wake_reader = {
-                    let mut inbox = pipe.inbox.lock();
-                    if inbox.bytes.is_empty() && !inbox.closed {
-                        inbox.parser_waiting = true;
-                        let timed_out = pipe.filled.wait_for(&mut inbox, wait).timed_out();
-                        inbox.parser_waiting = false;
-                        if timed_out || inbox.bytes.is_empty() {
-                            break;
-                        }
-                    } else if inbox.bytes.is_empty() {
-                        break;
-                    }
-                    std::mem::swap(&mut batch, &mut inbox.bytes);
-                    let wake = inbox.reader_waiting;
-                    inbox.reader_waiting = false;
-                    wake
-                };
-                if wake_reader {
-                    pipe.drained.notify_one();
+                if !pipe.take_timeout(&mut batch, wait) {
+                    break;
                 }
             }
             if !shared.wake_pending.swap(true, Ordering::AcqRel) {
@@ -5740,21 +5630,7 @@ fn spawn_reader(
             }
             if len > 0 {
                 shared.read_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                let wake_parser = {
-                    let mut inbox = pipe.inbox.lock();
-                    while inbox.bytes.len() >= INBOX_LIMIT {
-                        inbox.reader_waiting = true;
-                        pipe.drained.wait(&mut inbox);
-                        inbox.reader_waiting = false;
-                    }
-                    inbox.bytes.extend_from_slice(&buffer[..len]);
-                    let wake = inbox.parser_waiting;
-                    inbox.parser_waiting = false;
-                    wake
-                };
-                if wake_parser {
-                    pipe.filled.notify_one();
-                }
+                pipe.push(&buffer[..len], INBOX_LIMIT);
             }
             if eof {
                 break;
@@ -5767,37 +5643,14 @@ fn spawn_reader(
                 break;
             }
         }
-        let wake_parser = {
-            let mut inbox = pipe.inbox.lock();
-            inbox.closed = true;
-            let wake = inbox.parser_waiting;
-            inbox.parser_waiting = false;
-            wake
-        };
-        if wake_parser {
-            pipe.filled.notify_one();
-        }
+        pipe.close();
     })?;
     Ok(())
 }
 
-/// Strips bracketed-paste delimiters (`CSI 200~` / `CSI 201~` in 7-bit and 8-bit
-/// C1 forms) iteratively so nested sequences like `\x1b[20\x1b[201~1~` cannot
-/// recombine into an end-of-paste breakout sequence.
+/// Strips bracketed-paste delimiters via [`tron_core::input::sanitize_bracketed_paste`].
 fn sanitize_bracketed_paste(text: &str) -> String {
-    const FORBIDDEN: &[&str] = &["\x1b[200~", "\x1b[201~", "\u{009b}200~", "\u{009b}201~"];
-    let mut out = text.to_owned();
-    loop {
-        let before = out.len();
-        for seq in FORBIDDEN {
-            if out.contains(seq) {
-                out = out.replace(seq, "");
-            }
-        }
-        if out.len() == before {
-            return out;
-        }
-    }
+    tron_core::input::sanitize_bracketed_paste(text)
 }
 
 #[cfg(test)]

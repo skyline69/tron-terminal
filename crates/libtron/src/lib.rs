@@ -1,0 +1,53 @@
+//! `libtron` — the embeddable terminal emulation and GPU rendering engine
+//! powering `tron`.
+//!
+//! Feature flags let embedders pull in only the layers they need:
+//! - Default (no features): headless VT parser, grid, scrollback, reflow,
+//!   selection, search, Kitty/Sixel graphics state, and keyboard/mouse encoders.
+//! - `pty`: POSIX PTY management, verified [`PtyPipe`] / [`SyncHandoff`]
+//!   primitives, and the managed [`Session`] runner.
+//! - `font`: HarfBuzz (`harfrust`) font shaping, fallback, and box-drawing sprites.
+//! - `render`: surface-agnostic `wgpu` [`TerminalRenderer`] (renders into any
+//!   `wgpu::TextureView` with [`ViewportTexture`] slots) and [`SurfaceRenderer`].
+//! - `winit`: thin adapters converting `winit` keyboard/mouse events into
+//!   [`input`] and [`mouse`] types.
+
+pub use tron_core as core;
+pub use tron_core::{
+    Cell, Color, ColorKind, CommandMark, CursorShape, CursorState, Extended, ExtendedTable, FileLink, Flags, Graphics,
+    Grid, Hyperlink, Image, LineSize, LinkMatch, Modes, NotifyWhen, PLACEHOLDER, Palette, Params, Parser, Perform,
+    PlaceholderCell, Placement, Point, ProgramState, ProgramStatus, Progress, Row, RowRef, SearchCase, SearchMatch,
+    SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, Stats, TermEvent, Terminal,
+    TextSize, input, mouse, placeholder_cell,
+};
+
+#[cfg(feature = "pty")]
+pub mod session;
+
+#[cfg(feature = "pty")]
+pub use session::{Session, SessionError};
+
+#[cfg(feature = "pty")]
+pub use tron_pty as pty;
+
+#[cfg(feature = "pty")]
+pub use tron_pty::{Pty, PtyError, PtyPipe, SpawnOptions, SyncHandoff, WindowSize};
+
+#[cfg(feature = "font")]
+pub use tron_font as font;
+
+#[cfg(feature = "font")]
+pub use tron_font::{CellMetrics, FontError, FontSystem, Hinting};
+
+#[cfg(feature = "render")]
+pub use tron_render as render;
+
+#[cfg(feature = "render")]
+pub use tron_render::{
+    BackgroundImageData, BackgroundImageFit, GlowLine, Gpu, InstalledShaders, LinkHighlight, Overlay, PostShader,
+    RenderError, RenderStats, Renderer, Scrollbar, Streak, SurfaceRenderer, TerminalRenderer, Theme, ViewportKey,
+    ViewportNamespace, ViewportPlacement, ViewportTexture,
+};
+
+#[cfg(feature = "winit")]
+pub mod winit_adapter;

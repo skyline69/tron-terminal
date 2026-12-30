@@ -2224,6 +2224,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "libtron"
+version = "0.5.5"
+dependencies = [
+ "log",
+ "parking_lot 0.13.0",
+ "png",
+ "pollster",
+ "thiserror 2.0.27",
+ "tron-core",
+ "tron-font",
+ "tron-pty",
+ "tron-render",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "line-clipping"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4616,6 +4633,7 @@ dependencies = [
  "clap_complete",
  "env_logger",
  "flate2",
+ "libtron",
  "log",
  "loom",
  "objc2 0.6.5",
@@ -4707,6 +4725,7 @@ name = "tron-pty"
 version = "0.5.5"
 dependencies = [
  "objc2-core-foundation",
+ "parking_lot 0.13.0",
  "rustix",
  "thiserror 2.0.27",
  "tron-core",

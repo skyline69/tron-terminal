@@ -1,7 +1,6 @@
-//! Mouse reporting (X10 and SGR encodings).
+//! Window-system-agnostic mouse reporting (X10, SGR, and SGR-Pixels encodings).
 
-use winit::event::MouseButton;
-use winit::keyboard::ModifiersState;
+use crate::input::Mods;
 
 pub const WHEEL_UP: u8 = 64;
 pub const WHEEL_DOWN: u8 = 65;
@@ -10,6 +9,17 @@ pub const WHEEL_RIGHT: u8 = 67;
 /// Motion without a pressed button.
 pub const NO_BUTTON: u8 = 3;
 
+/// Window-system-agnostic mouse button identifier.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    Back,
+    Forward,
+    Other(u16),
+}
+
 pub fn button_code(button: MouseButton) -> Option<u8> {
     match button {
         MouseButton::Left => Some(0),
@@ -17,7 +27,7 @@ pub fn button_code(button: MouseButton) -> Option<u8> {
         MouseButton::Right => Some(2),
         MouseButton::Back => Some(128),
         MouseButton::Forward => Some(129),
-        _ => None,
+        MouseButton::Other(index) => extra_button_code(index),
     }
 }
 
@@ -29,24 +39,16 @@ pub fn extra_button_code(index: u16) -> Option<u8> {
     }
 }
 
-/// Encodes a mouse event at a zero based cell position.
-pub fn encode(
-    code: u8,
-    pressed: bool,
-    motion: bool,
-    row: usize,
-    col: usize,
-    mods: ModifiersState,
-    sgr: bool,
-) -> Option<Vec<u8>> {
+/// Encodes a mouse event at a zero-based cell position.
+pub fn encode(code: u8, pressed: bool, motion: bool, row: usize, col: usize, mods: Mods, sgr: bool) -> Option<Vec<u8>> {
     let mut value = u32::from(code);
-    if mods.shift_key() {
+    if mods.shift {
         value |= 4;
     }
-    if mods.alt_key() {
+    if mods.alt {
         value |= 8;
     }
-    if mods.control_key() {
+    if mods.ctrl {
         value |= 16;
     }
     if motion {
@@ -68,9 +70,9 @@ pub fn encode(
     Some(vec![0x1b, b'[', b'M', (value + 32) as u8, x, y])
 }
 
-/// Encodes an SGR-Pixels report (mode 1016). `x` and `y` are zero based pixels
-/// from the top left of the cell grid; like xterm, the report is one based.
-pub fn encode_pixels(code: u8, pressed: bool, motion: bool, x: u32, y: u32, mods: ModifiersState) -> Option<Vec<u8>> {
+/// Encodes an SGR-Pixels report (mode 1016). `x` and `y` are zero-based pixels
+/// from the top left of the cell grid; like xterm, the report is one-based.
+pub fn encode_pixels(code: u8, pressed: bool, motion: bool, x: u32, y: u32, mods: Mods) -> Option<Vec<u8>> {
     encode(code, pressed, motion, y as usize, x as usize, mods, true)
 }
 
@@ -80,18 +82,19 @@ mod tests {
 
     #[test]
     fn sgr_and_x10() {
-        let none = ModifiersState::empty();
-        assert_eq!(encode(0, true, false, 4, 9, none, true).unwrap(), b"\x1b[<0;10;5M");
-        assert_eq!(encode(0, false, false, 4, 9, ModifiersState::CONTROL, true).unwrap(), b"\x1b[<16;10;5m");
-        assert_eq!(encode(WHEEL_UP, true, false, 0, 0, none, false).unwrap(), b"\x1b[M`!!");
-        assert_eq!(encode(WHEEL_LEFT, true, false, 0, 0, none, true).unwrap(), b"\x1b[<66;1;1M");
-        assert_eq!(encode(WHEEL_RIGHT, true, false, 0, 0, none, true).unwrap(), b"\x1b[<67;1;1M");
-        assert_eq!(encode(128, true, false, 0, 0, none, true).unwrap(), b"\x1b[<128;1;1M");
+        let none = Mods::default();
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(encode(0, true, false, 4, 9, none, true).as_deref(), Some(&b"\x1b[<0;10;5M"[..]));
+        assert_eq!(encode(0, false, false, 4, 9, ctrl, true).as_deref(), Some(&b"\x1b[<16;10;5m"[..]));
+        assert_eq!(encode(WHEEL_UP, true, false, 0, 0, none, false).as_deref(), Some(&b"\x1b[M`!!"[..]));
+        assert_eq!(encode(WHEEL_LEFT, true, false, 0, 0, none, true).as_deref(), Some(&b"\x1b[<66;1;1M"[..]));
+        assert_eq!(encode(WHEEL_RIGHT, true, false, 0, 0, none, true).as_deref(), Some(&b"\x1b[<67;1;1M"[..]));
+        assert_eq!(encode(128, true, false, 0, 0, none, true).as_deref(), Some(&b"\x1b[<128;1;1M"[..]));
         assert!(encode(128, true, false, 0, 0, none, false).is_none());
-        assert_eq!(encode(2, false, false, 0, 0, none, false).unwrap(), b"\x1b[M#!!");
-        assert_eq!(encode(0, true, false, 0, 300, none, false).unwrap(), vec![0x1b, b'[', b'M', 32, 255, 33]);
-        assert_eq!(encode_pixels(0, true, false, 0, 0, none).unwrap(), b"\x1b[<0;1;1M");
-        assert_eq!(encode_pixels(NO_BUTTON, true, true, 1234, 567, none).unwrap(), b"\x1b[<35;1235;568M");
+        assert_eq!(encode(2, false, false, 0, 0, none, false).as_deref(), Some(&b"\x1b[M#!!"[..]));
+        assert_eq!(encode(0, true, false, 0, 300, none, false).as_deref(), Some(&[0x1b, b'[', b'M', 32, 255, 33][..]));
+        assert_eq!(encode_pixels(0, true, false, 0, 0, none).as_deref(), Some(&b"\x1b[<0;1;1M"[..]));
+        assert_eq!(encode_pixels(NO_BUTTON, true, true, 1234, 567, none).as_deref(), Some(&b"\x1b[<35;1235;568M"[..]));
     }
 }
 
@@ -109,7 +112,7 @@ mod kani_proofs {
         let row: usize = kani::any();
         let col: usize = kani::any();
         kani::assume(row <= 10_000 && col <= 10_000);
-        let out = encode(code, pressed, motion, row, col, ModifiersState::empty(), false);
+        let out = encode(code, pressed, motion, row, col, Mods::default(), false);
         if code >= 128 {
             assert!(out.is_none());
         } else if let Some(bytes) = out {

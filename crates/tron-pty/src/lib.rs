@@ -2,6 +2,9 @@
 //!
 //! Linux and macOS. Uses `rustix` for the pty syscalls, no libc bindings.
 
+pub mod sync;
+pub use sync::{PtyPipe, SyncHandoff};
+
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;

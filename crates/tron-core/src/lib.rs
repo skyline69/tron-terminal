@@ -7,6 +7,8 @@
 pub mod cell;
 pub mod graphics;
 pub mod grid;
+pub mod input;
+pub mod mouse;
 pub mod palette;
 pub mod parser;
 pub mod selection;

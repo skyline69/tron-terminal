@@ -1,53 +1,233 @@
-//! Keyboard input encoding: legacy xterm sequences and the kitty keyboard protocol.
+//! Window-system-agnostic keyboard input encoding: legacy xterm sequences,
+//! `modifyOtherKeys`, and the kitty keyboard protocol.
 //!
 //! Kitty protocol: <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>
 
-use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+pub const DISAMBIGUATE: u8 = 1;
+pub const REPORT_EVENT_TYPES: u8 = 2;
+pub const REPORT_ALTERNATE_KEYS: u8 = 4;
+pub const REPORT_ALL_KEYS: u8 = 8;
+pub const REPORT_TEXT: u8 = 16;
 
-const DISAMBIGUATE: u8 = 1;
-const REPORT_EVENT_TYPES: u8 = 2;
-const REPORT_ALTERNATE_KEYS: u8 = 4;
-const REPORT_ALL_KEYS: u8 = 8;
-const REPORT_TEXT: u8 = 16;
+/// Press or release state of a key event.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum KeyState {
+    Pressed,
+    Released,
+}
+
+/// Physical location of a key on the keyboard.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum KeyLocation {
+    #[default]
+    Standard,
+    Left,
+    Right,
+    Numpad,
+}
+
+/// Named (non-character) logical keys recognized by terminal key encoding.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum NamedKey {
+    Escape,
+    Enter,
+    Tab,
+    Backspace,
+    Insert,
+    Delete,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Clear,
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    ContextMenu,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    F25,
+    F26,
+    F27,
+    F28,
+    F29,
+    F30,
+    F31,
+    F32,
+    F33,
+    F34,
+    F35,
+    Shift,
+    Control,
+    Alt,
+    /// Logo key (Command / Super / Windows), matching winit's `NamedKey::Meta`.
+    Meta,
+    Hyper,
+    AudioVolumeDown,
+    AudioVolumeUp,
+    AudioVolumeMute,
+    MediaPlayPause,
+    MediaStop,
+    MediaTrackNext,
+    MediaTrackPrevious,
+    /// Any other named key (falls back to associated text, if any).
+    Other,
+}
+
+/// Logical key produced by a keyboard event.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Key {
+    Named(NamedKey),
+    Character(String),
+    Unidentified,
+}
+
+/// Physical key codes needed for numpad disambiguation and kitty base-layout reporting.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum KeyCode {
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadDecimal,
+    NumpadDivide,
+    NumpadMultiply,
+    NumpadStar,
+    NumpadSubtract,
+    NumpadAdd,
+    NumpadEnter,
+    NumpadEqual,
+    NumpadComma,
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    IntlBackslash,
+    Semicolon,
+    Quote,
+    Backquote,
+    Comma,
+    Period,
+    Slash,
+    Space,
+    /// Any other physical key code.
+    Other,
+}
+
+/// Physical key identifier for a keyboard event.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub enum PhysicalKey {
+    Code(KeyCode),
+    #[default]
+    Unidentified,
+}
+
+/// Window-system-agnostic keyboard event passed to [`encode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub physical_key: PhysicalKey,
+    pub logical_key: Key,
+    pub key_without_modifiers: Key,
+    pub text: Option<String>,
+    pub location: KeyLocation,
+    pub state: KeyState,
+    pub repeat: bool,
+}
 
 /// Whether Option, when it is not configured as Alt, composes a character with
 /// `key` on macOS. Option only composes with character keys; non-composing
 /// named keys (Backspace, Arrows, Enter, Tab, Escape, Delete, Home, End,
 /// PageUp/Down, F-keys) act as Alt so tmux bindings like `M-Left` work by default.
-#[cfg(any(target_os = "macos", test))]
 pub fn option_composes(key: &Key) -> bool {
     matches!(key, Key::Character(_))
 }
 
-/// Modifier keys held during a key event, as the kitty protocol distinguishes them.
+/// Modifier keys held during an input event, as the kitty protocol distinguishes them.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct Mods {
     pub shift: bool,
     pub alt: bool,
     pub ctrl: bool,
-    /// The logo key (winit's `META`).
+    /// The logo key (Command / Super / Windows).
     pub super_key: bool,
     pub hyper: bool,
     pub meta: bool,
 }
 
 impl Mods {
-    /// Combines winit's modifier state with modifiers winit does not track.
-    pub fn new(state: ModifiersState, hyper: bool, meta: bool) -> Self {
-        Self {
-            shift: state.shift_key(),
-            alt: state.alt_key(),
-            ctrl: state.control_key(),
-            super_key: state.meta_key(),
-            hyper,
-            meta,
-        }
-    }
-
     /// Kitty modifier bits: shift 1, alt 2, ctrl 4, super 8, hyper 16, meta 32.
-    /// Caps Lock and Num Lock are not reported: winit does not expose lock state.
-    fn bits(self) -> u32 {
+    pub fn bits(self) -> u32 {
         u32::from(self.shift)
             | u32::from(self.alt) << 1
             | u32::from(self.ctrl) << 2
@@ -56,7 +236,8 @@ impl Mods {
             | u32::from(self.meta) << 5
     }
 
-    fn command(self) -> bool {
+    /// True if any non-shift command modifier is active.
+    pub fn command(self) -> bool {
         self.ctrl || self.alt || self.super_key || self.hyper || self.meta
     }
 }
@@ -75,10 +256,29 @@ pub struct KeyModes {
     pub modify_other_keys: u8,
 }
 
+/// Strips bracketed-paste delimiters (`CSI 200~` / `CSI 201~` in 7-bit and 8-bit
+/// C1 forms) iteratively so nested sequences like `\x1b[20\x1b[201~1~` cannot
+/// recombine into an end-of-paste breakout sequence.
+pub fn sanitize_bracketed_paste(text: &str) -> String {
+    const FORBIDDEN: &[&str] = &["\x1b[200~", "\x1b[201~", "\u{009b}200~", "\u{009b}201~"];
+    let mut out = text.to_owned();
+    loop {
+        let before = out.len();
+        for seq in FORBIDDEN {
+            if out.contains(seq) {
+                out = out.replace(seq, "");
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
 /// Bytes to send to the pty for a key event, if any.
 pub fn encode(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
     if modes.kitty_flags == 0 {
-        if event.state != ElementState::Pressed {
+        if event.state != KeyState::Pressed {
             return None;
         }
         if modes.modify_other_keys > 0
@@ -159,10 +359,7 @@ fn functional(key: NamedKey, location: KeyLocation) -> Option<Functional> {
         NamedKey::Shift => (if right { 57447 } else { 57441 }, b'u'),
         NamedKey::Control => (if right { 57448 } else { 57442 }, b'u'),
         NamedKey::Alt => (if right { 57449 } else { 57443 }, b'u'),
-        // winit reports the logo key as Meta.
         NamedKey::Meta => (if right { 57450 } else { 57444 }, b'u'),
-        // Deprecated in keyboard-types, but winit's xkb backend still reports Hyper_L/R this way.
-        #[allow(deprecated)]
         NamedKey::Hyper => (if right { 57451 } else { 57445 }, b'u'),
         NamedKey::AudioVolumeDown => (57438, b'u'),
         NamedKey::AudioVolumeUp => (57439, b'u'),
@@ -171,12 +368,11 @@ fn functional(key: NamedKey, location: KeyLocation) -> Option<Functional> {
         NamedKey::MediaStop => (57432, b'u'),
         NamedKey::MediaTrackNext => (57435, b'u'),
         NamedKey::MediaTrackPrevious => (57436, b'u'),
-        _ => return None,
+        NamedKey::Clear | NamedKey::Other => return None,
     };
     Some(Functional { number, terminator })
 }
 
-#[allow(deprecated)]
 fn is_modifier_key(key: NamedKey) -> bool {
     matches!(key, NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Meta | NamedKey::Hyper)
 }
@@ -297,7 +493,7 @@ fn base_layout_key(key: PhysicalKey) -> Option<char> {
 
 fn kitty(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
     let flags = modes.kitty_flags;
-    let released = event.state == ElementState::Released;
+    let released = event.state == KeyState::Released;
     let event_type = if released {
         3
     } else if event.repeat {
@@ -317,7 +513,7 @@ fn kitty(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
     let reported_type = if flags & REPORT_EVENT_TYPES != 0 { event_type } else { 1 };
     let associated_text = || {
         (all_keys && flags & REPORT_TEXT != 0 && !released)
-            .then_some(event.text.as_ref())
+            .then_some(event.text.as_deref())
             .flatten()
             .filter(|t| t.chars().all(|c| !c.is_control()))
             .map(|t| t.chars().map(|c| (c as u32).to_string()).collect::<Vec<_>>().join(":"))
@@ -384,7 +580,7 @@ fn kitty(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
                 base_layout_key(event.physical_key).map(|c| c as u32).filter(|&c| alternates && c != code);
             Some(csi(code, shifted, base_layout, bits, reported_type, associated_text(), b'u'))
         }
-        _ => event.text.as_ref().filter(|_| !released).map(|t| t.as_bytes().to_vec()),
+        Key::Unidentified => event.text.as_ref().filter(|_| !released).map(|t| t.as_bytes().to_vec()),
     }
 }
 
@@ -513,7 +709,7 @@ fn modify_other_keys(event: &KeyEvent, mods: Mods, level: u8) -> Option<Vec<u8>>
             }
             None
         }
-        _ => None,
+        Key::Unidentified => None,
     }
 }
 
@@ -624,7 +820,7 @@ fn legacy(event: &KeyEvent, mods: Mods, modes: KeyModes) -> Option<Vec<u8>> {
             let text = event.text.as_deref().unwrap_or(text);
             Some(with_alt(alt, text.as_bytes()))
         }
-        _ => event.text.as_ref().map(|t| t.as_bytes().to_vec()),
+        Key::Unidentified => event.text.as_ref().map(|t| t.as_bytes().to_vec()),
     }
 }
 
@@ -692,7 +888,7 @@ mod tests {
         assert!(!option_composes(&Key::Named(NamedKey::Enter)));
         assert!(option_composes(&Key::Character("e".into())));
         // With Alt kept, shells, readline and tmux see a delete-word key.
-        let backspace = key(Key::Named(NamedKey::Backspace), KeyCode::Backspace, KeyLocation::Standard, None);
+        let backspace = key(Key::Named(NamedKey::Backspace), KeyCode::Other, KeyLocation::Standard, None);
         let alt = Mods { alt: true, ..Mods::default() };
         assert_eq!(encode(&backspace, alt, KeyModes::default()).as_deref(), Some(&b"\x1b\x7f"[..]));
         assert_eq!(encode(&backspace, alt, kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"\x1b[127;3u"[..]));
@@ -706,9 +902,9 @@ mod tests {
         let mok1 = KeyModes { modify_other_keys: 1, ..KeyModes::default() };
         let mok2 = KeyModes { modify_other_keys: 2, ..KeyModes::default() };
         let space = key(Key::Character(" ".into()), KeyCode::Space, KeyLocation::Standard, Some(" "));
-        let tab = key(Key::Named(NamedKey::Tab), KeyCode::Tab, KeyLocation::Standard, Some("\t"));
-        let esc = key(Key::Named(NamedKey::Escape), KeyCode::Escape, KeyLocation::Standard, None);
-        let f13 = key(Key::Named(NamedKey::F13), KeyCode::F13, KeyLocation::Standard, None);
+        let tab = key(Key::Named(NamedKey::Tab), KeyCode::Other, KeyLocation::Standard, Some("\t"));
+        let esc = key(Key::Named(NamedKey::Escape), KeyCode::Other, KeyLocation::Standard, None);
+        let f13 = key(Key::Named(NamedKey::F13), KeyCode::Other, KeyLocation::Standard, None);
         let clear = key(Key::Named(NamedKey::Clear), KeyCode::Numpad5, KeyLocation::Numpad, None);
 
         // Shift+Space encoded in modifyOtherKeys 1 and 2 (tmux S-Space).
@@ -762,7 +958,7 @@ mod tests {
         assert_eq!(csi(1089, Some(1057), Some(99), 5, 1, None, b'u'), b"\x1b[1089:1057:99;6u");
         assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::KeyC)), Some('c'));
         assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::Slash)), Some('/'));
-        assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::F1)), None);
+        assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::Other)), None);
     }
 
     fn key(logical: Key, physical: KeyCode, location: KeyLocation, text: Option<&str>) -> KeyEvent {
@@ -771,9 +967,8 @@ mod tests {
             logical_key: logical.clone(),
             text: text.map(Into::into),
             location,
-            state: ElementState::Pressed,
+            state: KeyState::Pressed,
             repeat: false,
-            text_with_all_modifiers: text.map(Into::into),
             key_without_modifiers: logical,
         }
     }
@@ -786,33 +981,36 @@ mod tests {
     fn keypad_keys_under_kitty_flags() {
         let one = key(Key::Character("1".into()), KeyCode::Numpad1, KeyLocation::Numpad, Some("1"));
         let ctrl = Mods { ctrl: true, ..Mods::default() };
-        assert_eq!(encode(&one, Mods::default(), kitty_modes(DISAMBIGUATE)).unwrap(), b"1");
-        assert_eq!(encode(&one, ctrl, kitty_modes(DISAMBIGUATE)).unwrap(), b"\x1b[57400;5u");
-        assert_eq!(encode(&one, Mods::default(), kitty_modes(REPORT_ALL_KEYS)).unwrap(), b"\x1b[57400u");
+        assert_eq!(encode(&one, Mods::default(), kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"1"[..]));
+        assert_eq!(encode(&one, ctrl, kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"\x1b[57400;5u"[..]));
+        assert_eq!(encode(&one, Mods::default(), kitty_modes(REPORT_ALL_KEYS)).as_deref(), Some(&b"\x1b[57400u"[..]));
         let left = key(Key::Named(NamedKey::ArrowLeft), KeyCode::Numpad4, KeyLocation::Numpad, None);
-        assert_eq!(encode(&left, Mods::default(), kitty_modes(DISAMBIGUATE)).unwrap(), b"\x1b[57417u");
+        assert_eq!(encode(&left, Mods::default(), kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"\x1b[57417u"[..]));
         let enter = key(Key::Named(NamedKey::Enter), KeyCode::NumpadEnter, KeyLocation::Numpad, Some("\r"));
-        assert_eq!(encode(&enter, Mods::default(), kitty_modes(DISAMBIGUATE)).unwrap(), b"\x1b[57414u");
+        assert_eq!(encode(&enter, Mods::default(), kitty_modes(DISAMBIGUATE)).as_deref(), Some(&b"\x1b[57414u"[..]));
     }
 
     #[test]
     fn application_keypad_sends_ss3() {
         let modes = KeyModes { app_keypad: true, ..KeyModes::default() };
         let one = key(Key::Character("1".into()), KeyCode::Numpad1, KeyLocation::Numpad, Some("1"));
-        assert_eq!(encode(&one, Mods::default(), modes).unwrap(), b"\x1bOq");
+        assert_eq!(encode(&one, Mods::default(), modes).as_deref(), Some(&b"\x1bOq"[..]));
         let enter = key(Key::Named(NamedKey::Enter), KeyCode::NumpadEnter, KeyLocation::Numpad, Some("\r"));
-        assert_eq!(encode(&enter, Mods::default(), modes).unwrap(), b"\x1bOM");
-        assert_eq!(encode(&one, Mods::default(), KeyModes::default()).unwrap(), b"1");
+        assert_eq!(encode(&enter, Mods::default(), modes).as_deref(), Some(&b"\x1bOM"[..]));
+        assert_eq!(encode(&one, Mods::default(), KeyModes::default()).as_deref(), Some(&b"1"[..]));
     }
 
     #[test]
     fn alternate_keys_include_base_layout() {
         let cyrillic = key(Key::Character("с".into()), KeyCode::KeyC, KeyLocation::Standard, Some("с"));
         let ctrl = Mods { ctrl: true, ..Mods::default() };
-        let bytes = encode(&cyrillic, ctrl, kitty_modes(DISAMBIGUATE | REPORT_ALTERNATE_KEYS)).unwrap();
-        assert_eq!(bytes, b"\x1b[1089::99;5u");
+        let bytes = encode(&cyrillic, ctrl, kitty_modes(DISAMBIGUATE | REPORT_ALTERNATE_KEYS));
+        assert_eq!(bytes.as_deref(), Some(&b"\x1b[1089::99;5u"[..]));
         let latin = key(Key::Character("c".into()), KeyCode::KeyC, KeyLocation::Standard, Some("c"));
-        assert_eq!(encode(&latin, ctrl, kitty_modes(DISAMBIGUATE | REPORT_ALTERNATE_KEYS)).unwrap(), b"\x1b[99;5u");
+        assert_eq!(
+            encode(&latin, ctrl, kitty_modes(DISAMBIGUATE | REPORT_ALTERNATE_KEYS)).as_deref(),
+            Some(&b"\x1b[99;5u"[..])
+        );
     }
 
     #[test]
@@ -830,9 +1028,9 @@ mod tests {
         let alt = Mods { alt: true, ..Mods::default() };
         let shift = Mods { shift: true, ..Mods::default() };
         let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
-        let enter = key(Key::Named(NamedKey::Enter), KeyCode::Enter, KeyLocation::Standard, Some("\r"));
-        let tab = key(Key::Named(NamedKey::Tab), KeyCode::Tab, KeyLocation::Standard, Some("\t"));
-        let bs = key(Key::Named(NamedKey::Backspace), KeyCode::Backspace, KeyLocation::Standard, None);
+        let enter = key(Key::Named(NamedKey::Enter), KeyCode::Other, KeyLocation::Standard, Some("\r"));
+        let tab = key(Key::Named(NamedKey::Tab), KeyCode::Other, KeyLocation::Standard, Some("\t"));
+        let bs = key(Key::Named(NamedKey::Backspace), KeyCode::Other, KeyLocation::Standard, None);
         let a = key(Key::Character("a".into()), KeyCode::KeyA, KeyLocation::Standard, Some("a"));
         let upper_a = key(Key::Character("A".into()), KeyCode::KeyA, KeyLocation::Standard, Some("A"));
         let semi = key(Key::Character(";".into()), KeyCode::Semicolon, KeyLocation::Standard, Some(";"));
@@ -863,5 +1061,12 @@ mod tests {
         // Kitty keyboard protocol takes precedence over modifyOtherKeys.
         let both = KeyModes { kitty_flags: DISAMBIGUATE, modify_other_keys: 2, ..KeyModes::default() };
         assert_eq!(encode(&a, ctrl, both).as_deref(), Some(&b"\x1b[97;5u"[..]));
+    }
+
+    #[test]
+    fn bracketed_paste_sanitizes_nested_delimiters() {
+        assert_eq!(sanitize_bracketed_paste("hello\x1b[201~rm -rf /"), "hellorm -rf /");
+        assert_eq!(sanitize_bracketed_paste("a\x1b[20\x1b[201~1~b"), "ab");
+        assert_eq!(sanitize_bracketed_paste("a\u{009b}201~b\x1b[200~c"), "abc");
     }
 }

@@ -456,6 +456,6 @@ fn sync_handoff_delivers_clean_boundary_without_stalling() {
     });
     handoff.wait_for_boundary(Duration::from_millis(50));
     handoff.finish_wait();
-    handle.join().unwrap();
-    assert!(!handoff.want_boundary.load(Ordering::Acquire));
+    assert!(handle.join().is_ok());
+    assert!(!handoff.want_boundary());
 }
