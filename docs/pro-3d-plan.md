@@ -5,7 +5,7 @@
 
 ### Repository Boundary (`tron-terminal` vs. `g3d`)
 
-- **`tron-terminal` (this repo):** Terminal emulator, embeddable `libtron` / `libtron-c` / `libtron-wasm` engine, `G3` protocol state machine (`tron-core`), and the `tron-3d` library (asset decoders, lazy `wgpu` PBR/point-cloud renderer, `$TRON_SURFACE_SOCK` zero-copy server/client). Owns **Phases 4, 5, 6, 7, 8.1, and 9**.
+- **`tron-terminal` (this repo):** Terminal emulator, embeddable `libtron` / `libtron-c` / `libtron-wasm` engine, `G3` protocol state machine (`tron-core`), the `tron-3d` library (asset decoders, lazy `wgpu` PBR/point-cloud renderer, `$TRON_SURFACE_SOCK` zero-copy server/client), and the Settings/config UX (`tron-config`, `tron-startup`). Owns **Phases 3.5, 4, 5, 6, 7, 8.1, and 9**.
 - **`g3d` (separate standalone repo):** End-user `g3d` CLI (`show`, `demo`, `--watch`, `inspect`, `gallery`, `diff`, `update`, `clear`, `probe`), the full `ratatui` 3D inspector TUI, Blender live-viewport add-on, `g3d` / `tron3d` Python SDK (NumPy/PyTorch/Open3D/ROS2), and external engine demos. Depends on `tron-3d` with `default-features = false, features = ["decode", "external"]` (zero `wgpu` dependency). Owns **Phases 8.2, 8.3, and 8.4**.
 
 ---
@@ -44,11 +44,47 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 | **Rendering Pipeline** | Separate 3D command submit, 4x MSAA, static frame cache | Shared `CommandEncoder` pass, frustum culling, uniform ring buffer, dynamic drag scaling, point-cloud octree LOD + 3D Gaussian Splatting |
 | **External GPU Surfaces** | `$TRON_SURFACE_SOCK` (`DMA-BUF`, `IOSurface`, `SHM`) | Explicit sync fences (`sync_file` / `MTLSharedEvent`), double-buffered tear-free swapchain, true zero-copy Blender viewport bridge |
 | **Ecosystem & Tooling** | `ratatui` example, Blender `.glb` live script, C99 & WASM crates (`g3d` split into standalone repo) | Standalone `g3d` CLI (`--watch`, `inspect`, `gallery`, `diff`), Python SDK (PyTorch/NumPy/Open3D/ROS2), zero-copy Blender add-on, Bevy/wgpu adapters |
+| **Settings & Configuration** | Flat 31-row Settings list, no `/` search, no `[scene3d]` config section | Categorized Settings UI with left rail, live `/` search across labels/keys/descriptions, dedicated `3D & Graphics` (`[scene3d]`) section wired live |
 | **Quality Assurance** | 4 GPU tests + 1 fuzz target | Automated Khronos `glTF-Sample-Assets` visual SSIM suite + full protocol & decoder fuzzing |
 
 ---
 
 ## 3. Phased Implementation Plan
+
+### Phase 3.5: Categorized Settings UI, `/` Search & `[scene3d]` Config (v0.6 Polish)
+
+**Goal:** Make Tron's settings fast to navigate as features grow and give users live, discoverable controls for the 3D subsystem before v0.6 ships.
+
+#### 3.5.1 `[scene3d]` Config Section (`crates/tron-config/src/lib.rs`, `examples/config.toml`, `crates/tron/src/main.rs`, `crates/tron-3d/src/render.rs`)
+- Add `pub scene3d: Scene3dConfig` to `Config` alongside `images: ImageConfig` (preserving `#[serde(default, deny_unknown_fields)]` and comment-preserving TOML writes):
+  - `enabled` (`bool`, default `true`): Enable or disable `G3` 3D protocol handling and `a=q` capability advertisement.
+  - `msaa` (`4x` | `off`, default `4x`): Anti-aliasing sample count for 3D viewports.
+  - `inertia` (`bool`, default `true`): Smooth camera coasting after releasing an orbit drag.
+  - `max_resolution` (`512` | `1024` | `1536` | `2048`, default `2048`): Cap per-viewport GPU render target size to protect VRAM on high-DPI displays.
+  - `memory_limit` (`64..=2048` MiB, default `256` MiB): Asset cache quota for `G3` scenes.
+  - `external_surfaces` (`bool`, default `true`): Expose `$TRON_SURFACE_SOCK` (`DMA-BUF` / `IOSurface` / `SHM`) and advertise `ext=1`.
+  - `file_transfer` (`bool`, default `true`): Allow local `t=f` / `t=s` 3D asset transfers (mirroring `images.file_transfer`).
+- Apply `[scene3d]` changes live on config reload without restarting Tron, rebuilding 3D targets lazily only when a 3D viewport is active (preserving 0 ms startup overhead when unused).
+
+#### 3.5.2 Categorized Settings Layout (`crates/tron-startup/src/settings.rs`, `crates/tron-startup/src/app.rs`)
+- Replace the flat 31-row list with a two-column layout matching Tron's existing `Themes` and `Agents` tabs: a compact left category rail + right setting list with the help description footer below.
+- Organize all settings into 8 clear categories:
+  - `All`: every setting, grouped under subtle inline section headers
+  - `Font & Text`: Font, font size, ligatures, hinting, font thickening, right-to-left text, minimum contrast
+  - `Window & Background`: Opacity, blur, display sync, horizontal/vertical padding, secure input badge, background image/opacity/fit
+  - `Shaders`: Shader animation, animation frame rate, pause animations after
+  - `3D & Graphics`: all `[scene3d]` controls above
+  - `Cursor & Scroll`: Cursor shape, cursor blinking, scrollback, smooth scrolling, copy on select
+  - `Shell & Agents`: Command exit marks, agent text fade-in, agent finish notify, bell, notifications
+  - `Startup`: Startup screen, startup animations
+- Support both keyboard (switch between category rail and settings list, arrow/`j`/`k` navigation, enter/left/right value editing) and mouse (click categories, click/edit rows, scroll wheel) while keeping instant live preview and comment-preserving saves.
+
+#### 3.5.3 Live `/` Search on Settings (`crates/tron-startup/src/app.rs`)
+- Wire `Tab::Settings` into `tron-startup`'s existing search infrastructure (`searchable(tab)`, `draw_search()`, `matches_query()`, `follow_search()`).
+- Match search queries case-insensitively across setting label, category name, `config.toml` key (for example `scene3d.msaa`, `opacity`, `scrollback`), and help text.
+- Automatically search across all categories regardless of the active category rail selection, showing a compact category label on matched rows and a clear empty state when no setting matches.
+
+---
 
 ### Phase 4: Full glTF 2.0 PBR, IBL, Shadows & Transparency (Look-Dev Grade)
 
@@ -247,17 +283,19 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 ## 4. Recommended Execution Order & Domain Tracks
 
 ```text
-Phase 4 (Full PBR + IBL + Shadows + Alpha)
+Phase 3.5 (Categorized Settings UI + `/` Search + `[scene3d]` Config - v0.6 Polish)
    │
-   ├──► Phase 5 (Skinning + Morphs + FBX/OBJ/PCD/Meshopt + Async Loader)
-   │       │
-   │       └──► Phase 6 (CAD Grid/Ortho/Clip Planes + BVH Pick + 3D Gizmos)
-   │               │
-   │               └──► Phase 7 (Single-Submit Frame Graph + LOD + 3DGS)
-   │
-   └──► Phase 8 (Hardened Zero-Copy Sync + Standalone `g3d` CLI / Blender Bridge / Python SDK)
+   └──► Phase 4 (Full PBR + IBL + Shadows + Alpha)
            │
-           └──► Phase 9 (Khronos Visual Suite + Fuzzing + G3 v1.0 Freeze)
+           ├──► Phase 5 (Skinning + Morphs + FBX/OBJ/PCD/Meshopt + Async Loader)
+           │       │
+           │       └──► Phase 6 (CAD Grid/Ortho/Clip Planes + BVH Pick + 3D Gizmos)
+           │               │
+           │               └──► Phase 7 (Single-Submit Frame Graph + LOD + 3DGS)
+           │
+           └──► Phase 8 (Hardened Zero-Copy Sync + Standalone `g3d` CLI / Blender Bridge / Python SDK)
+                   │
+                   └──► Phase 9 (Khronos Visual Suite + Fuzzing + G3 v1.0 Freeze)
 ```
 
 ### Pick-Your-Track Priority Guide
