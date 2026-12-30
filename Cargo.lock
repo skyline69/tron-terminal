@@ -2232,6 +2232,7 @@ dependencies = [
  "png",
  "pollster",
  "thiserror 2.0.27",
+ "tron-3d",
  "tron-core",
  "tron-font",
  "tron-pty",
@@ -4658,6 +4659,28 @@ dependencies = [
  "ureq",
  "winit",
  "zstd",
+]
+
+[[package]]
+name = "tron-3d"
+version = "0.5.5"
+dependencies = [
+ "base64 0.23.1",
+ "bytemuck",
+ "clap",
+ "foldhash",
+ "log",
+ "miniz_oxide 0.9.1",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tron-core",
+ "tron-font",
+ "tron-render",
+ "wgpu",
+ "zune-jpeg",
 ]
 
 [[package]]

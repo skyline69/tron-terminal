@@ -10,6 +10,7 @@ use crate::cell::Extended;
 use crate::graphics::{Image, Placement};
 use crate::grid::Row;
 use crate::palette::Palette;
+use crate::scene3d::{Scene3dAsset, Scene3dPlacement};
 use crate::selection::SelectionRange;
 use crate::term::{CommandMark, CursorState, Modes};
 
@@ -59,6 +60,9 @@ pub struct Snapshot {
     pub graphics_generation: u64,
     pub placements: Vec<Placement>,
     pub images: HashMap<u32, Image>,
+    pub scene3d_generation: u64,
+    pub scene3d_placements: Vec<Scene3dPlacement>,
+    pub scene3d_assets: HashMap<u32, Scene3dAsset>,
     /// When the next animation frame is due, if an image is animating.
     pub next_frame_due: Option<std::time::Instant>,
 }

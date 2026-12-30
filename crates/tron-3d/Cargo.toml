@@ -1,0 +1,48 @@
+[package]
+name = "tron-3d"
+description = "Tron 3D (T3) protocol encoder, binary glTF 2.0 decoder, and lazy wgpu 3D viewport renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["terminal", "3d", "gltf", "wgpu", "tron"]
+categories = ["graphics", "rendering", "command-line-utilities"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["decode", "render"]
+decode = ["dep:serde", "dep:serde_json", "dep:png", "dep:zune-jpeg"]
+render = ["decode", "dep:tron-render", "dep:tron-font", "dep:wgpu", "dep:bytemuck", "dep:foldhash", "dep:log"]
+cli = ["decode", "dep:clap"]
+
+[dependencies]
+tron-core.workspace = true
+base64.workspace = true
+miniz_oxide.workspace = true
+thiserror.workspace = true
+
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
+
+tron-render = { workspace = true, optional = true }
+tron-font = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+foldhash = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+
+clap = { workspace = true, optional = true }
+
+[dev-dependencies]
+pollster.workspace = true
+
+[[bin]]
+name = "t3d"
+path = "src/bin/t3d.rs"
+required-features = ["cli"]

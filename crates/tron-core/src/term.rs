@@ -13,6 +13,7 @@ use crate::graphics::{self, Graphics, InlineImageArgs};
 use crate::grid::{Grid, LineSize};
 use crate::palette::{Palette, format_color_spec, parse_color_spec};
 use crate::parser::{Groups, Params, Perform};
+use crate::scene3d::Scene3d;
 use crate::selection::{Point, Selection, SelectionRange};
 
 mod caps;
@@ -375,6 +376,7 @@ pub struct Terminal {
     palette: Box<Palette>,
     palette_generation: u64,
     graphics: Graphics,
+    scene3d: Scene3d,
     cell_pixels: (u32, u32),
     selection: Option<Selection>,
     word_separators: String,
@@ -463,6 +465,7 @@ impl Terminal {
             palette: Box::new(Palette::default()),
             palette_generation: 0,
             graphics: Graphics::new(),
+            scene3d: Scene3d::new(),
             cell_pixels: (8, 16),
             selection: None,
             word_separators: ",│`|:\"'()[]{}<>".to_owned(),
@@ -745,6 +748,13 @@ impl Terminal {
             snapshot.placements.extend_from_slice(self.graphics.placements());
             snapshot.images.clear();
             snapshot.images.extend(self.graphics.images().iter().map(|(id, image)| (*id, image.clone())));
+        }
+        if snapshot.scene3d_generation != self.scene3d.generation() {
+            snapshot.scene3d_generation = self.scene3d.generation();
+            snapshot.scene3d_placements.clear();
+            snapshot.scene3d_placements.extend_from_slice(self.scene3d.placements());
+            snapshot.scene3d_assets.clear();
+            snapshot.scene3d_assets.extend(self.scene3d.assets().iter().map(|(id, asset)| (*id, asset.clone())));
         }
         self.grids[self.active].clear_damage();
     }
@@ -1407,6 +1417,14 @@ impl Terminal {
         &mut self.graphics
     }
 
+    pub fn scene3d(&self) -> &Scene3d {
+        &self.scene3d
+    }
+
+    pub fn scene3d_mut(&mut self) -> &mut Scene3d {
+        &mut self.scene3d
+    }
+
     /// Cell size in pixels, used to size images.
     pub fn set_cell_pixels(&mut self, width: u32, height: u32) {
         self.cell_pixels = (width.max(1), height.max(1));
@@ -1541,6 +1559,9 @@ impl Terminal {
         let line_map = self.grids[PRIMARY].take_line_map();
         if let Some(map) = &line_map {
             self.graphics.remap_lines(|line| map.map(line));
+            if !self.scene3d.placements().is_empty() {
+                self.scene3d.remap_lines(|line| map.map(line));
+            }
             if prompt.is_none() {
                 self.prompt_line = self.prompt_line.and_then(|line| map.map(line));
             }
@@ -1783,6 +1804,10 @@ impl Terminal {
                 let oldest = grid.oldest_line();
                 self.graphics.prune(oldest, self.active == ALTERNATE);
             }
+            if !self.scene3d.placements().is_empty() {
+                let oldest = grid.oldest_line();
+                self.scene3d.prune(oldest, self.active == ALTERNATE);
+            }
             if save && !self.marks.is_empty() {
                 let oldest = self.grids[self.active].oldest_line();
                 while self.marks.front().is_some_and(|m| m.prompt.max(m.output_end.unwrap_or(m.prompt)) < oldest) {
@@ -1802,6 +1827,15 @@ impl Terminal {
                 -(clamped as i64),
                 self.active == ALTERNATE,
             );
+            if !self.scene3d.placements().is_empty() {
+                self.scene3d.scroll_region(
+                    top,
+                    bottom,
+                    self.scroll_left..self.scroll_right + 1,
+                    -(clamped as i64),
+                    self.active == ALTERNATE,
+                );
+            }
         }
         if self.has_h_margins() {
             self.grids[self.active].scroll_up_region(
@@ -1841,6 +1875,15 @@ impl Terminal {
             clamped as i64,
             self.active == ALTERNATE,
         );
+        if !self.scene3d.placements().is_empty() {
+            self.scene3d.scroll_region(
+                top,
+                bottom,
+                self.scroll_left..self.scroll_right + 1,
+                clamped as i64,
+                self.active == ALTERNATE,
+            );
+        }
         if self.has_h_margins() {
             self.grids[self.active].scroll_down_region(
                 self.scroll_top,
@@ -2329,11 +2372,17 @@ impl Terminal {
                 }
                 let top = grid.screen_line(0);
                 self.graphics.clear_screen(top, rows, self.active == ALTERNATE);
+                if !self.scene3d.placements().is_empty() {
+                    self.scene3d.clear_screen(top, rows, self.active == ALTERNATE);
+                }
             }
             3 => {
                 grid.clear_scrollback();
                 let oldest = grid.oldest_line();
                 self.graphics.prune(oldest, self.active == ALTERNATE);
+                if !self.scene3d.placements().is_empty() {
+                    self.scene3d.prune(oldest, self.active == ALTERNATE);
+                }
                 self.selection = None;
             }
             _ => {}
@@ -2589,6 +2638,9 @@ impl Terminal {
             self.selection = None;
             if !alternate {
                 self.graphics.clear_alt_screen();
+                if !self.scene3d.placements().is_empty() {
+                    self.scene3d.clear_alt_screen();
+                }
                 self.keyboard[ALTERNATE].clear();
                 self.pointer_stack.clear();
                 if self.pointer_shape_set {
@@ -4953,9 +5005,15 @@ impl Perform for Terminal {
         self.stats.apc += 1;
         self.last_char = None;
         self.last_grapheme_extra.clear();
-        let Some(payload) = data.strip_prefix(b"G") else { return };
-        let ctx = self.graphics_context();
-        let outcome = self.graphics.handle(payload, &ctx);
+        let outcome = if let Some(payload) = data.strip_prefix(b"G") {
+            let ctx = self.graphics_context();
+            self.graphics.handle(payload, &ctx)
+        } else if let Some(payload) = data.strip_prefix(b"T3") {
+            let ctx = self.graphics_context();
+            self.scene3d.handle(payload, &ctx)
+        } else {
+            return;
+        };
         if let Some(response) = outcome.response {
             self.respond(&response);
         }

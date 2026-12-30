@@ -1552,18 +1552,26 @@ fn respond(control: &Control, result: Result<(), String>) -> Outcome {
     Outcome { response: Some(response.into_bytes()), cursor_advance: None }
 }
 
-fn read_limited(mut file: std::fs::File, control: &Control) -> Result<Vec<u8>, String> {
+fn read_limited(mut file: std::fs::File, offset: usize, size: usize, max_transfer: usize) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    if control.offset > 0 {
-        std::io::copy(&mut (&mut file).take(control.offset as u64), &mut std::io::sink())
-            .map_err(|e| format!("EBADF:{e}"))?;
+    if offset > 0 {
+        std::io::copy(&mut (&mut file).take(offset as u64), &mut std::io::sink()).map_err(|e| format!("EBADF:{e}"))?;
     }
-    let limit = if control.size > 0 { control.size } else { MAX_TRANSFER };
+    let limit = if size > 0 { size.min(max_transfer) } else { max_transfer };
     file.take(limit as u64).read_to_end(&mut data).map_err(|e| format!("EBADF:{e}"))?;
     Ok(data)
 }
 
-fn read_file(path: &str, control: &Control) -> Result<Vec<u8>, String> {
+/// Reads a regular file safely, refusing system pseudo-filesystems (`/proc`, `/sys`, `/dev`
+/// except `/dev/shm`) and optionally unlinking temporary files whose path contains
+/// `unlink_temp_marker` inside a canonical temporary directory.
+pub(crate) fn read_file_checked(
+    path: &str,
+    offset: usize,
+    size: usize,
+    max_transfer: usize,
+    unlink_temp_marker: Option<&str>,
+) -> Result<Vec<u8>, String> {
     // Never read device or kernel files, whatever an application asks for.
     let canonical = std::fs::canonicalize(path).map_err(|e| format!("EBADF:{e}"))?;
     let denied = ["/proc", "/sys", "/dev"].iter().any(|prefix| canonical.starts_with(prefix))
@@ -1576,42 +1584,57 @@ fn read_file(path: &str, control: &Control) -> Result<Vec<u8>, String> {
         return Err("EINVAL:not a regular file".into());
     }
     let file = std::fs::File::open(&canonical).map_err(|e| format!("EBADF:{e}"))?;
-    let data = read_limited(file, control)?;
-    if control.medium == b't' {
+    let data = read_limited(file, offset, size, max_transfer)?;
+    if let Some(marker) = unlink_temp_marker {
         // Temporary files must be deleted after reading, but only obvious ones.
         // Directories are canonicalized too: on macOS they are links into /private.
         let in_temp = [std::env::temp_dir(), "/tmp".into(), "/dev/shm".into()]
             .into_iter()
             .any(|dir| canonical.starts_with(std::fs::canonicalize(&dir).unwrap_or(dir)));
-        if in_temp && path.contains("tty-graphics-protocol") {
+        if in_temp && path.contains(marker) {
             let _ = std::fs::remove_file(&canonical);
         }
     }
     Ok(data)
 }
 
-/// Reads a POSIX shared memory object by name and unlinks it, as the spec requires.
-fn read_shared_memory(name: &str, control: &Control) -> Result<Vec<u8>, String> {
+fn read_file(path: &str, control: &Control) -> Result<Vec<u8>, String> {
+    let unlink = (control.medium == b't').then_some("tty-graphics-protocol");
+    read_file_checked(path, control.offset, control.size, MAX_TRANSFER, unlink)
+}
+
+/// Reads a POSIX shared memory object by name and unlinks it.
+pub(crate) fn read_shared_memory_checked(
+    name: &str,
+    offset: usize,
+    size: usize,
+    max_transfer: usize,
+) -> Result<Vec<u8>, String> {
     let name = name.trim_start_matches('/');
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return Err("EINVAL:invalid shared memory name".into());
     }
     let name = format!("/{name}");
-    let data = map_shared_memory(&name, control);
+    let data = map_shared_memory(&name, offset, size, max_transfer);
     let _ = rustix::shm::unlink(name.as_str());
     data
 }
 
+/// Reads a POSIX shared memory object by name and unlinks it, as the spec requires.
+fn read_shared_memory(name: &str, control: &Control) -> Result<Vec<u8>, String> {
+    read_shared_memory_checked(name, control.offset, control.size, MAX_TRANSFER)
+}
+
 /// Copies the requested range of a shared memory object. It is mapped rather
 /// than read, because macOS cannot `read` shared memory.
-fn map_shared_memory(name: &str, control: &Control) -> Result<Vec<u8>, String> {
+fn map_shared_memory(name: &str, offset: usize, size: usize, max_transfer: usize) -> Result<Vec<u8>, String> {
     use rustix::mm::{MapFlags, ProtFlags};
     let fd = rustix::shm::open(name, rustix::shm::OFlags::RDONLY, rustix::fs::Mode::empty())
         .map_err(|e| format!("EBADF:{e}"))?;
     // macOS rounds the object up to whole pages; the `S` key gives the exact size.
     let len = usize::try_from(rustix::fs::fstat(&fd).map_err(|e| format!("EBADF:{e}"))?.st_size).unwrap_or(0);
-    let start = control.offset.min(len);
-    let limit = if control.size > 0 { control.size } else { MAX_TRANSFER };
+    let start = offset.min(len);
+    let limit = if size > 0 { size.min(max_transfer) } else { max_transfer };
     let count = (len - start).min(limit);
     if count == 0 {
         return Ok(Vec::new());

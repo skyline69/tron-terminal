@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 tron-core = { path = "../crates/tron-core" }
+tron-3d = { path = "../crates/tron-3d", default-features = false, features = ["decode"] }
 
 [[bin]]
 name = "terminal"
@@ -28,6 +29,13 @@ bench = false
 [[bin]]
 name = "graphics"
 path = "fuzz_targets/graphics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scene3d"
+path = "fuzz_targets/scene3d.rs"
 test = false
 doc = false
 bench = false

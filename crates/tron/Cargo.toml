@@ -15,7 +15,7 @@ categories = ["command-line-utilities", "gui", "rendering"]
 workspace = true
 
 [dependencies]
-libtron = { workspace = true, features = ["pty", "render", "winit"] }
+libtron = { workspace = true, features = ["pty", "render", "3d", "winit"] }
 tron-core.workspace = true
 tron-pty.workspace = true
 tron-font.workspace = true

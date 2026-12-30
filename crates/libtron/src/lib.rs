@@ -14,11 +14,12 @@
 
 pub use tron_core as core;
 pub use tron_core::{
-    Cell, Color, ColorKind, CommandMark, CursorShape, CursorState, Extended, ExtendedTable, FileLink, Flags, Graphics,
-    Grid, Hyperlink, Image, LineSize, LinkMatch, Modes, NotifyWhen, PLACEHOLDER, Palette, Params, Parser, Perform,
-    PlaceholderCell, Placement, Point, ProgramState, ProgramStatus, Progress, Row, RowRef, SearchCase, SearchMatch,
-    SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, Stats, TermEvent, Terminal,
-    TextSize, input, mouse, placeholder_cell,
+    AnimationMode, AssetFormat, CameraSpec, Cell, Color, ColorKind, CommandMark, CursorShape, CursorState, Extended,
+    ExtendedTable, FileLink, Flags, Graphics, Grid, Hyperlink, Image, InteractionMode, LineSize, LinkMatch, Modes,
+    NotifyWhen, PLACEHOLDER, Palette, Params, Parser, Perform, PlaceholderCell, Placement, Point, ProgramState,
+    ProgramStatus, Progress, Row, RowRef, Scene3d, Scene3dAsset, Scene3dPlacement, SearchCase, SearchMatch,
+    SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, ShadingMode, Snapshot, Stats, TermEvent,
+    Terminal, TextSize, ViewportBackground, ViewportCursor, input, mouse, placeholder_cell,
 };
 
 #[cfg(feature = "pty")]
@@ -47,6 +48,14 @@ pub use tron_render::{
     BackgroundImageData, BackgroundImageFit, GlowLine, Gpu, InstalledShaders, LinkHighlight, Overlay, PostShader,
     RenderError, RenderStats, Renderer, Scrollbar, Streak, SurfaceRenderer, TerminalRenderer, Theme, ViewportKey,
     ViewportNamespace, ViewportPlacement, ViewportTexture,
+};
+
+#[cfg(feature = "3d")]
+pub use tron_3d as scene3d;
+
+#[cfg(feature = "3d")]
+pub use tron_3d::{
+    DeleteSelector, HitViewport, OrbitCamera, PlaceOptions, Scene3dRenderer, UpdateOptions, ViewportSink,
 };
 
 #[cfg(feature = "winit")]

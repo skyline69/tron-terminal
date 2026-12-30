@@ -47,8 +47,9 @@ use tron_config::{
     Action, Animation, Bell, BindKey, Binding, Blinking, Config, KeyCombo, NotifyMode, Osc52, Paths, Watcher,
 };
 use tron_core::{
-    CursorShape, FileLink, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchCase, SearchMatch,
-    SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, Snapshot, TermEvent, Terminal,
+    CursorShape, FileLink, InteractionMode, LinkMatch, Modes, NotifyWhen, Palette, Parser, Progress, SearchCase,
+    SearchMatch, SearchMatcher, SearchOptions, Selection, SelectionKind, SelectionRange, ShadingMode, Snapshot,
+    TermEvent, Terminal, ViewportCursor,
 };
 use tron_font::FontSystem;
 use tron_inspect::Inspector;
@@ -329,6 +330,7 @@ fn seed_terminal_config(term: &mut Terminal, config: &Config, paths: Option<&Pat
     term.set_ambiguous_width(config.font.ambiguous_width);
     let limit = config.images.memory_limit as usize * 1024 * 1024;
     term.graphics_mut().set_limits(limit, config.images.file_transfer);
+    term.scene3d_mut().set_limits(limit, config.images.file_transfer);
 }
 
 /// Pads an atomic field onto its own cache line so hot producer/consumer
@@ -812,6 +814,21 @@ enum ClipboardTarget {
     Osc52 { target: String, terminator: &'static str },
 }
 
+#[derive(Copy, Clone, Debug)]
+struct Viewport3dDrag {
+    key: (u32, u32),
+    pan: bool,
+    last: (f64, f64),
+    cursor: CursorIcon,
+}
+
+#[derive(Default)]
+struct Viewport3dState {
+    focused: Option<(u32, u32)>,
+    drag: Option<Viewport3dDrag>,
+    last_click: Option<((u32, u32), Instant)>,
+}
+
 struct Session {
     // Declared before `window`: it must be dropped before the Wayland display.
     clipboard: OnceCell<Clipboard>,
@@ -824,6 +841,8 @@ struct Session {
     window: Arc<dyn Window>,
     proxy: EventLoopProxy,
     renderer: Renderer,
+    scene3d: libtron::Scene3dRenderer,
+    viewport3d: Viewport3dState,
     fonts: FontSystem,
     font_family: String,
     shared: Arc<Shared>,
@@ -1156,6 +1175,8 @@ impl App {
             screenshot: None,
             window,
             proxy: self.proxy.clone(),
+            scene3d: libtron::Scene3dRenderer::new(renderer.gpu()),
+            viewport3d: Viewport3dState::default(),
             renderer,
             fonts,
             font_family: config.font.family.clone(),
@@ -1881,6 +1902,7 @@ impl App {
                     session.blink_epoch = Instant::now();
                 } else {
                     session.mouse.buttons.clear();
+                    session.viewport3d.drag = None;
                 }
                 if let Some(accessibility) = &mut session.accessibility {
                     accessibility.set_focused(focused);
@@ -1933,6 +1955,9 @@ impl App {
                             Some(Action::Search) => session.search_step(true, false),
                             _ => session.search_key(&event),
                         }
+                        return;
+                    }
+                    if session.viewport3d_key(&event) {
                         return;
                     }
                     if let Some(action) = action {
@@ -2058,6 +2083,9 @@ impl App {
                 } else {
                     (0.0, dy)
                 };
+                if dy != 0.0 && session.viewport3d_wheel(dy) {
+                    return;
+                }
                 if dy != 0.0 {
                     session.scroll_x_accumulator = 0.0;
                     session.scroll(dy, precise);
@@ -3032,6 +3060,7 @@ impl Session {
 
         // Built without the lock, so the reader keeps parsing meanwhile.
         let t_prep = Instant::now();
+        self.scene3d.sync_and_render(&self.snapshot, self.fonts.metrics(), &mut self.renderer);
         self.renderer.prepare(&self.snapshot, &mut self.fonts, self.focused);
         let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         if let Some(due) = self.renderer.next_blink_wake(now) {
@@ -4009,6 +4038,8 @@ impl Session {
         let padding = padding(self.settings.padding, self.scale_factor);
         self.renderer =
             pollster::block_on(Renderer::new(self.window.clone(), size.width, size.height, metrics, padding, theme))?;
+        self.scene3d = libtron::Scene3dRenderer::new(self.renderer.gpu());
+        self.viewport3d = Viewport3dState::default();
         self.pending_size = None;
         self.renderer.set_center_grid(config.window.center_grid);
         self.renderer.set_padding(padding, self.top_inset);
@@ -4188,7 +4219,9 @@ impl Session {
         let over_palette = palette.is_some();
         let search = self.search_hit();
         let notice = self.notice_hit();
-        let icon = if matches!(palette, Some(panel::PaletteHit::Entry(_)))
+        let icon = if let Some(drag) = self.viewport3d.drag {
+            drag.cursor
+        } else if matches!(palette, Some(panel::PaletteHit::Entry(_)))
             || matches!(search, Some(panel::SearchHit::Regex | panel::SearchHit::Case))
             || (!over_palette && matches!(notice, Some(panel::NoticeHit::Button(_))))
         {
@@ -4202,6 +4235,8 @@ impl Session {
             CursorIcon::Default
         } else if self.hovered_link.is_some() {
             CursorIcon::Pointer
+        } else if let Some(cursor) = self.viewport3d_hover_cursor() {
+            cursor
         } else if self.mouse_reporting(modes) {
             self.app_pointer.unwrap_or(CursorIcon::Default)
         } else {
@@ -4252,6 +4287,167 @@ impl Session {
 
     fn mouse_reporting(&self, modes: Modes) -> bool {
         modes.intersects(Modes::MOUSE_TRACKING) && !self.modifiers.shift_key()
+    }
+
+    fn hit_3d_viewport(&self, x: f64, y: f64) -> Option<libtron::HitViewport> {
+        if self.snapshot.scene3d_placements.is_empty() {
+            return None;
+        }
+        self.scene3d.hit_test(
+            &self.snapshot,
+            x,
+            y,
+            self.fonts.metrics(),
+            self.renderer.content_origin(),
+            self.renderer_scroll_offset(),
+        )
+    }
+
+    fn viewport3d_hover_cursor(&self) -> Option<CursorIcon> {
+        if self.modifiers.shift_key() {
+            return None;
+        }
+        let hit = self.hit_3d_viewport(self.mouse.position.0, self.mouse.position.1)?;
+        match &hit.cursor {
+            ViewportCursor::Named(name) => pointer_icon(name),
+            ViewportCursor::Auto if hit.interaction == InteractionMode::Local => Some(CursorIcon::Grab),
+            ViewportCursor::Auto => None,
+        }
+    }
+
+    fn resolve_drag_cursor(cursor: &ViewportCursor) -> CursorIcon {
+        match cursor {
+            ViewportCursor::Named(name) => pointer_icon(name).unwrap_or(CursorIcon::Grabbing),
+            ViewportCursor::Auto => CursorIcon::Grabbing,
+        }
+    }
+
+    fn viewport3d_button(&mut self, pressed: bool, button: MouseButton) -> bool {
+        if !pressed {
+            if self.viewport3d.drag.take().is_some() {
+                let modes = self.shared.term.lock().modes();
+                self.update_pointer_icon(modes);
+                return true;
+            }
+            return false;
+        }
+        if self.modifiers.shift_key() {
+            return false;
+        }
+        let (x, y) = self.mouse.position;
+        let Some(hit) = self.hit_3d_viewport(x, y) else {
+            self.viewport3d.focused = None;
+            return false;
+        };
+        if hit.interaction != InteractionMode::Local {
+            return false;
+        }
+        let key = hit.key();
+        let drag_cursor = Self::resolve_drag_cursor(&hit.drag_cursor);
+        match button {
+            MouseButton::Left => {
+                self.viewport3d.focused = Some(key);
+                let now = Instant::now();
+                let is_double = self
+                    .viewport3d
+                    .last_click
+                    .is_some_and(|(prev_key, at)| prev_key == key && now.duration_since(at) <= MULTI_CLICK);
+                if is_double {
+                    self.viewport3d.last_click = None;
+                    if self.scene3d.reset_camera(key) {
+                        self.schedule_redraw();
+                    }
+                    return true;
+                }
+                self.viewport3d.last_click = Some((key, now));
+                self.viewport3d.drag =
+                    Some(Viewport3dDrag { key, pan: self.modifiers.alt_key(), last: (x, y), cursor: drag_cursor });
+                let modes = self.shared.term.lock().modes();
+                self.update_pointer_icon(modes);
+                true
+            }
+            MouseButton::Middle => {
+                self.viewport3d.focused = Some(key);
+                self.viewport3d.drag = Some(Viewport3dDrag { key, pan: true, last: (x, y), cursor: drag_cursor });
+                let modes = self.shared.term.lock().modes();
+                self.update_pointer_icon(modes);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn viewport3d_moved(&mut self, x: f64, y: f64) -> bool {
+        let Some(mut drag) = self.viewport3d.drag else {
+            return false;
+        };
+        let dx = (x - drag.last.0) as f32;
+        let dy = (y - drag.last.1) as f32;
+        drag.last = (x, y);
+        self.viewport3d.drag = Some(drag);
+        let changed = if drag.pan { self.scene3d.pan(drag.key, dx, dy) } else { self.scene3d.orbit(drag.key, dx, dy) };
+        if changed {
+            self.schedule_redraw();
+        }
+        true
+    }
+
+    fn viewport3d_wheel(&mut self, dy: f32) -> bool {
+        let (x, y) = self.mouse.position;
+        let Some(hit) = self.hit_3d_viewport(x, y) else {
+            return false;
+        };
+        if hit.interaction != InteractionMode::Local {
+            return false;
+        }
+        // In scrollback, bare wheel scrolls history unless this viewport is focused or Ctrl is held.
+        let zoom_allowed =
+            self.snapshot.alt_screen || self.viewport3d.focused == Some(hit.key()) || self.modifiers.control_key();
+        if !zoom_allowed {
+            return false;
+        }
+        if self.scene3d.zoom(hit.key(), dy) {
+            self.schedule_redraw();
+        }
+        true
+    }
+
+    fn viewport3d_key(&mut self, event: &KeyEvent) -> bool {
+        let Some(key) = self.viewport3d.focused else {
+            return false;
+        };
+        if self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.meta_key() {
+            self.viewport3d.focused = None;
+            return false;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.viewport3d.focused = None;
+                true
+            }
+            Key::Character(ch) => {
+                let changed = match ch.as_str() {
+                    "w" | "W" => self.scene3d.set_shading(key, ShadingMode::Wireframe),
+                    "n" | "N" => self.scene3d.set_shading(key, ShadingMode::Normals),
+                    "m" | "M" => self.scene3d.set_shading(key, ShadingMode::Matcap),
+                    "p" | "P" => self.scene3d.set_shading(key, ShadingMode::Pbr),
+                    "u" | "U" => self.scene3d.set_shading(key, ShadingMode::Unlit),
+                    "r" | "R" => self.scene3d.reset_camera(key),
+                    _ => {
+                        self.viewport3d.focused = None;
+                        return false;
+                    }
+                };
+                if changed {
+                    self.schedule_redraw();
+                }
+                true
+            }
+            _ => {
+                self.viewport3d.focused = None;
+                false
+            }
+        }
     }
 
     fn pointer_button(&mut self, pressed: bool, button: MouseButton) {
@@ -4319,6 +4515,9 @@ impl Session {
                 }
                 return;
             }
+        }
+        if self.viewport3d_button(pressed, button) {
+            return;
         }
         // Clicks on the title bar move the window; they select nothing.
         if pressed && self.in_title_bar(self.mouse.position.1) {
@@ -4481,6 +4680,9 @@ impl Session {
 
     fn pointer_moved(&mut self, x: f64, y: f64) {
         self.mouse.position = (x, y);
+        if self.viewport3d_moved(x, y) {
+            return;
+        }
         if self.scrollbar.grab.is_some() {
             self.drag_scrollbar(y);
             return;
@@ -4536,6 +4738,11 @@ impl Session {
         let modes = self.shared.term.lock().modes();
         if self.link_modifier() || self.hovered_link.is_some() {
             self.update_hover_with_modes(modes);
+        }
+        if !self.snapshot.scene3d_placements.is_empty()
+            || !matches!(self.pointer_icon, CursorIcon::Text | CursorIcon::Default)
+        {
+            self.update_pointer_icon(modes);
         }
         let (row, col) = self.renderer.cell_at(x, y);
         if self.top_inset > 0.0 {

@@ -15,6 +15,7 @@ repository = "https://github.com/skyline69/tron-terminal"
 [workspace.dependencies]
 libtron = { path = "crates/libtron" }
 tron-core = { path = "crates/tron-core" }
+tron-3d = { path = "crates/tron-3d" }
 tron-pty = { path = "crates/tron-pty" }
 tron-font = { path = "crates/tron-font" }
 tron-render = { path = "crates/tron-render" }
@@ -143,6 +144,7 @@ pollster = "1.0.3"
 rustix = { version = "1.1.7", features = ["pty", "termios", "process", "fs", "stdio", "shm", "mm", "param", "system", "event"] }
 smithay-clipboard = "0.7.3"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 swash = "0.2.11"
 tar = { version = "0.4.47", default-features = false }
