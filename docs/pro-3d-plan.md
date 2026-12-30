@@ -44,7 +44,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 | **Rendering Pipeline** | Separate 3D command submit, 4x MSAA, static frame cache | Shared `CommandEncoder` pass, frustum culling, uniform ring buffer, dynamic drag scaling, point-cloud octree LOD + 3D Gaussian Splatting |
 | **External GPU Surfaces** | `$TRON_SURFACE_SOCK` (`DMA-BUF`, `IOSurface`, `SHM`) | Explicit sync fences (`sync_file` / `MTLSharedEvent`), double-buffered tear-free swapchain, true zero-copy Blender viewport bridge |
 | **Ecosystem & Tooling** | `ratatui` example, Blender `.glb` live script, C99 & WASM crates (`g3d` split into standalone repo) | Standalone `g3d` CLI (`--watch`, `inspect`, `gallery`, `diff`), Python SDK (PyTorch/NumPy/Open3D/ROS2), zero-copy Blender add-on, Bevy/wgpu adapters |
-| **Settings & Configuration** | Flat 31-row Settings list, no `/` search, no `[scene3d]` config section | Categorized Settings UI with left rail, live `/` search across labels/keys/descriptions, dedicated `3D & Graphics` (`[scene3d]`) section wired live |
+| **Settings & Configuration** | Flat 31-row Settings list, no `/` search, no `[scene3d]` config section, hardcoded `LowPower` GPU | Categorized Settings UI with left rail, live `/` search across labels/keys/descriptions, dedicated `3D & Graphics` (`[scene3d]`) section + selectable GPU adapter (`auto` / `high-performance` / specific GPU) |
 | **Quality Assurance** | 4 GPU tests + 1 fuzz target | Automated Khronos `glTF-Sample-Assets` visual SSIM suite + full protocol & decoder fuzzing |
 
 ---
@@ -73,7 +73,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
   - `Font & Text`: Font, font size, ligatures, hinting, font thickening, right-to-left text, minimum contrast
   - `Window & Background`: Opacity, blur, display sync, horizontal/vertical padding, secure input badge, background image/opacity/fit
   - `Shaders`: Shader animation, animation frame rate, pause animations after
-  - `3D & Graphics`: all `[scene3d]` controls above
+  - `3D & Graphics`: GPU adapter selector (`auto` / `high-performance` / detected GPUs) and all `[scene3d]` controls above
   - `Cursor & Scroll`: Cursor shape, cursor blinking, scrollback, smooth scrolling, copy on select
   - `Shell & Agents`: Command exit marks, agent text fade-in, agent finish notify, bell, notifications
   - `Startup`: Startup screen, startup animations
@@ -83,6 +83,16 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 - Wire `Tab::Settings` into `tron-startup`'s existing search infrastructure (`searchable(tab)`, `draw_search()`, `matches_query()`, `follow_search()`).
 - Match search queries case-insensitively across setting label, category name, `config.toml` key (for example `scene3d.msaa`, `opacity`, `scrollback`), and help text.
 - Automatically search across all categories regardless of the active category rail selection, showing a compact category label on matched rows and a clear empty state when no setting matches.
+
+#### 3.5.4 GPU Adapter Selection (`crates/tron-config/src/lib.rs`, `crates/tron-render/src/lib.rs`, `crates/tron/src/main.rs`, `crates/tron-startup/src/settings.rs`)
+- Replace the hardcoded `wgpu::PowerPreference::LowPower` in `Gpu::open` with a configurable `gpu` setting (surfaced in the `3D & Graphics` Settings category):
+  - `auto` (default): Uses `wgpu::PowerPreference::LowPower` directly without enumerating adapters, preserving Tron's ~5 ms cold start and keeping sleeping laptop dGPUs off.
+  - `low-power`: Explicitly prefers the integrated GPU (`PowerPreference::LowPower`).
+  - `high-performance`: Prefers the discrete GPU (`PowerPreference::HighPerformance`) for heavy PBR, 4K 4x MSAA, point clouds, and zero-copy `$TRON_SURFACE_SOCK` (`DMA-BUF`) sharing with dGPU apps like Blender, Godot, Unity, or PyTorch.
+  - `<adapter name>`: Matches a specific GPU adapter name (with clean fallback to `auto` plus a warning log if that GPU is unavailable, such as an unplugged eGPU).
+- Keep a single shared `wgpu::Device` for both `tron-render` and `tron-3d` so 3D viewports composite directly into the terminal frame with zero cross-GPU copies.
+- Enumerate available hardware adapters (`wgpu::Instance::enumerate_adapters`) lazily only when opening Settings or when a specific adapter name is configured, never during default `auto` startup.
+- Show the currently active GPU (`Active: <adapter> (<backend>)`) and an `Applies on restart` note in the Settings description footer when changed.
 
 ---
 
@@ -283,7 +293,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 ## 4. Recommended Execution Order & Domain Tracks
 
 ```text
-Phase 3.5 (Categorized Settings UI + `/` Search + `[scene3d]` Config - v0.6 Polish)
+Phase 3.5 (Categorized Settings UI + `/` Search + `[scene3d]` Config + GPU Selection - v0.6 Polish)
    │
    └──► Phase 4 (Full PBR + IBL + Shadows + Alpha)
            │
