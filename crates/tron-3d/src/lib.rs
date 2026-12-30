@@ -18,16 +18,29 @@ pub mod formats;
 #[cfg(feature = "decode")]
 pub mod glb;
 
+#[cfg(all(unix, feature = "external"))]
+pub mod external;
+
 #[cfg(feature = "render")]
 pub mod render;
 
 pub use math::OrbitCamera;
 pub use protocol::{
     CamEvent, DeleteSelector, PickEvent, PlaceOptions, T3Event, UpdateOptions, encode_cam_event, encode_delete,
-    encode_load_file, encode_load_inline, encode_load_inline_format, encode_pick_event, encode_place, encode_query,
-    encode_transmit_and_place_file, encode_transmit_and_place_inline, encode_transmit_and_place_inline_format,
-    encode_update, format_from_path, parse_t3_event, placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
+    encode_load_external, encode_load_file, encode_load_inline, encode_load_inline_format, encode_pick_event,
+    encode_place, encode_query, encode_transmit_and_place_external, encode_transmit_and_place_file,
+    encode_transmit_and_place_inline, encode_transmit_and_place_inline_format, encode_update, format_from_path,
+    parse_t3_event, placeholder_cell_str, placeholder_fg_rgb, placeholder_ul_rgb,
 };
+
+#[cfg(all(unix, feature = "external"))]
+pub use external::{
+    ExternalPixelFormat, ExternalSurfaceError, MAX_EXTERNAL_DIM, SURFACE_SOCK_ENV, SURFACE_TOKEN_ENV, SurfaceClient,
+    create_shm_fd,
+};
+
+#[cfg(all(unix, feature = "render"))]
+pub use external::{ExternalSurfaceRegistry, ExternalSurfaceServer};
 
 #[cfg(feature = "decode")]
 pub use formats::{MAX_POINTS, build_demo_ply_cloud, build_demo_stl, decode_asset, decode_ply, decode_stl};

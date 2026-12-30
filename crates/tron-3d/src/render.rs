@@ -6,20 +6,24 @@
 
 use std::collections::HashMap as StdHashMap;
 use std::mem::size_of;
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use foldhash::{HashMap, HashMapExt};
 use serde::Deserialize;
 use tron_core::{
-    AnimationMode, InteractionMode, Scene3dAsset, Scene3dPlacement, ShadingMode, Snapshot, ViewportBackground,
-    ViewportCursor, placeholder_cell,
+    AnimationMode, AssetFormat, InteractionMode, Scene3dAsset, Scene3dPlacement, ShadingMode, Snapshot,
+    ViewportBackground, ViewportCursor, placeholder_cell,
 };
 use tron_font::CellMetrics;
 use tron_render::{
     Gpu, SurfaceRenderer, TerminalRenderer, ViewportKey, ViewportNamespace, ViewportPlacement, ViewportTexture,
 };
 
+#[cfg(unix)]
+use crate::external::{ExternalSurfaceRegistry, ImportedExternalSurface};
 use crate::formats::decode_asset;
 use crate::glb::{DecodedMaterial, DecodedScene, Point3d, Vertex3d};
 use crate::math::{
@@ -824,6 +828,10 @@ pub struct Scene3dRenderer {
     pipelines: Option<Gpu3dPipelines>,
     assets: HashMap<u32, GpuAsset>,
     viewports: HashMap<(u32, u32), ViewportEntry>,
+    #[cfg(unix)]
+    external_registry: Option<Arc<ExternalSurfaceRegistry>>,
+    #[cfg(unix)]
+    external_textures: HashMap<String, Option<ImportedExternalSurface>>,
     active_keys: Vec<ViewportKey>,
     tick: u64,
     last_tick: Option<Instant>,
@@ -836,10 +844,26 @@ impl Scene3dRenderer {
             pipelines: None,
             assets: HashMap::new(),
             viewports: HashMap::new(),
+            #[cfg(unix)]
+            external_registry: None,
+            #[cfg(unix)]
+            external_textures: HashMap::new(),
             active_keys: Vec::new(),
             tick: 0,
             last_tick: None,
         }
+    }
+
+    /// Attaches a local [`ExternalSurfaceRegistry`] (`$TRON_SURFACE_SOCK`) so `f=ext,t=e`
+    /// placements import and composite directly through `tron-render`'s `External` viewport slots.
+    #[cfg(unix)]
+    pub fn set_external_surfaces(&mut self, registry: Arc<ExternalSurfaceRegistry>) {
+        self.external_registry = Some(registry);
+    }
+
+    /// True if any external GPU surface placement is currently visible in this renderer.
+    pub fn has_external_surfaces(&self) -> bool {
+        self.active_keys.iter().any(|k| k.namespace == ViewportNamespace::External)
     }
 
     /// Marks the start of a pointer drag on `key`, stopping any coasting inertia.
@@ -1220,28 +1244,89 @@ impl Scene3dRenderer {
         }
 
         let (_, adapter, device, queue) = self.gpu.handles();
-        let pipes = self.pipelines.get_or_insert_with(|| Gpu3dPipelines::new(adapter, device, queue));
 
-        // Decode & upload any new or replaced visible assets.
+        // Partition visible placements: external GPU surfaces (`f=ext,t=e`) bypass 3D mesh pipelines
+        // completely so using zero-copy external textures does NOT even initialize 3D WGSL shaders!
+        let mut has_mesh_scene = false;
         for p in &visible {
             let Some(asset) = snapshot.scene3d_assets.get(&p.asset_id) else { continue };
-            let needs_upload = self.assets.get(&p.asset_id).is_none_or(|gpu| gpu.generation != asset.generation);
-            if needs_upload {
-                if let Some(gpu_asset) = GpuAsset::from_asset(device, queue, pipes, asset, tick) {
-                    self.assets.insert(p.asset_id, gpu_asset);
-                }
-            } else if let Some(gpu_asset) = self.assets.get_mut(&p.asset_id) {
-                gpu_asset.last_used_tick = tick;
+            if asset.format == AssetFormat::External {
+                continue;
             }
+            has_mesh_scene = true;
         }
-        evict_gpu_assets(&mut self.assets, tick);
+
+        let pipes =
+            has_mesh_scene.then(|| self.pipelines.get_or_insert_with(|| Gpu3dPipelines::new(adapter, device, queue)));
+
+        // Decode & upload any new or replaced visible mesh/point-cloud assets.
+        if let Some(pipes) = pipes.as_deref() {
+            for p in &visible {
+                let Some(asset) = snapshot.scene3d_assets.get(&p.asset_id) else { continue };
+                if asset.format == AssetFormat::External {
+                    continue;
+                }
+                let needs_upload = self.assets.get(&p.asset_id).is_none_or(|gpu| gpu.generation != asset.generation);
+                if needs_upload {
+                    if let Some(gpu_asset) = GpuAsset::from_asset(device, queue, pipes, asset, tick) {
+                        self.assets.insert(p.asset_id, gpu_asset);
+                    }
+                } else if let Some(gpu_asset) = self.assets.get_mut(&p.asset_id) {
+                    gpu_asset.last_used_tick = tick;
+                }
+            }
+            evict_gpu_assets(&mut self.assets, tick);
+        }
 
         let mut encoder: Option<wgpu::CommandEncoder> = None;
         let mut placements_out = Vec::with_capacity(visible.len());
         let mut new_active_keys = Vec::with_capacity(visible.len());
         let mut any_changed = false;
 
+        #[cfg(unix)]
+        let mut live_ext_handles: Vec<String> = Vec::new();
+
         for p in &visible {
+            let Some(asset) = snapshot.scene3d_assets.get(&p.asset_id) else { continue };
+            if asset.format == AssetFormat::External {
+                #[cfg(unix)]
+                if let (Some(registry), Some(handle)) = (self.external_registry.as_ref(), asset.external_handle()) {
+                    live_ext_handles.push(handle.to_owned());
+                    let slot = self.external_textures.entry(handle.to_owned()).or_insert(None);
+                    match registry.sync_texture(handle, device, queue, slot) {
+                        Ok(Some((view, size, generation))) => {
+                            let render_key = ViewportKey {
+                                namespace: ViewportNamespace::External,
+                                asset_id: p.asset_id,
+                                placement_id: p.placement_id,
+                            };
+                            any_changed |= sink
+                                .bind_viewport_texture(render_key, Some(ViewportTexture { view, size, generation }));
+                            new_active_keys.push(render_key);
+                            placements_out.push(ViewportPlacement {
+                                key: render_key,
+                                line: p.line,
+                                col: p.col,
+                                cols: p.cols,
+                                rows: p.rows,
+                                offset_x: p.offset_x,
+                                offset_y: p.offset_y,
+                                z: p.z,
+                                alt_screen: p.alt_screen,
+                                virtual_placement: p.virtual_placement,
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            log::warn!("tron-3d: failed to import external surface `{handle}`: {err}");
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let Some(pipes) = pipes.as_deref() else { continue };
             let Some(gpu_asset) = self.assets.get_mut(&p.asset_id) else { continue };
             let px_w = (p.cols.saturating_mul(metrics.width).saturating_sub(p.offset_x)).clamp(1, MAX_VIEWPORT_DIM);
             let px_h = (p.rows.saturating_mul(metrics.height).saturating_sub(p.offset_y)).clamp(1, MAX_VIEWPORT_DIM);
@@ -1345,6 +1430,9 @@ impl Scene3dRenderer {
         if let Some(enc) = encoder {
             queue.submit([enc.finish()]);
         }
+
+        #[cfg(unix)]
+        self.external_textures.retain(|handle, _| live_ext_handles.iter().any(|h| h == handle));
 
         // Unbind any previously bound keys no longer visible.
         for old_key in &self.active_keys {

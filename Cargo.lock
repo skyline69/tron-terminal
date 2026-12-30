@@ -2813,6 +2813,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -4671,6 +4672,9 @@ dependencies = [
  "foldhash",
  "log",
  "miniz_oxide 0.9.1",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "parking_lot 0.13.0",
  "png",
  "pollster",
  "ratatui",

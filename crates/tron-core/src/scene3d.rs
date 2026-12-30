@@ -35,6 +35,8 @@ pub enum AssetFormat {
     Stl,
     /// ASCII or binary PLY triangle mesh / point cloud (`.ply`).
     Ply,
+    /// Local zero-copy external GPU surface handle registered over `$TRON_SURFACE_SOCK` (`f=ext,t=e`).
+    External,
 }
 
 /// Shading preset for a 3D viewport placement.
@@ -120,6 +122,11 @@ impl Scene3dAsset {
     pub fn byte_len(&self) -> usize {
         self.bytes.len()
     }
+
+    /// Returns the opaque handle string when `self.format == AssetFormat::External`.
+    pub fn external_handle(&self) -> Option<&str> {
+        (self.format == AssetFormat::External).then(|| std::str::from_utf8(&self.bytes).ok()).flatten()
+    }
 }
 
 /// A cell-anchored 3D viewport placement in scrollback or on the alternate screen.
@@ -170,6 +177,7 @@ pub struct Scene3d {
     quota: usize,
     used: usize,
     allow_files: bool,
+    allow_external: bool,
     generation: u64,
 }
 
@@ -190,6 +198,7 @@ impl Scene3d {
             quota: DEFAULT_QUOTA,
             used: 0,
             allow_files: true,
+            allow_external: false,
             generation: 0,
         }
     }
@@ -198,6 +207,11 @@ impl Scene3d {
         self.quota = quota_bytes;
         self.allow_files = allow_files;
         self.evict_to_quota(0);
+    }
+
+    /// Enables or disables local zero-copy external GPU surfaces (`f=ext,t=e`) advertised via `ext=1`.
+    pub fn set_external_surfaces(&mut self, allow: bool) {
+        self.allow_external = allow;
     }
 
     pub fn assets(&self) -> &HashMap<u32, Scene3dAsset> {
@@ -273,7 +287,8 @@ impl Scene3d {
         if control.id > 0 {
             resp.push_str(&format!(",i={}", control.id));
         }
-        resp.push_str(&format!(",v=0,fmt=glb+stl+ply,ext=0,pick=1,max_mem={};OK\x1b\\", self.quota));
+        let (fmt, ext) = if self.allow_external { ("glb+stl+ply+ext", 1) } else { ("glb+stl+ply", 0) };
+        resp.push_str(&format!(",v=0,fmt={fmt},ext={ext},pick=1,max_mem={};OK\x1b\\", self.quota));
         Outcome { response: Some(resp.into_bytes()), cursor_advance: None }
     }
 
@@ -352,13 +367,30 @@ impl Scene3d {
                 }
             }
             b'e' => {
-                return error_outcome(
-                    control.action,
-                    control.id,
-                    control.placement,
-                    control.quiet,
-                    "EUNSUPPORTED:external GPU surfaces require Phase 3",
-                );
+                if !self.allow_external {
+                    return error_outcome(
+                        control.action,
+                        control.id,
+                        control.placement,
+                        control.quiet,
+                        "EPERM:external GPU surfaces are unavailable",
+                    );
+                }
+                if control.format != AssetFormat::External {
+                    return error_outcome(
+                        control.action,
+                        control.id,
+                        control.placement,
+                        control.quiet,
+                        "EINVAL:medium t=e requires f=ext",
+                    );
+                }
+                match decode_utf8_base64(body) {
+                    Ok(handle) => handle.into_bytes(),
+                    Err(err) => {
+                        return error_outcome(control.action, control.id, control.placement, control.quiet, &err);
+                    }
+                }
             }
             _ => {
                 return error_outcome(
@@ -859,6 +891,15 @@ fn validate_asset(format: AssetFormat, bytes: &[u8]) -> Result<(), &'static str>
             }
             Ok(())
         }
+        AssetFormat::External => {
+            if bytes.is_empty()
+                || bytes.len() > 128
+                || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                return Err("EINVAL:invalid external surface handle");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1013,6 +1054,7 @@ impl Control {
                     "glb" => ctrl.format = AssetFormat::Glb,
                     "stl" => ctrl.format = AssetFormat::Stl,
                     "ply" => ctrl.format = AssetFormat::Ply,
+                    "ext" => ctrl.format = AssetFormat::External,
                     other => return Err(format!("EUNSUPPORTED:unsupported format `{other}`")),
                 },
                 "t" => {
@@ -1283,5 +1325,23 @@ mod tests {
         let out = s.handle(req.as_bytes(), &ctx());
         assert_eq!(out.response.as_deref(), Some(&b"\x1b_T3a=T,i=5;OK\x1b\\"[..]));
         assert_eq!(s.assets().get(&5).map(|a| a.bytes.as_ref()), Some(glb.as_slice()));
+    }
+
+    #[test]
+    fn external_surface_requires_opt_in_and_advertises_ext_capability() {
+        let mut s = Scene3d::new();
+        let ext = format!("a=T,i=9,f=ext,t=e;{}", BASE64.encode(b"ext_1"));
+        let denied = s.handle(ext.as_bytes(), &ctx());
+        let resp = String::from_utf8(denied.response.unwrap_or_default()).unwrap_or_default();
+        assert!(resp.contains("EPERM"), "expected EPERM when external surfaces disabled, got {resp:?}");
+
+        s.set_external_surfaces(true);
+        let q = s.handle(b"a=q,i=2", &ctx());
+        let q_resp = String::from_utf8(q.response.unwrap_or_default()).unwrap_or_default();
+        assert!(q_resp.contains("fmt=glb+stl+ply+ext,ext=1"), "expected ext=1 capability, got {q_resp:?}");
+
+        let ok = s.handle(ext.as_bytes(), &ctx());
+        assert_eq!(ok.response.as_deref(), Some(&b"\x1b_T3a=T,i=9;OK\x1b\\"[..]));
+        assert_eq!(s.assets().get(&9).and_then(Scene3dAsset::external_handle), Some("ext_1"));
     }
 }

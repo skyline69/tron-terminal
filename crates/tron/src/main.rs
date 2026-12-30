@@ -192,13 +192,29 @@ fn main() -> anyhow::Result<()> {
 
     // Start the shell immediately while the event loop, window, fonts, and GPU
     // finish initializing in parallel so the prompt (or `-e` command) is ready
+    // Local zero-copy GPU surface server (`$TRON_SURFACE_SOCK` + `$TRON_SURFACE_TOKEN`).
+    let external_surface_dirty = Arc::new(AtomicBool::new(false));
+    let external_wake = WakeProxy::unbound();
+    let external_surfaces = libtron::ExternalSurfaceServer::start(Arc::new({
+        let dirty = external_surface_dirty.clone();
+        let wake = external_wake.clone();
+        move || {
+            if !dirty.swap(true, Ordering::AcqRel) {
+                wake.wake_up();
+            }
+        }
+    }))
+    .map_err(|error| log::warn!("external GPU surfaces disabled: {error}"))
+    .ok();
+    let ext_env = external_surfaces.as_ref().map(|s| (s.socket_path(), s.token()));
+
     // before the first frame.
     let pre_spawned = if !show_startup {
         let initial_launch =
             Launch { command: cli.command.clone(), cwd: cli.working_directory.clone(), startup: false, tab: None };
         let cols = usize::from(config.window.columns).max(1);
         let rows = usize::from(config.window.rows).max(1);
-        let options = build_spawn_options(&config, paths.as_ref(), &initial_launch, None, &startup_token);
+        let options = build_spawn_options(&config, paths.as_ref(), &initial_launch, None, &startup_token, ext_env);
         let wake_proxy = WakeProxy::unbound();
         match Pty::spawn(
             &options,
@@ -207,6 +223,7 @@ fn main() -> anyhow::Result<()> {
             Ok(pty) => {
                 let mut term = Terminal::new(cols, rows, config.scrollback.lines);
                 seed_terminal_config(&mut term, &config, paths.as_ref());
+                term.scene3d_mut().set_external_surfaces(external_surfaces.is_some());
                 let shared = Arc::new(Shared::new(term));
                 match (pty.writer(), pty.reader()) {
                     (Ok(writer), Ok(reader)) => match spawn_writer(writer, shared.clone()) {
@@ -233,6 +250,7 @@ fn main() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::new().context("failed to create event loop")?;
     let proxy = event_loop.create_proxy();
+    external_wake.bind(proxy.clone());
     let pre_spawned = pre_spawned.map(|(pre, wake_proxy)| {
         wake_proxy.bind(proxy.clone());
         if pre.shared.wake_pending.load(Ordering::Acquire) || pre.shared.exited.load(Ordering::Acquire) {
@@ -258,6 +276,8 @@ fn main() -> anyhow::Result<()> {
         preview: None,
         proxy,
         config_dirty,
+        external_surfaces,
+        external_surface_dirty,
         _watcher: None,
         post_first_frame_done: false,
         gpu,
@@ -470,6 +490,8 @@ struct App {
     preview: Option<String>,
     proxy: EventLoopProxy,
     config_dirty: Arc<AtomicBool>,
+    external_surfaces: Option<libtron::ExternalSurfaceServer>,
+    external_surface_dirty: Arc<AtomicBool>,
     _watcher: Option<Watcher>,
     /// True once deferred post-first-frame tasks (config watcher, update check, font warm) started.
     post_first_frame_done: bool,
@@ -847,6 +869,7 @@ struct Session {
     proxy: EventLoopProxy,
     renderer: Renderer,
     scene3d: libtron::Scene3dRenderer,
+    external_surfaces: Option<Arc<libtron::ExternalSurfaceRegistry>>,
     viewport3d: Viewport3dState,
     fonts: FontSystem,
     font_family: String,
@@ -1092,6 +1115,7 @@ impl App {
             let mut term = Terminal::new(cols, rows, config.scrollback.lines);
             // Images sent before the first frame must be sized with the real cell size.
             term.set_cell_pixels(metrics.width, metrics.height);
+            term.scene3d_mut().set_external_surfaces(self.external_surfaces.is_some());
             let pty = Pty::spawn(&self.spawn_options(&launch), window_size(cols, rows, metrics))?;
             let shared = Arc::new(Shared::new(term));
             let input = spawn_writer(pty.writer()?, shared.clone())?;
@@ -1167,6 +1191,11 @@ impl App {
         let display_link = macos::DisplayLink::new(window.as_ref(), window_key(window.id()), self.proxy.clone());
         let fastest_frame = frame_interval(window.as_ref(), self.max_fps);
         let system_theme = window.theme();
+        let external_registry = self.external_surfaces.as_ref().map(libtron::ExternalSurfaceServer::registry);
+        let mut scene3d = libtron::Scene3dRenderer::new(renderer.gpu());
+        if let Some(ref reg) = external_registry {
+            scene3d.set_external_surfaces(reg.clone());
+        }
         let mut session = Session {
             clipboard: OnceCell::new(),
             clipboard_requests: VecDeque::new(),
@@ -1180,7 +1209,8 @@ impl App {
             screenshot: None,
             window,
             proxy: self.proxy.clone(),
-            scene3d: libtron::Scene3dRenderer::new(renderer.gpu()),
+            scene3d,
+            external_surfaces: external_registry,
             viewport3d: Viewport3dState::default(),
             renderer,
             fonts,
@@ -1320,7 +1350,8 @@ impl App {
     }
 
     fn spawn_options(&self, launch: &Launch) -> SpawnOptions {
-        build_spawn_options(&self.config, self.paths.as_ref(), launch, self.max_fps, &self.startup_token)
+        let ext_env = self.external_surfaces.as_ref().map(|s| (s.socket_path(), s.token()));
+        build_spawn_options(&self.config, self.paths.as_ref(), launch, self.max_fps, &self.startup_token, ext_env)
     }
 
     /// Runs deferred app-wide startup work (config hot-reload watcher, update
@@ -1568,6 +1599,7 @@ impl ApplicationHandler for App {
                 session.window.focus_window();
             }
         }
+        let ext_dirty = self.external_surface_dirty.swap(false, Ordering::AcqRel);
         let mut closed = Vec::new();
         let mut previews = Vec::new();
         for (&id, session) in &mut self.sessions {
@@ -1621,6 +1653,8 @@ impl ApplicationHandler for App {
             }
             let a11y_initial =
                 session.accessibility.as_ref().is_some_and(accessibility::Accessibility::has_pending_initial);
+            let ext_surface_frame = ext_dirty
+                && (session.scene3d.has_external_surfaces() || !session.snapshot.scene3d_placements.is_empty());
             if output || read_delta > 0 || newly_exited || restored || harness_changed {
                 let now = Instant::now();
                 if newly_exited || restored || now.duration_since(session.last_password_check) >= PASSWORD_PROMPT_POLL {
@@ -1645,10 +1679,10 @@ impl ApplicationHandler for App {
                 if output {
                     session.note_activity();
                 }
-                if output || read_delta > 0 || newly_exited || restored {
+                if output || read_delta > 0 || newly_exited || restored || ext_surface_frame {
                     session.schedule_redraw();
                 }
-            } else if shader_ready || bg_image_ready || a11y_initial {
+            } else if shader_ready || bg_image_ready || a11y_initial || ext_surface_frame {
                 session.schedule_redraw();
             }
             previews.extend(session.preview_request.take());
@@ -3807,6 +3841,7 @@ impl Session {
         let metrics = self.fonts.metrics();
         let mut term = Terminal::new(cols, rows, 0);
         term.set_cell_pixels(metrics.width, metrics.height);
+        term.scene3d_mut().set_external_surfaces(self.external_surfaces.is_some());
         let pty = Pty::spawn(options, window_size(cols, rows, metrics))?;
         let shared = Arc::new(Shared::new(term));
         let input = spawn_writer(pty.writer()?, shared.clone())?;
@@ -4048,6 +4083,9 @@ impl Session {
         self.renderer =
             pollster::block_on(Renderer::new(self.window.clone(), size.width, size.height, metrics, padding, theme))?;
         self.scene3d = libtron::Scene3dRenderer::new(self.renderer.gpu());
+        if let Some(ref reg) = self.external_surfaces {
+            self.scene3d.set_external_surfaces(reg.clone());
+        }
         self.viewport3d = Viewport3dState::default();
         self.pending_size = None;
         self.renderer.set_center_grid(config.window.center_grid);
@@ -5695,6 +5733,7 @@ fn build_spawn_options(
     launch: &Launch,
     max_fps: Option<u32>,
     startup_token: &str,
+    external_surface: Option<(&Path, &str)>,
 ) -> SpawnOptions {
     let shell = &config.shell;
     let (program, args) = match &launch.command {
@@ -5730,6 +5769,10 @@ fn build_spawn_options(
     }
     // Lets `tron --startup` in this window talk to it.
     options.env.push((tron_startup::TOKEN_ENV.into(), startup_token.into()));
+    if let Some((sock, token)) = external_surface {
+        options.env.push((libtron::SURFACE_SOCK_ENV.into(), sock.as_os_str().to_os_string()));
+        options.env.push((libtron::SURFACE_TOKEN_ENV.into(), token.into()));
+    }
     if let Some(paths) = paths {
         options.env.push((tron_startup::CONFIG_DIR_ENV.into(), paths.config_dir.clone().into()));
     }

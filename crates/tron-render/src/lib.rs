@@ -379,7 +379,10 @@ impl Gpu {
         log::debug!("gpu init: instance and adapter after {:?}", started.elapsed());
         let info = adapter.get_info();
         log::info!("GPU: {} ({:?}, {})", info.name, info.backend, info.driver);
-        let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        let optional = wgpu::Features::PIPELINE_CACHE
+            | wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
+            | wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        let required_features = adapter.features() & optional;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("tron"),

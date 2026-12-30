@@ -16,7 +16,8 @@ workspace = true
 [features]
 default = ["decode", "render"]
 decode = ["dep:serde", "dep:serde_json", "dep:png", "dep:zune-jpeg"]
-render = ["decode", "dep:tron-render", "dep:tron-font", "dep:wgpu", "dep:bytemuck", "dep:foldhash", "dep:log"]
+external = ["dep:serde", "dep:serde_json", "dep:parking_lot", "dep:rustix"]
+render = ["decode", "external", "dep:tron-render", "dep:tron-font", "dep:wgpu", "dep:bytemuck", "dep:foldhash", "dep:log", "dep:objc2-io-surface", "dep:objc2-metal"]
 cli = ["decode", "dep:clap"]
 
 [dependencies]
@@ -27,6 +28,7 @@ thiserror.workspace = true
 
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }
 
@@ -39,6 +41,13 @@ log = { workspace = true, optional = true }
 
 clap = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-io-surface = { workspace = true, optional = true }
+objc2-metal = { workspace = true, optional = true }
+
 [dev-dependencies]
 pollster.workspace = true
 ratatui.workspace = true
@@ -47,6 +56,14 @@ rustix.workspace = true
 [[example]]
 name = "inspector_tui"
 required-features = ["decode"]
+
+[[example]]
+name = "external_surface"
+required-features = ["external"]
+
+[[test]]
+name = "render_glb"
+required-features = ["render"]
 
 [[bin]]
 name = "t3d"

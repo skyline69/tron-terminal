@@ -40,7 +40,9 @@ impl WindowSize {
 
 /// Variables set by terminal multiplexers and other terminals, removed from the
 /// child's environment.
-const INHERITED_TERMINAL_ENV: [&str; 34] = [
+const INHERITED_TERMINAL_ENV: [&str; 36] = [
+    "TRON_SURFACE_SOCK",
+    "TRON_SURFACE_TOKEN",
     "TMUX",
     "TMUX_PANE",
     "STY",

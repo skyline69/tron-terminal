@@ -19,6 +19,7 @@ pub fn decode_asset(format: AssetFormat, bytes: &[u8]) -> Result<DecodedScene, D
         AssetFormat::Glb => decode_glb(bytes),
         AssetFormat::Stl => decode_stl(bytes),
         AssetFormat::Ply => decode_ply(bytes),
+        AssetFormat::External => Err(DecodeError::InvalidHeader),
     }
 }
 

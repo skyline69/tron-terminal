@@ -86,7 +86,37 @@ fn format_str(fmt: AssetFormat) -> &'static str {
         AssetFormat::Glb => "glb",
         AssetFormat::Stl => "stl",
         AssetFormat::Ply => "ply",
+        AssetFormat::External => "ext",
     }
+}
+
+/// Encodes an external local GPU surface registration (`a=l,f=ext,t=e;<b64-handle>`).
+pub fn encode_load_external(asset_id: u32, handle: &str, quiet: u8) -> Vec<u8> {
+    let encoded = BASE64.encode(handle.as_bytes());
+    let mut header = format!("a=l,i={asset_id},f=ext,t=e");
+    if quiet > 0 {
+        let _ = write!(header, ",q={quiet}");
+    }
+    format!("\x1b_T3{header};{encoded}\x1b\\").into_bytes()
+}
+
+/// Encodes a combined external local GPU surface registration and placement (`a=T,f=ext,t=e;<b64-handle>`).
+pub fn encode_transmit_and_place_external(
+    asset_id: u32,
+    placement_id: u32,
+    handle: &str,
+    opts: &PlaceOptions,
+) -> Vec<u8> {
+    let encoded = BASE64.encode(handle.as_bytes());
+    let mut header = String::from("a=T,f=ext,t=e");
+    if asset_id > 0 {
+        let _ = write!(header, ",i={asset_id}");
+    }
+    if placement_id > 0 {
+        let _ = write!(header, ",p={placement_id}");
+    }
+    append_place_options(&mut header, opts);
+    format!("\x1b_T3{header};{encoded}\x1b\\").into_bytes()
 }
 
 /// Encodes a `t=f` file load (`a=l`) for a local `.glb`/`.stl`/`.ply` path.
