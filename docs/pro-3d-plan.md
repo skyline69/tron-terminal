@@ -37,7 +37,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 |---|---|---|
 | **PBR & Lighting** | `baseColorTexture`, metallic/roughness scalars, fixed 3-point studio rig, Reinhard tone map | Full glTF 2.0 PBR: normal/roughness-metallic/AO/emissive maps, MikkTSpace tangents, HDRI IBL reflections, ACES / PBR Neutral tone map, soft ground shadows, SSAO |
 | **Transparency** | Premultiplied alpha blending (unsorted) | Full `OPAQUE`, `MASK` (`alphaCutoff`), and depth-sorted `BLEND` primitives |
-| **Geometry & Compression** | Uncompressed `.glb`, `.stl`, `.ply` (meshes + point clouds up to 4M pts) | Skeletal skinning, morph targets, `EXT_meshopt_compression`, `KHR_mesh_quantization`, KTX2 textures, `.obj`+`.mtl`, `.gltf` external buffers, `.pcd`, optional `.usdz` |
+| **Geometry & Compression** | Uncompressed `.glb`, `.stl`, `.ply` (meshes + point clouds up to 4M pts) | Skeletal skinning, morph targets, `EXT_meshopt_compression`, `KHR_mesh_quantization`, KTX2 textures, `.fbx` (`ufbx`), `.obj`+`.mtl`, `.gltf` external buffers, `.pcd`, optional `.usdz` |
 | **Decoding & Threading** | Synchronous decode on first render | Async worker decode + staged GPU upload with live progress placeholder (0 UI stalls) |
 | **Viewport & CAD UX** | Perspective orbit/pan/zoom + inertia, 5 shading modes, custom cursors | Orthographic toggle, Numpad CAD views, infinite ground grid, XYZ orientation gizmo, Z-up/Y-up toggle, section/clip planes, unit/dimension HUD, ruler |
 | **Picking & Manipulation** | Linear triangle raycast (`pick=1`) | BVH-accelerated mesh + point-cloud picking, node outline highlight, interactive 3D Translate/Rotate/Scale gizmos (`e=xform`) |
@@ -103,6 +103,9 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
   - `KHR_mesh_quantization` (normalized `i8`/`u8`/`i16`/`u16` positions, normals, UVs).
   - `EXT_meshopt_compression` (pure-Rust bounded decoder; very common in modern Blender/glTF-Transform pipelines).
   - Optional `ktx2` feature for GPU-compressed Basis Universal textures (BC7 on desktop, ASTC on Apple Silicon).
+- **Autodesk FBX `.fbx` (`f=fbx`, via `ufbx`):**
+  - Covers Unity, Unreal, Maya, and Mixamo assets (binary and ASCII FBX 6.1-7.7) using the MIT/public-domain `ufbx` loader (the same loader Godot 4.3+ adopted).
+  - Extracts meshes, smoothing/normals, UVs, PBR materials (including embedded or sandboxed sibling textures), node hierarchies, skeletal skinning (`clusters` / `deformers`), and animation stacks cleanly into `DecodedScene` under strict triangle/node/memory caps.
 - **Wavefront `.obj` + `.mtl` (`f=obj`):**
   - Fast streaming parser handling triangles, quads/n-gons (fan triangulation), smooth/flat normals, UVs, named groups/objects (mapped to pickable `DecodedNode`s), and sibling `.mtl` diffuse/specular/texture references (sandboxed to the `.obj` parent directory when `allow_files` is enabled).
 - **Text `.gltf` (`f=gltf`):**
@@ -191,7 +194,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 
 #### 8.3 Python SDK (`g3d` repo: `python/`)
 - Publishable, zero-heavy-dependency Python package (`uv` / `pyproject.toml`) speaking `G3` + `$TRON_SURFACE_SOCK`:
-  - `g3d.show(path, ...)` for `.glb`/`.stl`/`.ply`/`.obj`/`.pcd`
+  - `g3d.show(path, ...)` for `.glb`/`.gltf`/`.fbx`/`.stl`/`.ply`/`.obj`/`.pcd`/`.blend`
   - `g3d.show_mesh(vertices, faces, colors=None)` directly from NumPy / PyTorch / Trimesh
   - `g3d.show_points(xyz, rgb=None)` directly from NumPy / PyTorch / Open3D (encodes fast binary `.ply` in memory)
   - `g3d.Surface(width, height)` context manager streaming live frames from PyTorch/CUDA/OpenCV/Matplotlib via `$TRON_SURFACE_SOCK` with zero PTY traffic
@@ -200,7 +203,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 #### 8.4 Standalone `g3d` CLI & Native Engine Adapters (`g3d` repo)
 - Build the dedicated `g3d` CLI binary depending on `tron-3d` (`default-features = false, features = ["decode", "external"]`):
   - `g3d demo [--format glb|stl|ply] [--anim]`: instant procedural 3D test models.
-  - `g3d show --watch <file>`: watches file + sibling `.mtl`/`.bin`/textures and hot-reloads in place while preserving the user's current camera angle!
+  - `g3d show --watch <file>`: watches file + sibling `.mtl`/`.bin`/textures (and supports `.blend` via cached headless `blender -b` evaluation keyed by file hash/mtime, matching Godot/Unity) and hot-reloads in place while preserving the user's current camera angle!
   - `g3d inspect <file>`: full interactive `ratatui` TUI (`U=1` viewport + hierarchy + material/texture inspector + animation timeline scrubber + bounds/triangle/memory stats + grid/ortho/shadow toggles).
   - `g3d gallery <dir>`: browsable TUI grid/list of 3D assets in a directory with instant live preview.
   - `g3d diff <a.glb> <b.glb>`: synchronized dual-viewport (or overlay wireframe) geometry comparison with locked cameras.
@@ -223,7 +226,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 
 #### 9.2 Fuzzing & Hardening
 - Extend `fuzz/fuzz_targets/scene3d.rs` and add dedicated fuzz targets for:
-  - `.obj` / `.mtl` / `.pcd` / `EXT_meshopt_compression` decoders
+  - `.fbx` (`ufbx`), `.obj` / `.mtl`, `.pcd`, and `EXT_meshopt_compression` decoders
   - `$TRON_SURFACE_SOCK` binary framing + JSON request parser + malformed fd handling
   - `G3` `a=u` JSON mutation payloads (deeply nested JSON, NaN/Inf floats, invalid node refs)
 - Enforce strict memory and resource caps across every new format (max joints, max morph targets, max textures, max decompressed meshopt bytes, max shadow/IBL VRAM).
@@ -232,7 +235,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 - Add 3D benchmarks to `xtask`:
   - `bench 3d-bvh-pick`: 1M-triangle raycast latency (< 1 ms)
   - `bench 3d-u1-layout`: 200x60 `U=1` coalescing & `hit_test` latency (< 500 ns)
-  - `bench 3d-decode`: `.glb` / `.stl` / `.ply` / `.obj` throughput
+  - `bench 3d-decode`: `.glb` / `.fbx` / `.stl` / `.ply` / `.obj` throughput
 - Run `cargo xtask bench startup` and `cargo xtask bench headless` on every release PR to prove 3D additions keep cold startup and text rendering completely untouched.
 
 #### 9.4 `G3` Protocol v1.0 Freeze
@@ -246,7 +249,7 @@ Every phase in this plan must preserve Tron's core speed and safety guarantees:
 ```text
 Phase 4 (Full PBR + IBL + Shadows + Alpha)
    │
-   ├──► Phase 5 (Skinning + Morphs + OBJ/PCD/Meshopt + Async Loader)
+   ├──► Phase 5 (Skinning + Morphs + FBX/OBJ/PCD/Meshopt + Async Loader)
    │       │
    │       └──► Phase 6 (CAD Grid/Ortho/Clip Planes + BVH Pick + 3D Gizmos)
    │               │
@@ -263,7 +266,7 @@ If you want maximum real-world impact fastest for a specific audience, prioritiz
 
 | Target Workflow | Fastest High-Impact Sequence |
 |---|---|
-| **Gamedev / Blender Look-Dev** | Phase 4 (PBR/IBL/Shadows/Alpha) -> Phase 5.1 (Skinning/Morphs) -> Phase 8.2 (Live Zero-Copy Blender Bridge) -> Phase 9.1 (Khronos Suite) |
+| **Gamedev (Godot / Unity / Unreal / Blender)** | Phase 4 (PBR/IBL/Shadows/Alpha) -> Phase 5.1-5.2 (Skinning/Morphs + `.fbx` / `.gltf` / `.obj`) -> Phase 8.2 (Live Zero-Copy Blender Bridge) -> Phase 9.1 (Khronos Suite) |
 | **CAD / Mechanical / 3D Printing** | Phase 6.1-6.2 (Ortho, Numpad Views, Grid, Clip Planes, Measurements) -> Phase 5.2 (`.obj` + Async Loader) -> Phase 6.3 (BVH Pick + Outlines) |
 | **ML / Robotics / LiDAR / 3DGS** | Phase 8.3 (`g3d` Python SDK) -> Phase 5.2-5.3 (`.pcd` + Async Loader) -> Phase 7.3 (Point-Cloud LOD + 3D Gaussian Splatting) |
 | **Custom TUI / IDE / Platform** | Phase 6.3 (Interactive 3D Gizmos + `e=xform`) -> Phase 7.1-7.2 (Single-Submit + Resize Bucketing) -> Phase 8.4 (`g3d inspect/watch/gallery`) |
