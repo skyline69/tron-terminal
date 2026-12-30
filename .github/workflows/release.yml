@@ -182,30 +182,78 @@ jobs:
   macos:
     needs: version
     if: needs.version.outputs.build == 'true'
-    # Build both macOS architectures and the universal DMG on a single runner so
-    # releases need only one macOS slot instead of three, and target macos-26-intel
-    # to bypass GitHub's congested macOS arm64 runner pool while keeping macOS 26
-    # actool (Liquid Glass Assets.car) and Apple's native universal Xcode toolchain.
+    strategy:
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    # Cross-compile both macOS release binaries in parallel on Linux to avoid
+    # GitHub's congested macOS arm64 queue and slow Intel Rust LTO builds;
+    # Apple's native codesign, actool, and dmgbuild still run on macOS in `dmg`.
+    runs-on: ubuntu-latest
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: release-macos-cross-${{ matrix.arch }}
+      - id: macos-sdk
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@0e217dab9b4aa8656b2f12c4d65c9d89686805cb # v1.3.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
+      - name: Build
+        env:
+          CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin: ${{ steps.macos-sdk.outputs.cmake-toolchain-arm64 }}
+          CMAKE_TOOLCHAIN_FILE_x86_64_apple_darwin: ${{ steps.macos-sdk.outputs.cmake-toolchain-x64 }}
+        run: |
+          cargo build --release --locked -p tron --target "$TARGET"
+          mkdir -p bin
+          cp "target/$TARGET/release/tron" "bin/tron-$ARCH"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-binary-${{ matrix.arch }}
+          path: bin/tron-${{ matrix.arch }}
+          if-no-files-found: error
+
+  dmg:
+    needs: [version, macos]
+    # Use macos-26-intel for fast (~1 min) native signing, Liquid Glass actool,
+    # and DMG creation without waiting on the congested macOS arm64 runner pool.
     runs-on: macos-26-intel
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v8.0.2
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: macos-universal
-      - name: Build and package archives
+          pattern: macos-binary-*
+          path: bin
+          merge-multiple: true
+      - name: Sign, verify, and package archives
         run: |
-          for pair in "aarch64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
-            arch="${pair%%:*}"
-            target="${pair#*:}"
-            cargo build --release --locked -p tron --target "$target"
+          chmod +x bin/tron-aarch64 bin/tron-x86_64
+          # Apply Apple's native ad-hoc signature to both standalone binaries so
+          # Apple Silicon accepts binaries unpacked by install.sh / tron update.
+          codesign --force --sign - bin/tron-aarch64
+          codesign --force --sign - bin/tron-x86_64
+          codesign --verify --strict bin/tron-aarch64 bin/tron-x86_64
+          file bin/tron-aarch64 bin/tron-x86_64
+          otool -L bin/tron-aarch64 bin/tron-x86_64
+          ./bin/tron-x86_64 --version
+          for arch in aarch64 x86_64; do
             dir="tron-$VERSION-$arch-macos"
             mkdir -p "$dir/dist/macos"
-            cp "target/$target/release/tron" install.sh README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+            cp "bin/tron-$arch" "$dir/tron"
+            cp install.sh README.md LICENSE-MIT LICENSE-APACHE "$dir/"
             cp dist/dev.tron.Terminal.desktop dist/dev.tron.Terminal.metainfo.xml dist/dev.tron.Terminal.svg dist/dev.tron.Terminal.png "$dir/dist/"
             # install.sh builds tron.app with these icons.
             cp -R dist/macos/Icon.icon dist/macos/icon-1024.png "$dir/dist/macos/"
@@ -217,8 +265,7 @@ jobs:
         run: |
           app=tron.app
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          lipo -create target/aarch64-apple-darwin/release/tron target/x86_64-apple-darwin/release/tron \
-            -output "$app/Contents/MacOS/tron"
+          lipo -create bin/tron-aarch64 bin/tron-x86_64 -output "$app/Contents/MacOS/tron"
           chmod +x "$app/Contents/MacOS/tron"
           sed "s/@VERSION@/$VERSION/g" dist/macos/Info.plist > "$app/Contents/Info.plist"
           # Icon.icon becomes Assets.car (Liquid Glass on macOS 26+) and Icon.icns for older
@@ -271,7 +318,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, linux, flatpak, macos]
+    needs: [version, linux, flatpak, dmg]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
