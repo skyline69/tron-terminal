@@ -182,70 +182,43 @@ jobs:
   macos:
     needs: version
     if: needs.version.outputs.build == 'true'
-    strategy:
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
-    runs-on: macos-latest
+    # Build both macOS architectures and the universal DMG on a single runner so
+    # releases need only one macOS slot instead of three, and target macos-26-intel
+    # to bypass GitHub's congested macOS arm64 runner pool while keeping macOS 26
+    # actool (Liquid Glass Assets.car) and Apple's native universal Xcode toolchain.
+    runs-on: macos-26-intel
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      ARCH: ${{ matrix.arch }}
-      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          key: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release --locked -p tron --target "$TARGET"
-      - name: Package the archive
+          key: macos-universal
+      - name: Build and package archives
         run: |
-          dir="tron-$VERSION-$ARCH-macos"
-          mkdir -p "$dir/dist/macos" bin
-          cp "target/$TARGET/release/tron" install.sh README.md LICENSE-MIT LICENSE-APACHE "$dir/"
-          cp dist/dev.tron.Terminal.desktop dist/dev.tron.Terminal.metainfo.xml dist/dev.tron.Terminal.svg dist/dev.tron.Terminal.png "$dir/dist/"
-          # install.sh builds tron.app with these icons.
-          cp -R dist/macos/Icon.icon dist/macos/icon-1024.png "$dir/dist/macos/"
-          tar -czf "$dir.tar.gz" "$dir"
-          shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
-          tar -cf - "$dir" | zstd -q -19 --long=25 -T0 -o "$dir.tar.zst"
-          cp "target/$TARGET/release/tron" "bin/tron-$ARCH"
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: release-macos-${{ matrix.arch }}
-          path: |
-            tron-*.tar.gz*
-            tron-*.tar.zst
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: macos-binary-${{ matrix.arch }}
-          path: bin/tron-${{ matrix.arch }}
-          if-no-files-found: error
-
-  dmg:
-    needs: [version, macos]
-    runs-on: macos-latest
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          pattern: macos-binary-*
-          path: bin
-          merge-multiple: true
+          for pair in "aarch64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            cargo build --release --locked -p tron --target "$target"
+            dir="tron-$VERSION-$arch-macos"
+            mkdir -p "$dir/dist/macos"
+            cp "target/$target/release/tron" install.sh README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+            cp dist/dev.tron.Terminal.desktop dist/dev.tron.Terminal.metainfo.xml dist/dev.tron.Terminal.svg dist/dev.tron.Terminal.png "$dir/dist/"
+            # install.sh builds tron.app with these icons.
+            cp -R dist/macos/Icon.icon dist/macos/icon-1024.png "$dir/dist/macos/"
+            tar -czf "$dir.tar.gz" "$dir"
+            shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
+            tar -cf - "$dir" | zstd -q -19 --long=25 -T0 -o "$dir.tar.zst"
+          done
       - name: Build the universal tron.app
         run: |
           app=tron.app
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          lipo -create bin/tron-aarch64 bin/tron-x86_64 -output "$app/Contents/MacOS/tron"
+          lipo -create target/aarch64-apple-darwin/release/tron target/x86_64-apple-darwin/release/tron \
+            -output "$app/Contents/MacOS/tron"
           chmod +x "$app/Contents/MacOS/tron"
           sed "s/@VERSION@/$VERSION/g" dist/macos/Info.plist > "$app/Contents/Info.plist"
           # Icon.icon becomes Assets.car (Liquid Glass on macOS 26+) and Icon.icns for older
@@ -290,12 +263,15 @@ jobs:
           shasum -a 256 "tron-$VERSION-macos.dmg" > "tron-$VERSION-macos.dmg.sha256"
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: release-dmg
-          path: tron-*.dmg*
+          name: release-macos
+          path: |
+            tron-*.tar.gz*
+            tron-*.tar.zst
+            tron-*.dmg*
           if-no-files-found: error
 
   release:
-    needs: [version, linux, flatpak, macos, dmg]
+    needs: [version, linux, flatpak, macos]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
